@@ -7,7 +7,7 @@ import cron from 'node-cron';
 import { refreshAllClientVersions } from '../disguise/version-sync.js';
 import { CHANNEL_IDS } from '../../types/channel.js';
 import { redactProxyUrl } from '../egress/proxy-agent-factory.js';
-import { classifyActivity, getPrimaryCheckinActivity, isWithinScheduleWindow } from './activity-catalog.js';
+import { classifyActivity, getPrimaryCheckinActivity, isWithinScheduleWindow, isSkippedActivity } from './activity-catalog.js';
 const TRAE_IAT_REFRESH_AGE_MS = 15 * 86400_000; // 15 days
 const TRAE_EXPIRY_LEAD_MS = 24 * 3600_000; // 24 hours
 const STANDARD_EXPIRY_LEAD_MS = 30 * 60_000; // 30 minutes
@@ -45,7 +45,7 @@ function isTestEnv() {
 function sleep(ms) {
     return new Promise((r) => setTimeout(r, ms));
 }
-function isActivityAuthFailure(msg) {
+export function isActivityAuthFailure(msg) {
     return /\b401\b|\b403\b|APIG\.030[13]|APIG\.0602|STS5\.180[46]|invalid_grant|token_expired|token.*expir|invalid.?token|token.?invalid|not.?login|unauthorized|jwt.*失效|凭证.*失效|凭据.*失效|登录.*过期|未登录|已失效|已过期|重新登录/i.test(String(msg || ''));
 }
 const NON_FATAL_ACTIVITY_RE = /暂无可领取|未检测到可领取|暂无新的可领|未开放新的|暂未开放|无投放|UMID|暂不支持|暂不满足|FREE_REWARD_REJECTED|按防封策略|\b9074\b|仅限|Free ?套餐|免费套餐.*无|未开放.*活动|无需签到|Link the web queue record|今日已签|已签过|已全部领取|无可领|活动未开始|活动已结束|未开启签到|ineligible/i;
@@ -478,9 +478,13 @@ export class ChannelScheduler {
         // Recover eligible missed daily jobs and renewed sessions without waiting for the next large sweep.
         clearInterval(this.dailyRecoveryTimer);
         if (!isTestEnv()) {
-            this.dailyRecoveryTimer = setInterval(() => {
-                void this.runDailyCatchupSweep({ recoveryOnly: true }).catch(() => console.error('[scheduler] daily recovery failed'));
-            }, 10 * 60_000);
+            const sweep = () => {
+                if (!this.stopped) void this.runDailyCatchupSweep({ recoveryOnly: true }).catch(() => console.error('[scheduler] daily recovery failed'));
+            };
+            clearTimeout(this.bootCatchupTimer);
+            this.bootCatchupTimer = setTimeout(sweep, 90_000);
+            this.bootCatchupTimer.unref?.();
+            this.dailyRecoveryTimer = setInterval(sweep, 10 * 60_000);
             this.dailyRecoveryTimer.unref?.();
         }
         this.startLogRetentionCleanup();
@@ -539,7 +543,7 @@ export class ChannelScheduler {
                             const last = latestByAcc?.[acc.id]?.[activityId];
                             if (last && (last.isTodaySuccess || (last.isToday && last.success))) continue;
                             const prior = journalRows.find((e) => e.activityId === activityId && e.accountId === acc.id);
-                            if (prior && (prior.state === 'running' || prior.state === 'uncertain')) continue;
+                            if (prior && ['running', 'uncertain'].includes(prior.state)) continue;
                             if (!force && prior?.state === 'retry' && Number(prior.dueAt) > now) continue;
                             if (last?.isToday && last.alreadyCompleted) continue;
                             if (prior?.state === 'captcha_required') continue;
@@ -570,12 +574,19 @@ export class ChannelScheduler {
                             const p = journalRows.find((e) => e.activityId === activityId && e.accountId === id);
                             return p && ['failed', 'exhausted', 'expired', 'retry'].includes(p.state);
                         });
-                        if (clearable.length) this.journal.set(channelId, activityId, clearable, null);
+                        const currentRows = this.journal.entries(channelId, now);
+                        const unchanged = eligibleIds.filter(id => {
+                            const matches = e => e.activityId === activityId && e.accountId === id;
+                            return currentRows.find(matches) === journalRows.find(matches);
+                        });
+                        if (!unchanged.length) continue;
+                        const remove = clearable.filter(id => unchanged.includes(id));
+                        if (remove.length) this.journal.set(channelId, activityId, remove, null);
 
                         const res = await this.runBatchActivity(channelId, activityId, undefined, {
                             isScheduled: true,
                             onlyPending: true,
-                            onlyAccountIds: eligibleIds,
+                            onlyAccountIds: unchanged,
                             retryRound: 0,
                             jobKey,
                             expectedSpec: spec,
@@ -1235,6 +1246,7 @@ export class ChannelScheduler {
                         await sleep(isTestEnv() ? 30 : 1500 + crypto.randomInt(0, 1000));
                         res = await pod.executeActivity(activityId, acc, params);
                     }
+                    if (isSkippedActivity(res)) res = { ...res, alreadyCompleted: true, data: { ...res.data, skipped: true } };
                     if (res.alreadyCompleted && !res.data?.captchaRequired && !res.success) res = { ...res, success: true };
                     const current = this.accountRepo.getById ? this.accountRepo.getById(channelId, acc.id) : acc;
                     if (!current?.enabled || JSON.stringify(current.credentials) !== JSON.stringify(acc.credentials)) {
@@ -1549,7 +1561,11 @@ export class ChannelScheduler {
             .map(p => ({activityId:p.activityId, accountCount:p.ids.length, round:p.round, dueAt:p.dueAt}));
         const names = new Map(enabledAccounts.map(a => [a.id,a.name]));
         const review = this.journal.entries(channelId).filter(e => names.has(e.accountId) && e.state !== 'retry' && !running.includes(e.activityId))
-            .map(e => ({activityId:e.activityId,accountName:names.get(e.accountId),at:e.at,state:e.state}));
+            .map(e => {
+                const last = latestByAcc[e.accountId]?.[e.activityId];
+                const state = e.state === 'failed' && last?.isToday && isActivityAuthFailure(last.message) ? 'auth_required' : e.state;
+                return {activityId:e.activityId,accountName:names.get(e.accountId),at:e.at,state};
+            });
         return { now, jobs, running, pendingRetries, taskPlan, recovery:this.recovering.get(channelId) || null, catchup:this.catchupStats.get(channelId) || null, catchupCron:DAILY_CATCHUP_CRON, review };
     }
 
@@ -1669,6 +1685,7 @@ export class ChannelScheduler {
     }
     stopAll() {
         this.stopped = true;
+        clearTimeout(this.bootCatchupTimer);
         clearInterval(this.dailyRecoveryTimer);
         clearInterval(this.heartbeatTimer);
         clearTimeout(this.recoveryTimer);

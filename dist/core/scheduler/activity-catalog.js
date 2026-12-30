@@ -635,12 +635,18 @@ export function isValidWindowBoundaryInput(raw) {
     return parseBeijingWindowBoundary(s, false) !== null;
 }
 
+export function isSkippedActivity(last) {
+    return last?.skipped === true || last?.rawDetail?.skipped === true || last?.data?.skipped === true ||
+        ['网页态跳过', '无活动'].includes(last?.rewardSummary) ||
+        /今日暂无新入账福利|(?:未检测到|暂无)可领取的签到活动/.test(last?.message || '');
+}
+
 export function buildGlobalActivityCatalog({ registry, accountRepo, configRepo, statsRepo, filterChannelId = null, filterKind = null }) {
     const now = Date.now();
     const channels = [];
     const summary = {
         totalChannels: 0,
-        dailyCheckin: { totalActs: 0, pendingAccountRuns: 0, doneAccountRuns: 0 },
+        dailyCheckin: { totalActs: 0, skippedAccountRuns: 0, pendingAccountRuns: 0, doneAccountRuns: 0 },
         scheduledRecurring: { totalActs: 0, activeSchedules: 0, pendingAccountRuns: 0 },
         oneTime: { totalActs: 0, unclaimedAccountRuns: 0, claimedAccountRuns: 0 },
         query: { totalActs: 0 },
@@ -679,6 +685,7 @@ export function buildGlobalActivityCatalog({ registry, accountRepo, configRepo, 
                 continue;
             const act = { ...rawAct, ...meta };
             let doneCount = 0;
+            let skippedCount = 0;
             let pendingCount = 0;
             let failedCount = 0;
             const pendingAccounts = [];
@@ -699,6 +706,7 @@ export function buildGlobalActivityCatalog({ registry, accountRepo, configRepo, 
                     }
                 }
                 else if (meta.scheduleKind === 'daily_checkin' || meta.scheduleKind === 'scheduled_recurring') {
+                    if (last?.isToday && isSkippedActivity(last)) { skippedCount++; continue; }
                     const doneToday = Boolean(last && (last.isTodaySuccess || (last.isToday && last.success)));
                     if (doneToday) {
                         doneCount++;
@@ -717,6 +725,7 @@ export function buildGlobalActivityCatalog({ registry, accountRepo, configRepo, 
             if (meta.scheduleKind === 'daily_checkin') {
                 summary.dailyCheckin.totalActs++;
                 if (!meta.includedInPrimaryCheckin) {
+                    summary.dailyCheckin.skippedAccountRuns += skippedCount;
                     summary.dailyCheckin.doneAccountRuns += doneCount;
                     summary.dailyCheckin.pendingAccountRuns += pendingCount;
                 }
@@ -749,6 +758,7 @@ export function buildGlobalActivityCatalog({ registry, accountRepo, configRepo, 
                 includedInPrimaryCheckin: Boolean(meta.includedInPrimaryCheckin),
                 enabledAccountCount: enabledAccounts.length,
                 doneCount,
+                skippedCount,
                 pendingCount,
                 failedCount,
                 pendingAccounts: pendingAccounts.slice(0, 20),

@@ -323,7 +323,7 @@ export function create_ActivitiesTabProV2() {
             ? { state: 'done', short: fmtBjClock(last.createdAt).replace('今日 ', ''), label: '正常', cls: 'green', detail: last.rewardSummary || last.message, ts: last.createdAt }
             : { state: 'failed', short: '失败', label: '失败', cls: 'red', detail: last.message, ts: last.createdAt };
         }
-        if (last?.isToday && (last.rawDetail?.skipped || ['网页态跳过', '无活动'].includes(last.rewardSummary))) return { state: 'ineligible', short: '跳过', label: last.rewardSummary || '暂不可签', cls: '', detail: last.message, ts: last.createdAt };
+        if (last?.isToday && (last.skipped || last.rawDetail?.skipped || ['网页态跳过', '无活动'].includes(last.rewardSummary))) return { state: 'ineligible', short: '跳过', label: last.rewardSummary || '暂不可签', cls: '', detail: last.message, ts: last.createdAt };
         const todayAlreadySucceeded = Boolean(last && (last.isTodaySuccess || (last.isToday && last.success)));
         if (prev && prev.checkedAt && (!last || !last.isToday || prev.checkedAt >= last.createdAt)) {
           if (prev.status === 'completed') return { state: 'done', short: '已完成', label: prev.label || '今日已完成', cls: 'green', detail: prev.detail || '', ts: prev.checkedAt };
@@ -379,6 +379,7 @@ export function create_ActivitiesTabProV2() {
       const editorPreview = computed(() => previewNextCronRuns(editorCron.value, 3));
 
       const filteredLogs = computed(() => (recentLogs.value || []).filter((lg) => {
+        if (lg.skipped && ['ok', 'fail'].includes(logStatusFilter.value)) return false;
         if (logStatusFilter.value === 'ok' && !lg.success) return false;
         if (logStatusFilter.value === 'fail' && lg.success) return false;
         if (logActFilter.value !== 'all' && lg.activityId !== logActFilter.value) return false;
@@ -529,11 +530,12 @@ export function create_ActivitiesTabProV2() {
           if (res.batch) {
             const list = Array.isArray(res.results) ? res.results : [];
             const ok = list.filter((x) => x.success).length;
-            const fail = list.length - ok;
+            const skipped = list.filter(x => x.skipped).length;
+            const fail = list.length - ok - skipped;
             const cap3007 = list.filter((x) => x.data?.code === 3007).length;
-            if (list.length === 0) emit('notify', `[${act.name}] 所有启用账号均已完成，无需重复执行`);
+            if (list.length === 0) emit('notify', `[${act.name}] 本次未执行，请核对已签、跳过或暂缓状态`);
             else if (cap3007 > 0) emit('notify', `[${act.name}] 发现可领礼包，${cap3007} 个账号需完成滑块验证 (3007)，请点击上方「完成滑块并立即补领」`, 'warn');
-            else emit('notify', `[${act.name}] 执行完成：成功 ${ok} / 失败 ${fail}`, fail > 0 ? 'warn' : 'success');
+            else emit('notify', `[${act.name}] 执行完成：成功 ${ok} / 跳过 ${skipped} / 失败 ${fail}`, fail > 0 ? 'warn' : 'success');
           } else {
             const r = res.result || {};
             emit('notify', `[${act.name}] ${r.message || (r.success ? '执行成功' : '执行失败')}`, r.success ? 'success' : 'error');
@@ -1212,7 +1214,7 @@ export function create_ActivitiesTabProV2() {
                               h('td', { class: 'tabular text-muted', style: { 'font-size': '11.5px', 'white-space': 'nowrap' } }, fmtBjClock(lg.createdAt)),
                               h('td', { style: { 'font-weight': '600', 'font-size': '12.5px', 'white-space': 'nowrap' } }, lg.accountName || lg.accountId),
                               h('td', { style: { 'font-size': '12px', 'white-space': 'nowrap' } }, lg.activityName || lg.activityId),
-                              h('td', null, [h('span', { class: `pill ${lg.success ? 'green' : 'red'}` }, lg.rawDetail?.skipped || ['网页态跳过', '无活动'].includes(lg.rewardSummary) ? '跳过' : lg.success ? (lg.alreadyCompleted ? '已签跳过' : '成功') : '失败')]),
+                              h('td', null, [h('span', { class: `pill ${lg.skipped ? '' : lg.success ? 'green' : 'red'}` }, lg.skipped ? '跳过' : lg.success ? ((lg.alreadyCompleted ?? lg.already_completed) ? '已签跳过' : '成功') : '失败')]),
                               h('td', { style: { 'max-width': '420px', 'font-size': '12px', color: 'var(--ink-secondary)', cursor: 'pointer' }, onClick: () => { expandedLogId.value = expanded ? null : lg.id; } }, [
                                 lg.rewardSummary ? h('span', { class: 'pill green', style: { 'font-size': '10.5px', 'margin-right': '6px' } }, lg.rewardSummary) : null,
                                 h('span', { style: expanded ? { 'white-space': 'pre-wrap', 'word-break': 'break-word' } : {} }, expanded ? (lg.message || '') : String(lg.message || '').slice(0, 90) + (String(lg.message || '').length > 90 ? '…' : '')),

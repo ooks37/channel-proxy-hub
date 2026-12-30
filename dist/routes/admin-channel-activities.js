@@ -1,5 +1,5 @@
-import { classifyActivity } from '../core/scheduler/activity-catalog.js';
-import { beforeActivitySend, isNonFatalActivityMessage } from '../core/scheduler/channel-scheduler.js';
+import { classifyActivity, isSkippedActivity } from '../core/scheduler/activity-catalog.js';
+import { beforeActivitySend, isNonFatalActivityMessage, isActivityAuthFailure } from '../core/scheduler/channel-scheduler.js';
 import { redactProxyUrl } from '../core/egress/proxy-agent-factory.js';
 
 export function registerAdminChannelActivityRoutes(app, deps, helpers) {
@@ -197,7 +197,7 @@ export function registerAdminChannelActivityRoutes(app, deps, helpers) {
         if (!account)
             return reply.code(404).send({ error: '账号不存在于当前专区' });
         const proxy = account.proxyMode === 'bound' && account.proxyId ? deps.proxyRepo.getById(account.proxyId) : null;
-        const isAuthFailure = (msg) => /\b401\b|\b403\b|token_expired|token.*expir|invalid.?token|token.?invalid|not.?login|unauthorized|jwt.*失效|凭证.*失效|登录.*过期|未登录|已失效|已过期|重新登录/i.test(String(msg || ''));
+        const isAuthFailure = isActivityAuthFailure;
         const isTransientCheckin = (msg) => {
             const s = String(msg || '');
             if (!s || isNonFatalActivityMessage(s) || /\b3007\b|验证码|captcha|已达上限|未在开放期|防封/i.test(s))
@@ -208,10 +208,13 @@ export function registerAdminChannelActivityRoutes(app, deps, helpers) {
         };
         const isWrite = classifyActivity(channelId,actSpec).scheduleKind !== 'query';
         const canImmediateRetryAct = !isWrite && actSpec.category !== 'maintenance';
+        let triedRefresh = false;
         const tryRefreshSingle = async () => {
+            if (triedRefresh) return false;
+            triedRefresh = true;
             try {
                 const refreshedRes = await refreshAccountLocked(channelId, pod, account, { requireEnabled: true });
-                if (refreshedRes?.account) {
+                if (refreshedRes?.account && JSON.stringify(refreshedRes.account.credentials) !== JSON.stringify(account.credentials)) {
                     account = refreshedRes.account;
                     return true;
                 }
@@ -241,13 +244,14 @@ export function registerAdminChannelActivityRoutes(app, deps, helpers) {
                     throw firstErr;
                 }
             }
-            if (!res.success && isAuthFailure(res.message) && (await tryRefreshSingle())) {
+            if (!res.success && !res.alreadyCompleted && !res.data?.captchaRequired && isAuthFailure(res.message) && (await tryRefreshSingle())) {
                 res = await pod.executeActivity(activityId, account, params);
             }
-            else if (!res.success && (canImmediateRetryAct || beforeActivitySend(res.message)) && isTransientCheckin(res.message)) {
+            else if (!res.success && !res.alreadyCompleted && !res.data?.captchaRequired && (canImmediateRetryAct || beforeActivitySend(res.message)) && isTransientCheckin(res.message)) {
                 await new Promise((r) => setTimeout(r, process.env.VITEST || process.env.NODE_ENV === 'test' ? 30 : 1500));
                 res = await pod.executeActivity(activityId, account, params);
             }
+            if (isSkippedActivity(res)) res = { ...res, alreadyCompleted: true, data: { ...res.data, skipped: true } };
             const current = deps.accountRepo.getById(channelId, accountId);
             if (!current || (account.enabled && !current.enabled) || JSON.stringify(current.credentials) !== JSON.stringify(account.credentials)) {
                 deps.scheduler.journal.set(channelId,activityId,[accountId],{state:'uncertain'});
@@ -380,7 +384,7 @@ export function registerAdminChannelActivityRoutes(app, deps, helpers) {
                 success: false,
                 message,
             });
-            deps.scheduler.finishActivity(channelId,activityId,accountId,{success:false,message},{uncertain:isWrite});
+            deps.scheduler.finishActivity(channelId,activityId,accountId,{success:false,message},{uncertain:isWrite && !isAuthFailure(message) && !beforeActivitySend(message)});
             return reply.code(502).send({ channelId, activityId, accountId, result: { success: false, message } });
         } finally {
             deps.scheduler.runningActivities.delete(lockKey);

@@ -1,4 +1,4 @@
-import { buildGlobalActivityCatalog, getPrimaryCheckinActivity } from '../core/scheduler/activity-catalog.js';
+import { buildGlobalActivityCatalog, getPrimaryCheckinActivity, isSkippedActivity } from '../core/scheduler/activity-catalog.js';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -1033,6 +1033,8 @@ export function registerAdminGlobalResourceRoutes(app, deps) {
         let totalSucceeded = 0;
         let totalFailed = 0;
         let skippedAlreadyDone = 0;
+        let totalSkipped = 0;
+        let totalDeferred = 0;
         for (const cid of CHANNEL_IDS) {
             if (filterCids && !filterCids.has(cid))
                 continue;
@@ -1049,6 +1051,7 @@ export function registerAdminGlobalResourceRoutes(app, deps) {
                     if (!onlyPending)
                         return true;
                     const last = latestByAcc[a.id]?.[checkinAct.id];
+                    if (last?.isToday && isSkippedActivity(last)) { totalSkipped++; return false; }
                     if (last && (last.isTodaySuccess || (last.isToday && last.success))) {
                         skippedAlreadyDone++;
                         return false;
@@ -1065,15 +1068,19 @@ export function registerAdminGlobalResourceRoutes(app, deps) {
                     onlyPending,
                     isScheduled: false,
                 });
-                const okCnt = batchRes.filter((r) => r.success).length;
-                const failCnt = batchRes.length - okCnt;
+                const okCnt = batchRes.filter(r => r.success && !r.skipped).length;
+                const skipped = batchRes.filter(r => r.skipped).length;
+                const deferred = Math.max(0, targetIds.length - batchRes.length);
+                const failCnt = batchRes.length - okCnt - skipped;
+                totalSkipped += skipped;
+                totalDeferred += deferred;
                 totalSucceeded += okCnt;
                 totalFailed += failCnt;
                 results.push({
                     channelId: cid,
                     channelName: pod.meta.name,
                     activityId: checkinAct.id,
-                    total: batchRes.length,
+                    total: batchRes.length, skipped, deferred,
                     succeeded: okCnt,
                     failed: failCnt,
                 });
@@ -1084,7 +1091,7 @@ export function registerAdminGlobalResourceRoutes(app, deps) {
             triggeredChannels,
             totalSucceeded,
             totalFailed,
-            skippedAlreadyDone,
+            skippedAlreadyDone, totalSkipped, totalDeferred,
             results,
         };
     });

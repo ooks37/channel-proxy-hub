@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import { isSkippedActivity } from '../../core/scheduler/activity-catalog.js';
 import path from 'node:path';
 import { computeCreditTokenRatios, deleteRatioOverride, getBillingProfile, saveRatioOverride } from './credit-token-ratios.js';
 import { assertBackupHeadroom, runOnlineSqliteBackup } from '../../core/system/sqlite-backup.js';
@@ -302,7 +303,7 @@ export class StatsRepo {
     }
     recordActivity(entry) {
         const now = entry.createdAt ?? Date.now();
-        let cleanMsg = entry.message;
+        let cleanMsg = String(entry.message ?? '');
         if (typeof cleanMsg === 'string' && /<(?:!doctype|html|head|body|title|center)\b/i.test(cleanMsg)) {
             const titleMatch = cleanMsg.match(/<title[^>]*>([\s\S]*?)<\/title>/i);
             const prefixMatch = cleanMsg.match(/^(.*?HTTP\s+\d{3})[\s:：-]*/i);
@@ -791,7 +792,14 @@ export class StatsRepo {
         return this.queryRequestLogs({ channelId, limit }).items;
     }
     listActivityLogs(channelId, limit = 100) {
-        return this.queryActivityLogs({ channelId, limit }).items;
+        return this.queryActivityLogs({ channelId, limit }).items.map(row => {
+            const item = { ...row, accountId: row.account_id, accountName: row.account_name,
+                activityId: row.activity_id, activityName: row.activity_name, createdAt: row.created_at,
+                alreadyCompleted: Boolean(row.already_completed), rewardSummary: row.reward_summary };
+            let skipped = false;
+            try { skipped = JSON.parse(row.raw_detail_json || 'null')?.skipped === true; } catch { /* legacy */ }
+            return { ...item, skipped: skipped || isSkippedActivity(item) };
+        });
     }
     getLatestActivitiesByChannel(channelId) {
         const rows = this.db
@@ -854,6 +862,7 @@ export class StatsRepo {
                 rewardSummary: r.reward_summary ? String(r.reward_summary) : null,
                 message: String(r.message || ''),
                 rawDetail,
+                skipped: isSkippedActivity({ rawDetail, message: r.message, rewardSummary: r.reward_summary }),
                 createdAt,
                 isToday,
             };

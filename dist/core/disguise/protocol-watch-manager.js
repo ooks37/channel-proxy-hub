@@ -580,7 +580,13 @@ export class ProtocolWatchManager {
       try {
         actRows = this.db?.prepare?.(
           `SELECT channel_id, account_id, activity_id, activity_name, success, already_completed, message, created_at
-           FROM channel_activity_logs WHERE created_at >= ? ORDER BY created_at DESC, id DESC LIMIT 30000`,
+           FROM channel_activity_logs WHERE created_at >= ?
+             AND COALESCE(reward_summary,'') NOT IN ('网页态跳过','无活动')
+             AND COALESCE(message,'') NOT LIKE '%今日暂无新入账福利%'
+             AND COALESCE(message,'') NOT LIKE '%暂无可领取的签到活动%'
+             AND COALESCE(message,'') NOT LIKE '%未检测到可领取的签到活动%'
+             AND CASE WHEN json_valid(raw_detail_json) THEN COALESCE(json_extract(raw_detail_json,'$.skipped'),0) ELSE 0 END != 1
+           ORDER BY created_at DESC, id DESC LIMIT 30000`,
         )?.all(actSince) || [];
       } catch { activityReadOk = false; }
       const byAct = {};

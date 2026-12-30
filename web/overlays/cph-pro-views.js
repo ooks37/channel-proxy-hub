@@ -1,11 +1,15 @@
-import { AddRoute } from './cph-add-route.js?v=1.26.3';
-import { healthPanel } from './cph-update-health.js?v=1.26.3';
-import { createVisibility } from './cph-visibility.js?v=1.26.3';
+import { AddRoute } from './cph-add-route.js?v=1.26.4';
+import { healthPanel } from './cph-update-health.js?v=1.26.4';
+import { createVisibility } from './cph-visibility.js?v=1.26.4';
 /* Auto-compiled via @vue/compiler-sfc 3.5.46 */
-import { create_CreditTokenRatioTab } from './cph-ratio-calc.js?v=1.26.3';
-export { create_GlobalRouterView } from './cph-router-pro.js?v=1.26.3';
+import { create_CreditTokenRatioTab } from './cph-ratio-calc.js?v=1.26.4';
+export { create_GlobalRouterView } from './cph-router-pro.js?v=1.26.4';
 // ── Shared UX helpers (single source for version / units / danger confirms / skeleton / pager) ──
-const CPH_APP_VERSION = '1.18.5';
+function checkinOutcome(res) {
+  return `本次成功 ${res.totalSucceeded || 0} · 今日已完成 ${res.skippedAlreadyDone || 0} · 无活动或不适用 ${res.totalSkipped || 0} · 暂缓 ${res.totalDeferred || 0} · 失败 ${res.totalFailed || 0}`;
+}
+
+const CPH_APP_VERSION = new URL(import.meta.url).searchParams.get('v') || globalThis.__CPH_BUNDLE_VER__ || '—';
 function cphTrimNum(v, dec) { return v.toFixed(dec).replace(/\.?0+$/, ''); }
 // Axis/token unit ladder: 亿 → 万 → K → raw. Never renders a nonzero tick as「0亿」.
 function cphFmtAxis(v) {
@@ -987,11 +991,7 @@ async function runAllCheckins() {
       body: JSON.stringify({ onlyPending: true }),
       timeoutMs: 90000,
     });
-    if (res.triggeredChannels === 0) {
-      emit('notify', res.skippedAlreadyDone > 0 ? `今日全部 ${res.skippedAlreadyDone} 个活跃账号均已完成签到` : '当前暂无可执行签到的活跃账号');
-    } else {
-      emit('notify', `全站补签完成：处理 ${res.triggeredChannels} 个专区，成功 ${res.totalSucceeded} 号${res.totalFailed ? `（失败 ${res.totalFailed}）` : ''}`);
-    }
+    emit('notify', checkinOutcome(res));
     await loadOverview(true);
     emit('refresh-sidebar');
   } catch (err) {
@@ -6476,6 +6476,7 @@ export function create_ActivitiesTabPro() {
           if (prev.status === 'claimable') return { state: 'pending', label: prev.label || '可领取', cls: 'amber', detail: prev.detail || '', ts: prev.checkedAt };
           if (prev.status === 'ineligible') return { state: 'ineligible', label: prev.label || '暂未开窗', cls: '', detail: prev.detail || '', ts: prev.checkedAt };
         }
+        if (last?.isToday && (last.skipped || last.rawDetail?.skipped || ['网页态跳过', '无活动'].includes(last.rewardSummary))) return { state: 'ineligible', label: '跳过', cls: '', detail: last.message, ts: last.createdAt };
         if (last && (last.isTodaySuccess || (last.isToday && last.success))) {
           return { state: 'done', label: '今日已完成', cls: 'green', detail: last.rewardSummary || last.message, ts: last.createdAt };
         }
@@ -6898,7 +6899,7 @@ export function create_ActivitiesTabPro() {
                       h('td', { class: 'tabular text-muted', style: { 'font-size': '11.5px', 'white-space': 'nowrap' } }, fmtShortTime(lg.createdAt)),
                       h('td', null, lg.accountName || lg.accountId),
                       h('td', null, lg.activityName || lg.activityId),
-                      h('td', null, [h('span', { class: `pill ${lg.success ? 'green' : 'red'}` }, lg.success ? (lg.alreadyCompleted ? '已完成' : '成功') : '失败')]),
+                      h('td', null, [h('span', { class: `pill ${lg.skipped ? '' : lg.success ? 'green' : 'red'}` }, lg.skipped ? '跳过' : lg.success ? ((lg.alreadyCompleted ?? lg.already_completed) ? '已完成' : '成功') : '失败')]),
                       h('td', { style: { 'font-size': '12px', color: 'var(--ink-secondary)' } }, (lg.rewardSummary ? `[${lg.rewardSummary}] ` : '') + (lg.message || '')),
                     ])
                   ) : [h('tr', null, [h('td', { colspan: '5', class: 'text-muted', style: { 'text-align': 'center', padding: '18px' } }, loading.value ? '正在加载执行流水…' : '暂无执行流水')])]),
@@ -7249,7 +7250,7 @@ export function create_AiAssistantView() {
                 h('div', { class: 'panel' }, [
                   h('div', { class: 'panel-header' }, [h('div', { class: 'panel-title' }, '全站活动态势快照')]),
                   h('div', { class: 'panel-body', style: { display: 'flex', 'flex-direction': 'column', gap: '8px', 'font-size': '12.5px' } }, sum ? [
-                    h('div', { class: 'row', style: { 'justify-content': 'space-between' } }, [h('span', { class: 'text-muted' }, '每日签到（今日待签）'), h('strong', { class: sum.dailyCheckin.pendingAccountRuns > 0 ? 'text-amber' : 'text-emerald' }, `${sum.dailyCheckin.pendingAccountRuns} 号待签 / ${sum.dailyCheckin.doneAccountRuns} 已签`)]),
+                    h('div', { class: 'row', style: { 'justify-content': 'space-between' } }, [h('span', { class: 'text-muted' }, '每日签到（今日待签）'), h('strong', { class: sum.dailyCheckin.pendingAccountRuns > 0 ? 'text-amber' : 'text-emerald' }, `${sum.dailyCheckin.pendingAccountRuns} 号待签 / ${sum.dailyCheckin.doneAccountRuns} 已签 / ${sum.dailyCheckin.skippedAccountRuns || 0} 跳过`)]),
                     h('div', { class: 'row', style: { 'justify-content': 'space-between' } }, [h('span', { class: 'text-muted' }, '一次性活动（未领）'), h('strong', { style: { color: sum.oneTime.unclaimedAccountRuns > 0 ? '#7c3aed' : '#059669' } }, `${sum.oneTime.unclaimedAccountRuns} 项待领 / ${sum.oneTime.claimedAccountRuns} 已领`)]),
                     h('div', { class: 'row', style: { 'justify-content': 'space-between' } }, [h('span', { class: 'text-muted' }, '长期固定时段活动'), h('strong', null, `${sum.scheduledRecurring.totalActs} 项 · ${sum.scheduledRecurring.activeSchedules} 定时运行中`)]),
                   ] : [h('div', { class: 'text-muted' }, loadingCatalog.value ? '加载全站活动目录中...' : '暂无数据')]),
@@ -8253,11 +8254,7 @@ export function create_CreditsHubView() {
             body: JSON.stringify({ onlyPending: true }),
             timeoutMs: 90000,
           });
-          if (res.triggeredChannels === 0) {
-            emit('notify', res.skippedAlreadyDone > 0 ? `今日全部 ${res.skippedAlreadyDone} 个活跃账号均已完成签到` : '当前暂无可执行签到的活跃账号');
-          } else {
-            emit('notify', `全站补签完成：处理 ${res.triggeredChannels} 个专区，成功 ${res.totalSucceeded} 号${res.totalFailed ? `（失败 ${res.totalFailed}）` : ''}`);
-          }
+          emit('notify', checkinOutcome(res));
           await loadData(true);
           emit('refresh-sidebar');
         } catch (err) {
