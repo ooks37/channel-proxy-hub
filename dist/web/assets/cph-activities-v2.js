@@ -804,6 +804,9 @@ export function create_ActivitiesTabProV2() {
             : null,
 
           /* Live Running / Retry Banner */
+          h('div', { class: 'text-muted', style: { 'font-size': '11.5px', 'margin-bottom': '6px' } },
+            '全天容错策略：超时/网络/5xx 立即重试 1 次 + 7 轮递进退避（5m → 4h，跨午夜前 23:40 末次补签）+ 每日 12:30 / 16:30 / 20:30 / 22:30 自动兜底补签' +
+            (scheduleStatus.value.catchup ? ` · 最近兜底 ${fmtBjClock(scheduleStatus.value.catchup.at)} (${scheduleStatus.value.catchup.activityId} ${scheduleStatus.value.catchup.ok}/${scheduleStatus.value.catchup.attempted})` : '')),
           scheduleStatus.value.recovery ? h('div',{class:'text-muted'},`重启补签 ${fmtBjClock(scheduleStatus.value.recovery.at)} · ${scheduleStatus.value.recovery.activityId} · 成功 ${scheduleStatus.value.recovery.ok}/${scheduleStatus.value.recovery.attempted}`) : null,
           scheduleStatus.value.review?.length ? h('div',{class:'cph-av2-live-banner'},
             scheduleStatus.value.review.map((e,i) => h('span',{key:i},`${e.activityId} · ${e.accountName || ""} · ${fmtBjClock(e.at)} · ${{running:'中断待核对',uncertain:'结果未知，请核对后再执行',failed:'执行失败',expired:'重试窗口已结束',exhausted:'重试已用尽'}[e.state] || '待核对'}`))) : null,

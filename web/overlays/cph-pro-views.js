@@ -1,9 +1,9 @@
-import { AddRoute } from './cph-add-route.js?v=1.26.0';
-import { healthPanel } from './cph-update-health.js?v=1.26.0';
-import { createVisibility } from './cph-visibility.js?v=1.26.0';
+import { AddRoute } from './cph-add-route.js?v=1.26.1';
+import { healthPanel } from './cph-update-health.js?v=1.26.1';
+import { createVisibility } from './cph-visibility.js?v=1.26.1';
 /* Auto-compiled via @vue/compiler-sfc 3.5.46 */
-import { create_CreditTokenRatioTab } from './cph-ratio-calc.js?v=1.26.0';
-export { create_GlobalRouterView } from './cph-router-pro.js?v=1.26.0';
+import { create_CreditTokenRatioTab } from './cph-ratio-calc.js?v=1.26.1';
+export { create_GlobalRouterView } from './cph-router-pro.js?v=1.26.1';
 // ── Shared UX helpers (single source for version / units / danger confirms / skeleton / pager) ──
 const CPH_APP_VERSION = '1.18.5';
 function cphTrimNum(v, dec) { return v.toFixed(dec).replace(/\.?0+$/, ''); }

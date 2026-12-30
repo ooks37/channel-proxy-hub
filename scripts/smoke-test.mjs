@@ -16819,3 +16819,32 @@ test("110. Autonomous Self-Iterating Upgrade Engine — Experience Store, Canary
     }
     assert.ok(pwJs.includes("canary-verified"), "cph-protocol-watch.js missing canary-verified label");
 });
+
+test("111. Check-in & Activity Full-Day Fault Tolerance — Chinese Timeout/5xx Retry, 7-Round Backoff, Catch-Up Sweep Routes & UI Parity (v1.26.1)", async () => {
+    const fsMod = await import("node:fs");
+    const { RETRY_DELAYS_MS, DAILY_CATCHUP_CRON, isRetryableScheduledFailure, isDefiniteRetryableFailure } = await import("../dist/core/scheduler/channel-scheduler.js");
+
+    assert.ok(RETRY_DELAYS_MS.length >= 7, "progressive retry ladder must span across the day");
+    assert.equal(DAILY_CATCHUP_CRON, "30 12,16,20,22 * * *");
+    assert.equal(isRetryableScheduledFailure("请求超时 (20000ms)"), true);
+    assert.equal(isDefiniteRetryableFailure("请求超时 (12000ms)"), true);
+    assert.equal(isDefiniteRetryableFailure("HTTP 503: Activity service is temporarily unavailable."), true);
+    assert.equal(isDefiniteRetryableFailure("read ECONNRESET"), false);
+
+    const app = await buildApp({ dbPath: ":memory:", disableScheduler: true });
+    try {
+        const chRes = await app.inject({ method: "POST", url: "/api/channels/workbuddy-cn/activities/catchup", payload: { force: true } });
+        assert.equal(chRes.statusCode, 200);
+        assert.equal(chRes.json().ok, true);
+        assert.equal(chRes.json().scheduleStatus.catchupCron, DAILY_CATCHUP_CRON);
+
+        const glRes = await app.inject({ method: "POST", url: "/api/global/activities/catchup", payload: { force: false } });
+        assert.equal(glRes.statusCode, 200);
+        assert.equal(glRes.json().ok, true);
+    } finally {
+        await app.close();
+    }
+
+    const actJs = fsMod.readFileSync(new URL("../dist/web/assets/cph-activities-v2.js", import.meta.url), "utf8");
+    assert.ok(actJs.includes("全天容错策略"), "cph-activities-v2.js missing full-day fault-tolerance banner");
+});

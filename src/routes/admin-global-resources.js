@@ -1748,6 +1748,21 @@ export function registerAdminGlobalResourceRoutes(app, deps) {
             return reply.code(status).send({ error: err?.message || '启动版本回滚失败' });
         }
     });
+    app.post('/api/global/activities/catchup', async (req, reply) => {
+        if (!deps.scheduler?.runDailyCatchupSweep) {
+            return reply.code(503).send({ error: '活动调度模块不可用' });
+        }
+        try {
+            const channelIds = Array.isArray(req.body?.channelIds) ? req.body.channelIds : null;
+            return await deps.scheduler.runDailyCatchupSweep({
+                channelIds,
+                force: Boolean(req.body?.force),
+            });
+        }
+        catch (err) {
+            return reply.code(500).send({ ok: false, error: err?.message || '触发全局兜底补签失败' });
+        }
+    });
     // ── 6b. Optional Built-in Client Disguise Watch (official version tracker + audit) ──
     app.get('/api/system/disguise-watch/status', async (_req, reply) => {
         if (!deps.disguiseWatchManager) {

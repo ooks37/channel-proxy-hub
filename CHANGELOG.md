@@ -7,6 +7,21 @@ All notable releases of **Channel Proxy Hub** follow [Semantic Versioning](https
 
 ---
 
+## [v1.26.1] — 2026-12-30
+
+### 签到与日常活动全天容错与自动兜底补签引擎
+
+- **修复中文超时与明确上游错误不重试缺陷（`channel-scheduler.js`）**：
+  - `isRetryableScheduledFailure` / `isTransientCheckinFailure` / `isDefiniteRetryableFailure` 新增中文 `请求超时` / `超时`、`temporarily unavailable`、`HTTP 5xx`、`429`、`Proxy connection timed out`、`aborted`、`TLS` 等识别，消除因“请求超时 (20000ms)”或“HTTP 503”被直接判死或误归为 `uncertain` 导致全天漏签的问题；同时保留原始未捕获写套接字中断（如 `read ECONNRESET`）的 `uncertain` 防重放保护。
+  - 发送前网络/代理连接超时自动驱逐失效代理连接池（`agentFactory.evictAccount`）后立即重试 1 次。
+- **7 轮全天递进退避 + 午夜前末次保底**：
+  - 退避队列从 3 轮（仅覆盖约 2 小时）升级为 **7 轮递进退避（`5m → 15m → 30m → 1h → 2h → 3h → 4h`，覆盖全天约 10.8 小时）**；长退避跨午夜时自动钳位至北京时间 `23:40` 执行当天最后一次补签，不再过早放弃。
+- **每日 4 轮自动兜底补签巡检（`12:30 / 16:30 / 20:30 / 22:30 Asia/Shanghai`）**：
+  - 新增 `startDailyCatchupMonitor` / `runDailyCatchupSweep`：对已过当日计划时间仍未签到成功的启用账号自动补签；自动跳过已成功、正在执行、`uncertain`、人机滑块（3007）及未重登的永久失效鉴权，而**当早间 401 失败的账号重新登录/续期后自动清理旧失败状态并补签**。
+  - 修复 `recoverMissed` 因常规额度/令牌刷新推进 `account.updatedAt` 而错误跳过重启补签的缺陷，并放宽支持多时段/按周 Cron。
+- **新增接口与控制台展示**：
+  - 新增 `POST /api/channels/:channelId/activities/catchup` 与 `POST /api/global/activities/catchup`；`cph-activities-v2.js` 展示全天容错策略与最近兜底补签结果。
+
 ## [v1.26.0] — 2026-12-30
 
 ### 自主迭代升级闭环引擎（智能解包、防误判、主动金丝雀校验、自动回滚降级自愈与经验库）

@@ -60,6 +60,20 @@ export function registerAdminChannelActivityRoutes(app, deps, helpers) {
             scheduleStatus: deps.scheduler.getChannelScheduleStatus?.(channelId) || { jobs: [], running: [], pendingRetries: [] },
         };
     });
+    app.post('/api/channels/:channelId/activities/catchup', async (req, reply) => {
+        const channelId = assertChannelId(req, reply);
+        if (!channelId)
+            return;
+        const out = await deps.scheduler.runDailyCatchupSweep({
+            channelIds: [channelId],
+            force: req.body?.force !== false,
+        });
+        return {
+            channelId,
+            ...out,
+            scheduleStatus: deps.scheduler.getChannelScheduleStatus?.(channelId) || null,
+        };
+    });
     app.post('/api/channels/:channelId/activities/preview', async (req, reply) => {
         const channelId = assertChannelId(req, reply);
         if (!channelId)
