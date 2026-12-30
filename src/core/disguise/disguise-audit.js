@@ -271,6 +271,8 @@ function validArtifactVersion(raw) {
     return v;
 }
 
+export const VERSION_ONLY_CLIENT_KEYS = Object.freeze(['doubao']);
+
 /** Resolve the official download URL for one client key + version (best effort). */
 export async function resolveArtifactUrl(key, version) {
     try {
@@ -300,13 +302,41 @@ export async function resolveArtifactUrl(key, version) {
             case 'codearts':
                 return { url: `https://marketplace.visualstudio.com/_apis/public/gallery/publishers/HuaweiCloud/vsextensions/vscode-codebot/${version}/vspackage` };
             case 'modelscopeSdk': {
-                const d = await fetchJson('https://pypi.org/pypi/modelscope/json');
-                const u = (d?.urls || []).find((x) => /\.tar\.gz$/.test(x.filename || ''))?.url || d?.urls?.[0]?.url;
-                return u ? { url: u } : { skipped: 'no sdist url in pypi metadata' };
+                try {
+                    const d = await fetchJson('https://pypi.org/pypi/modelscope/json');
+                    const u = (d?.urls || []).find((x) => /\.tar\.gz$/.test(x.filename || ''))?.url || d?.urls?.[0]?.url;
+                    if (u) return { url: u };
+                }
+                catch { /* fallback to Aliyun mirror */ }
+                const html = await fetchText('https://mirrors.aliyun.com/pypi/simple/modelscope/', { headers: { Accept: 'text/html,*/*' } });
+                const safeVer = validArtifactVersion(version);
+                let bestUrl = null;
+                for (const m of html.matchAll(/href=["']([^"']*modelscope-([0-9.]+)(?:\.tar\.gz|-py3[^"']*\.whl))(?:#[^"']*)?["']/gi)) {
+                    if (safeVer && m[2] === safeVer) {
+                        bestUrl = new URL(m[1], 'https://mirrors.aliyun.com/pypi/simple/modelscope/').toString();
+                        if (m[1].endsWith('.tar.gz')) break;
+                    }
+                    else if (!bestUrl) {
+                        bestUrl = new URL(m[1], 'https://mirrors.aliyun.com/pypi/simple/modelscope/').toString();
+                    }
+                }
+                return bestUrl ? { url: bestUrl } : { skipped: 'no sdist url in pypi metadata' };
             }
             case 'qoder': {
-                const d = await fetchJson('https://registry.npmmirror.com/@qoder-ai/qodercli/latest');
-                return d?.dist?.tarball ? { url: d.dist.tarball } : { skipped: 'no dist.tarball' };
+                const safeVer = validArtifactVersion(version);
+                const candidates = [];
+                for (const reg of ['https://registry.npmmirror.com', 'https://registry.npmjs.org']) {
+                    if (safeVer) candidates.push(`${reg}/@qoder-ai/qodercli/${safeVer}`);
+                    candidates.push(`${reg}/@qoder-ai/qodercli/latest`);
+                }
+                for (const u of candidates) {
+                    try {
+                        const d = await fetchJson(u);
+                        if (d?.dist?.tarball) return { url: d.dist.tarball, ...(d.dist.integrity ? { integrity: d.dist.integrity } : {}) };
+                    }
+                    catch { /* try next registry */ }
+                }
+                return { skipped: 'no dist.tarball for @qoder-ai/qodercli' };
             }
             case 'opencode': {
                 const d = await fetchJson(`https://api.github.com/repos/anomalyco/opencode/releases/tags/v${version}`);
@@ -331,8 +361,20 @@ export async function resolveArtifactUrl(key, version) {
                 return d?.url ? { url: d.url } : { skipped: 'no url field' };
             }
             case 'phanthyLauncher': {
-                const d = await fetchJson('https://registry.npmmirror.com/phanthy-code-launcher/latest');
-                return d?.dist?.tarball ? { url: d.dist.tarball } : { skipped: 'no dist.tarball' };
+                const safeVer = validArtifactVersion(version);
+                const candidates = [];
+                for (const reg of ['https://registry.npmmirror.com', 'https://registry.npmjs.org']) {
+                    if (safeVer) candidates.push(`${reg}/phanthy-code-launcher/${safeVer}`);
+                    candidates.push(`${reg}/phanthy-code-launcher/latest`);
+                }
+                for (const u of candidates) {
+                    try {
+                        const d = await fetchJson(u);
+                        if (d?.dist?.tarball) return { url: d.dist.tarball };
+                    }
+                    catch { /* try next registry */ }
+                }
+                return { skipped: 'no dist.tarball for phanthy-code-launcher' };
             }
             case 'chrome':
                 return { url: `https://storage.googleapis.com/chrome-for-testing-public/${version}/win64/chrome-win64.zip` };
@@ -363,13 +405,45 @@ export async function resolveArtifactUrl(key, version) {
                 return { skipped: 'no dist.tarball for gemini-cli package' };
             }
             case 'kiro': {
-                const d = await fetchJson('https://prod.download.desktop.kiro.dev/stable/metadata-win32-x64-user-stable.json');
-                const u = d?.releases?.[0]?.updateTo?.url || d?.url;
-                return u ? { url: u } : { skipped: 'no url in kiro metadata' };
+                // Prefer official Linux .tar.gz or macOS .zip archive over Windows Inno Setup .exe so
+                // native tar/unzip extracts resources/app cleanly without Windows installer unpack limits.
+                const sources = [
+                    { url: 'https://prod.download.desktop.kiro.dev/stable/metadata-linux-x64-stable.json', extRe: /\.tar\.gz$|\.tgz$/i },
+                    { url: 'https://prod.download.desktop.kiro.dev/stable/metadata-darwin-arm64-stable.json', extRe: /\.zip$/i },
+                    { url: 'https://prod.download.desktop.kiro.dev/stable/metadata-win32-x64-user-stable.json', extRe: /\.exe$|\.zip$/i },
+                ];
+                for (const src of sources) {
+                    try {
+                        const d = await fetchJson(src.url);
+                        const rels = Array.isArray(d?.releases) ? d.releases : [];
+                        const match = rels.find((r) => src.extRe.test(String(r?.updateTo?.url || '')))
+                            || rels.find((r) => !/\.(?:pem|bin|sig|asc|sha256)$/i.test(String(r?.updateTo?.url || '')));
+                        const u = match?.updateTo?.url || (src.extRe.test(String(d?.url || '')) ? d.url : null);
+                        if (u) return { url: u };
+                    }
+                    catch { /* try next platform */ }
+                }
+                return { skipped: 'no url in kiro metadata' };
             }
             case 'trae': {
                 const d = await fetchJson('https://api.trae.ai/icube/api/v1/native/version/trae/latest?platform=win32&arch=x64');
-                const u = d?.data?.manifest?.win32?.versions?.[0]?.url || d?.data?.manifest?.win32?.download?.[0]?.x64;
+                const manifest = d?.data?.manifest || {};
+                const linuxVers = Array.isArray(manifest?.linux?.versions) ? manifest.linux.versions : [];
+                const regionOrder = ['sg', 'va', 'cn', 'usttp'];
+                const pickLinux = (arch) => {
+                    const cands = linuxVers.filter((v) => v?.url && String(v.arch || '').toLowerCase() === arch);
+                    if (!cands.length) return null;
+                    const exact = version ? cands.filter((v) => String(v.version || '') === String(version)) : [];
+                    const pool = exact.length ? exact : cands;
+                    for (const reg of regionOrder) {
+                        const hit = pool.find((v) => String(v.region || '').toLowerCase() === reg);
+                        if (hit?.url) return hit.url;
+                    }
+                    return pool[0]?.url || null;
+                };
+                const linuxUrl = pickLinux('x64.tar.gz') || pickLinux('arm64.tar.gz');
+                if (linuxUrl) return { url: linuxUrl };
+                const u = manifest?.win32?.versions?.[0]?.url || manifest?.win32?.download?.[0]?.x64;
                 return u ? { url: u } : { skipped: 'no url in trae manifest' };
             }
             case 'loomy': {
@@ -378,9 +452,18 @@ export async function resolveArtifactUrl(key, version) {
                 return u ? { url: u } : { skipped: 'no public installer URL in loomy version JSON' };
             }
             case 'kimiCodeCli': {
-                const d = await fetchJson('https://pypi.org/pypi/kimi-cli/json');
-                const u = (d?.urls || []).find((x) => /.tar.gz$/.test(x.filename || ''))?.url || d?.urls?.[0]?.url;
-                return u ? { url: u } : { skipped: 'no sdist url in pypi metadata' };
+                try {
+                    const d = await fetchJson('https://pypi.org/pypi/kimi-cli/json');
+                    const u = (d?.urls || []).find((x) => /\.tar\.gz$/.test(x.filename || ''))?.url || d?.urls?.[0]?.url;
+                    if (u) return { url: u };
+                }
+                catch { /* fallback to Aliyun mirror */ }
+                const html = await fetchText('https://mirrors.aliyun.com/pypi/simple/kimi-cli/', { headers: { Accept: 'text/html,*/*' } });
+                let bestUrl = null;
+                for (const m of html.matchAll(/href=["']([^"']*kimi[_-]cli-[0-9.]+(?:\.tar\.gz|-py3[^"']*\.whl))(?:#[^"']*)?["']/gi)) {
+                    bestUrl = new URL(m[1], 'https://mirrors.aliyun.com/pypi/simple/kimi-cli/').toString();
+                }
+                return bestUrl ? { url: bestUrl } : { skipped: 'no sdist url in pypi metadata' };
             }
             case 'openaiJs': {
                 const safeVer = validArtifactVersion(version);

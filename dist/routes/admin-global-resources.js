@@ -1790,6 +1790,21 @@ export function registerAdminGlobalResourceRoutes(app, deps) {
             return reply.code(500).send({ error: err?.message || '伪装审计失败' });
         }
     });
+    app.post('/api/system/disguise-watch/recover', async (req, reply) => {
+        if (!deps.disguiseWatchManager) {
+            return reply.code(503).send({ error: '客户端伪装监控模块不可用' });
+        }
+        try {
+            const queued = deps.disguiseWatchManager.recoverPendingRetries({
+                trigger: 'manual-recover',
+                force: Boolean(req.body?.force),
+            });
+            return { ok: true, queued, count: queued.length };
+        }
+        catch (err) {
+            return reply.code(500).send({ ok: false, error: err?.message || '触发自主迭代恢复失败' });
+        }
+    });
     app.post('/api/system/disguise-watch/action', async (req, reply) => {
         if (!deps.disguiseWatchManager) {
             return reply.code(503).send({ error: '客户端伪装监控模块不可用' });

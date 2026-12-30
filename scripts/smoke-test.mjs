@@ -16758,3 +16758,64 @@ test("109. Default-On Auto-Update & Disguise-Watch Policy, PhanthyWork 0.0.0 URL
         resetDynamicClientVersions();
     }
 });
+
+test("110. Autonomous Self-Iterating Upgrade Engine — Experience Store, Canary Verification, False-Positive Endpoint Filter, Retry/Recover API & UI Parity (v1.26.0)", async () => {
+    const fsMod = await import("node:fs");
+    const { createDatabase } = await import("../dist/db/index.js");
+    const { UpgradeExperienceStore } = await import("../dist/core/disguise/upgrade-experience.js");
+    const { isMaterialEndpointChange } = await import("../dist/core/disguise/disguise-ai-analyzer.js");
+
+    // 1. Experience Store persists across DB reload and generates adaptive hints after rollback
+    const db = createDatabase(":memory:");
+    try {
+        const store = new UpgradeExperienceStore({ db });
+        store.recordRollback({
+            key: "zcode",
+            from: "4.2.1",
+            to: "4.2.4",
+            reason: "HTTP 400 header rejected",
+            overrideSummary: { userAgent: "", headerKeys: ["X-Bad"] },
+        });
+        const reloaded = new UpgradeExperienceStore({ db });
+        const ctx = reloaded.getClientContext("zcode");
+        assert.equal(ctx.recommendedInitialStrategy, "version-only-safe");
+        assert.ok(ctx.hints.some((h) => h.includes("历史回滚提示")));
+        reloaded.recordSuccess({ key: "zcode", from: "4.2.1", to: "4.2.4", strategy: "version-only-safe", appliedOverrides: false, canaryStatus: "passed", attempt: 2 });
+        assert.equal(reloaded.getSummary().metrics.totalConverged, 1);
+        assert.equal(reloaded.getSummary().metrics.totalAutoHealed, 1);
+    } finally {
+        db.close();
+    }
+
+    // 2. Material endpoint change classifier separates unchanged audit notes from real breaking paths
+    assert.equal(isMaterialEndpointChange({ field: "Endpoint", before: "/v1/a", after: "cdn.releases", reason: "属发布分发域名，不影响推理接口路径" }), false);
+    assert.equal(isMaterialEndpointChange({ field: "Endpoint", before: "/v1/chat", after: "/v2/chat", reason: "推理路径升级" }), true);
+
+    // 3. Live app exposes experience, recover endpoint, and retry/clear-quarantine actions
+    const app = await buildApp({ dbPath: ":memory:", disableScheduler: true });
+    try {
+        const stRes = await app.inject({ method: "GET", url: "/api/system/disguise-watch/status" });
+        assert.equal(stRes.statusCode, 200);
+        const st = stRes.json();
+        assert.ok(st.experience && typeof st.experience.metrics?.totalConverged === "number");
+        assert.ok(st.rollout && typeof st.rollout.stalledCount === "number");
+
+        const recRes = await app.inject({ method: "POST", url: "/api/system/disguise-watch/recover", payload: { force: false } });
+        assert.equal(recRes.statusCode, 200);
+        assert.equal(recRes.json().ok, true);
+
+        const cqRes = await app.inject({ method: "POST", url: "/api/system/disguise-watch/action", payload: { action: "clear-quarantine", key: "zcode", to: "4.2.4" } });
+        assert.equal(cqRes.statusCode, 200);
+        assert.equal(cqRes.json().ok, true);
+    } finally {
+        await app.close();
+    }
+
+    // 4. UI overlay parity
+    const proJs = fsMod.readFileSync(new URL("../dist/web/assets/cph-pro-views.js", import.meta.url), "utf8");
+    const pwJs = fsMod.readFileSync(new URL("../dist/web/assets/cph-protocol-watch.js", import.meta.url), "utf8");
+    for (const marker of ["/api/system/disguise-watch/recover", "自主迭代经验库", "立即重试迭代", "立即触发自主迭代"]) {
+        assert.ok(proJs.includes(marker), "cph-pro-views.js missing autonomous iteration marker: " + marker);
+    }
+    assert.ok(pwJs.includes("canary-verified"), "cph-protocol-watch.js missing canary-verified label");
+});

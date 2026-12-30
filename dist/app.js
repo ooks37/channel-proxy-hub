@@ -34,6 +34,8 @@ import { PromptSanitizer } from './core/disguise/prompt-sanitizer.js';
 import { DisguiseWatchManager } from './core/disguise/disguise-watch-manager.js';
 import { ProtocolWatchManager } from './core/disguise/protocol-watch-manager.js';
 import { analyzeAndPlanDisguiseUpgrade } from './core/disguise/disguise-ai-analyzer.js';
+import { verifyDeployedClient } from './core/disguise/canary-verifier.js';
+import { UpgradeExperienceStore } from './core/disguise/upgrade-experience.js';
 import { CLIENT_VERSION_DEFAULTS } from './core/disguise/version-sync.js';
 import { ProtocolSyncManager } from './core/disguise/protocol-sync-manager.js';
 import { GatewayResponseCache } from './core/cache/response-cache.js';
@@ -260,11 +262,13 @@ export async function buildApp(options = {}) {
         buildFullExportJson: () => buildFullBackupJson(backupIoDeps),
         importFullJson: (payload) => importFullBackupJson(backupIoDeps, payload),
     });
+    const upgradeExperienceStore = new UpgradeExperienceStore({ db });
     const protocolSyncManager = new ProtocolSyncManager({
         db,
         reviewFor: key => protocolWatchManager.reviewFor(key),
         notifier,
     });
+    let disguiseWatchManager = null;
     const protocolWatchManager = new ProtocolWatchManager({
         db,
         notifier,
@@ -273,11 +277,13 @@ export async function buildApp(options = {}) {
         onRollbackVersion: (key, version) => protocolSyncManager.upsertClientProtocol(
             { key, version, allowDowngrade: true }, { source: 'protocol-watch-rollback' }),
         onRollbackOverrides: (snapshot) => protocolSyncManager.restoreClientOverridesSnapshot(snapshot),
+        onAutoRollback: (info) => disguiseWatchManager?.handleLiveRollback?.(info),
     });
-    const disguiseWatchManager = new DisguiseWatchManager({
+    disguiseWatchManager = new DisguiseWatchManager({
         db,
         rootDir: path.resolve(__dirname, '..'),
         notifier,
+        experienceStore: upgradeExperienceStore,
         isAlertOnly: () => protocolWatchManager.isAlertOnly(),
         reviewFor: key => protocolWatchManager.reviewFor(key),
         onBreakingChangeDetected: (info) => {
@@ -314,6 +320,16 @@ export async function buildApp(options = {}) {
                 protocolSyncManager.upsertClientProtocol(patch, { source: overridePayload ? 'disguise-ai-upgrade' : 'disguise-deploy' });
                 if (!protocolWatchManager.recordDeploySnapshot(`post-deploy:${key}@${version}`)) throw new Error('配置已写入，但升级后快照异常，请人工核对');
             }
+        },
+        onVerifyDeploy: async (key, version) => verifyDeployedClient({ key, version, registry, accountRepo }),
+        onRecordCanary: (key, version, canary) => protocolWatchManager.recordReleaseCanary(key, version, canary),
+        onRollbackDeploy: async (key) => {
+            const st = protocolWatchManager._readState();
+            if (st.previousConfigPackage?.label !== `pre-deploy:${key}`) {
+                return { rolledBack: false, reason: 'snapshot-mismatch' };
+            }
+            protocolWatchManager.performAction({ action: 'rollback' });
+            return { rolledBack: true };
         },
         // Explicit selective "push/对接": broadcast the newly detected version to downstream nodes.
         // Push does NOT bypass deploy: local runtime version is only mutated when the admin explicitly deploys.
@@ -771,7 +787,7 @@ export async function buildApp(options = {}) {
         draining = true;
         await disguiseAiRunner.close();
     });
-    disguiseWatchManager.aiAnalyzer = async (pendingItem, { modelKey = '' } = {}) => {
+    disguiseWatchManager.aiAnalyzer = async (pendingItem, { modelKey = '', experienceContext = null, previousAttemptError = null } = {}) => {
         const invokeAi = async ({ messages, modelKey: requestedKey }) => {
             const allModels = listAssistantModels({ registry, accountRepo, modelRepo, routerRepo });
             const candidates = [];
@@ -834,6 +850,8 @@ export async function buildApp(options = {}) {
             protocolSyncManager,
             invokeAi,
             modelKey,
+            experienceContext,
+            previousAttemptError,
         });
     };
     // Serve built Vue 3 console if present

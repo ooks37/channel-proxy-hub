@@ -43,7 +43,7 @@
     var inferIncidents = incidents.filter(function (i) { return i.scope !== 'activity'; });
 
     var verification = (st.state || {}).verification;
-    var labels = { 'no-traffic': '无正式请求', insufficient: '样本不足', healthy: 'HTTP 成功率达标', degraded: '成功率下降', regression: '较升级前显著下降', unmapped: '无对应渠道', 'rolled-back': '已回滚并核对配置', 'verification-error': '验收异常，需复核' };
+    var labels = { 'no-traffic': '无正式请求', insufficient: '样本不足', healthy: 'HTTP 成功率达标', 'canary-verified': '实网金丝雀已验证', 'offline-verified': '离线配置已验证', 'no-enabled-accounts': '无启用账号已跳过', degraded: '成功率下降', regression: '较升级前显著下降', unmapped: '无对应渠道', 'rolled-back': '已回滚并核对配置', 'verification-error': '验收异常，需复核' };
     var change = (st.state || {}).configPackage?.change;
     el.innerHTML =
       '<div style="display:flex;justify-content:space-between;align-items:flex-start;gap:12px;flex-wrap:wrap">' +

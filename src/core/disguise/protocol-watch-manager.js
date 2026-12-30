@@ -81,6 +81,7 @@ export class ProtocolWatchManager {
     this.onRollbackVersion = typeof deps.onRollbackVersion === 'function' ? deps.onRollbackVersion : null;
     this.getOverridesSnapshot = typeof deps.getOverridesSnapshot === 'function' ? deps.getOverridesSnapshot : null;
     this.onRollbackOverrides = typeof deps.onRollbackOverrides === 'function' ? deps.onRollbackOverrides : null;
+    this.onAutoRollback = typeof deps.onAutoRollback === 'function' ? deps.onAutoRollback : null;
     this._revision = 0;
     this._timer = null;
     this._nextRunAt = null;
@@ -266,6 +267,34 @@ export class ProtocolWatchManager {
       return pkg;
     } catch {
       return null;
+    }
+  }
+
+  recordReleaseCanary(key, version, canary) {
+    if (!key || !version || !canary) return false;
+    try {
+      const st = this._readState();
+      const targetLabel = `post-deploy:${key}@${version}`;
+      let updated = false;
+      for (const r of st.releases || []) {
+        if (r.label === targetLabel && !r.closedAt) {
+          r.canary = { status: canary.status, summary: canary.summary || '', at: canary.at || new Date().toISOString() };
+          updated = true;
+          break;
+        }
+      }
+      if (st.configPackage?.label === targetLabel) {
+        st.configPackage.canary = { status: canary.status, summary: canary.summary || '', at: canary.at || new Date().toISOString() };
+        if (st.verification) st.verification.canary = st.configPackage.canary;
+        updated = true;
+      }
+      if (updated) {
+        this._audit(st, { type: 'release-canary', key, version, status: canary.status });
+        this._save(st);
+      }
+      return updated;
+    } catch {
+      return false;
     }
   }
 
@@ -637,6 +666,20 @@ export class ProtocolWatchManager {
         try {
           const check = verifyRelease(this.db, pkg);
           if (check) {
+            const canary = release.canary || (current ? latest?.canary : null) || null;
+            if (canary) check.canary = canary;
+            const zeroFailures = (check.channels || []).every((c) => (c.after?.failed || 0) === 0);
+            const canaryVerified = Boolean(canary && (canary.status === 'passed' || canary.status === 'offline_verified') && zeroFailures);
+            const noEnabledAccounts = channelAccountStats.size > 0
+              && check.channels.length > 0
+              && check.channels.every((c) => (channelAccountStats.get(c.id)?.enabled || 0) === 0);
+            if (check.expired && (check.status === 'no-traffic' || check.status === 'insufficient' || check.status === 'unmapped')) {
+              if (canaryVerified) {
+                check.status = canary.status === 'passed' ? 'canary-verified' : 'offline-verified';
+              } else if (check.status === 'no-traffic' && noEnabledAccounts) {
+                check.status = 'no-enabled-accounts';
+              }
+            }
             release.result = check;
             if (check.expired) release.closedAt = nowIso;
             if (current) state.verification = check;
@@ -647,10 +690,22 @@ export class ProtocolWatchManager {
               const live = getClientVersionSnapshot().clients;
               const unchanged = Object.entries(pkg.versions).every(([k, v]) => live[k]?.activeVersion === v) &&
                 (!pkg.overrides || hashOf(this.getOverridesSnapshot?.()) === hashOf(pkg.overrides));
-              if (unchanged) rollback = this.rollbackConfigPackage(state, 'channel-regression');
+              if (unchanged) {
+                rollback = this.rollbackConfigPackage(state, 'channel-regression');
+                try {
+                  this.onAutoRollback?.({
+                    key: check.key,
+                    from: pkg.change?.from || previous?.versions?.[check.key] || '',
+                    to: check.version,
+                    reason: 'channel-regression',
+                    overrideSummary: pkg.change ? { userAgent: pkg.change.userAgentChanged ? 'changed' : '', headerKeys: pkg.change.headerKeys || [] } : null,
+                  });
+                } catch { /* best-effort */ }
+              }
               else check.reason = 'configuration-changed';
             }
-            if (['regression', 'degraded'].includes(check.status) || (check.expired && check.status !== 'healthy')) {
+            const okStatuses = new Set(['healthy', 'canary-verified', 'offline-verified', 'no-enabled-accounts']);
+            if (['regression', 'degraded'].includes(check.status) || (check.expired && !okStatuses.has(check.status))) {
               const id = `release:${pkg.id}:${pkg.at}`;
               if (!state.incidents.some(i => i.id === id)) {
                 const label = current && rollback ? '已回滚，需复核' : '升级未通过验收';

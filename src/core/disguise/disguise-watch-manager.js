@@ -7,9 +7,28 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { CLIENT_VERSION_DEFAULTS, getClientVersionSnapshot, refreshAllClientVersions, compareSemver, setDynamicClientVersion, getDynamicClientVersion } from './version-sync.js';
-import { runDisguiseAudit, downloadArtifact, resolveArtifactUrl, CONSTANT_SPECS, pruneArtifactDownloads } from './disguise-audit.js';
+import { runDisguiseAudit, downloadArtifact, resolveArtifactUrl, CONSTANT_SPECS, pruneArtifactDownloads, VERSION_ONLY_CLIENT_KEYS } from './disguise-audit.js';
+import { isMaterialEndpointChange, isMaterialSchemaChange } from './disguise-ai-analyzer.js';
+import { UpgradeExperienceStore } from './upgrade-experience.js';
 
 const WATCH_FLAGS = ['enabled', 'downloadEnabled', 'auditEnabled', 'notifyWebhook', 'autoDeploy', 'autoPush', 'aiAnalyzeEnabled'];
+const MAX_AUTONOMOUS_ATTEMPTS = 4;
+const RETRY_BACKOFF_MS = (process.env.NODE_ENV === 'test' || process.env.VITEST)
+    ? [20, 40, 80, 160]
+    : [5 * 60_000, 15 * 60_000, 45 * 60_000, 120 * 60_000];
+const RECOVERY_SWEEP_MS = (process.env.NODE_ENV === 'test' || process.env.VITEST) ? 60_000 : 10 * 60_000;
+const VERSION_ONLY_SET = new Set(VERSION_ONLY_CLIENT_KEYS);
+
+function sameMajorSemver(a, b) {
+    const ma = Number(String(a || '').trim().replace(/^v/i, '').split('.')[0]);
+    const mb = Number(String(b || '').trim().replace(/^v/i, '').split('.')[0]);
+    return Number.isFinite(ma) && Number.isFinite(mb) && ma === mb;
+}
+
+function nextRetryDelayMs(attempt) {
+    const idx = Math.max(0, Math.min(RETRY_BACKOFF_MS.length - 1, (Number(attempt) || 1) - 1));
+    return RETRY_BACKOFF_MS[idx];
+}
 function validateWatchFlags(config) {
     for (const key of WATCH_FLAGS) {
         if (config[key] !== undefined && typeof config[key] !== 'boolean') throw new Error(`${key} 必须为布尔值`);
@@ -56,13 +75,43 @@ function safeJsonParse(raw, fallback) {
     }
 }
 
+// Read-only reconciliation: neither a successful probe nor a deploy log proves runtime convergence.
+export function summarizeRollout(state, clients, intervalMin, now = Date.now()) {
+    const waiting = new Map();
+    const thresholdMs = Math.max(2 * intervalMin, 60) * 60_000;
+    let unknown = 0;
+    for (const p of state.pendingUpdates || []) {
+        const active = clients[p.key]?.activeVersion;
+        if (!active || !p.to) { unknown++; continue; }
+        if (compareSemver(p.to, active) <= 0) continue;
+        const prior = waiting.get(p.key);
+        const detected = Date.parse(p.detectedAt);
+        const first = Math.min(prior?.first ?? Infinity, Number.isFinite(detected) ? detected : Infinity);
+        const latest = prior && compareSemver(prior.target, p.to) >= 0 ? prior : {
+            key: p.key, active, target: p.to, status: p.deploy?.status || 'pending',
+        };
+        waiting.set(p.key, { ...latest, first });
+    }
+    const pending = Array.from(waiting.values(), ({ first, ...item }) => ({
+        ...item, since: Number.isFinite(first) ? new Date(first).toISOString() : null,
+        stalled: now - first >= thresholdMs,
+    }));
+    const last = (state.history || []).find(h => h.type === 'update-deployed' && h.auto === true);
+    return { pending, unknown, stalledCount: pending.filter(p => p.stalled).length,
+        thresholdMin: thresholdMs / 60_000, lastAutoDeployAt: last?.at || null };
+}
+
 export class DisguiseWatchManager {
     constructor(deps) {
         this.db = deps.db || null;
         this.rootDir = path.resolve(deps.rootDir || process.cwd());
         this.downloadsRoot = deps.downloadsRoot || path.join(this.rootDir, 'data', 'disguise-downloads');
         this.notifier = deps.notifier || null;
+        this.experienceStore = deps.experienceStore || new UpgradeExperienceStore({ db: this.db });
         this.onDeployUpdate = typeof deps.onDeployUpdate === 'function' ? deps.onDeployUpdate : null;
+        this.onVerifyDeploy = typeof deps.onVerifyDeploy === 'function' ? deps.onVerifyDeploy : null;
+        this.onRollbackDeploy = typeof deps.onRollbackDeploy === 'function' ? deps.onRollbackDeploy : null;
+        this.onRecordCanary = typeof deps.onRecordCanary === 'function' ? deps.onRecordCanary : null;
         this.onPushUpdate = typeof deps.onPushUpdate === 'function' ? deps.onPushUpdate : null;
         this.aiAnalyzer = typeof deps.aiAnalyzer === 'function' ? deps.aiAnalyzer : null;
         this.reviewFor = deps.reviewFor || (() => null);
@@ -71,12 +120,22 @@ export class DisguiseWatchManager {
         // Whether a push step is still meaningful (publisher on + enabled subscribers). Defaults to "push wired".
         this.canPush = typeof deps.canPush === 'function' ? deps.canPush : null;
         this._timer = null;
+        this._retryTimer = null;
         this._nextRunAt = null;
         this._running = false;
         this._bgDownloads = new Set();
         this._bgDownloadPromises = new Map();
         this._bgAutoDeploys = new Set();
         this._bgAutoDeployPromises = new Map();
+        this._deployLock = Promise.resolve();
+    }
+
+    /** Serialize deploy -> canary -> rollback across concurrent background workers so snapshots never interleave. */
+    _withDeployLock(fn) {
+        const prev = this._deployLock;
+        let release;
+        this._deployLock = new Promise((resolve) => { release = resolve; });
+        return prev.then(fn).finally(() => release());
     }
 
     _readConfig() {
@@ -179,6 +238,7 @@ export class DisguiseWatchManager {
             item.activeVersion = getDynamicClientVersion(item.key);
             item.superseded = compareSemver(item.to, item.activeVersion) < 0;
             item.review = this.reviewFor(item.key);
+            item.quarantined = this.experienceStore?.isQuarantined?.(item.key, item.to) || null;
         }
         return {
             ok: true,
@@ -190,6 +250,8 @@ export class DisguiseWatchManager {
             nextRunAt: this._nextRunAt,
             bakedDefaults: Object.fromEntries(Object.entries(CLIENT_VERSION_DEFAULTS).map(([k, v]) => [k, v.version])),
             snapshot,
+            rollout: summarizeRollout(state, snapshot.clients, config.intervalMin),
+            experience: this.experienceStore?.getSummary?.() || null,
             state,
             dismissedCount: Array.isArray(state.dismissed) ? state.dismissed.length : 0,
             downloadsDir: this.downloadsRoot,
@@ -216,6 +278,19 @@ export class DisguiseWatchManager {
         return { config: next };
     }
 
+    _warnStalled() {
+        const cfg = this._readConfig();
+        if (!this.notifier || !cfg.enabled || !cfg.notifyWebhook || !cfg.autoDeploy || this.isAlertOnly?.()) return;
+        const report = summarizeRollout(this._readState(), getClientVersionSnapshot().clients, cfg.intervalMin);
+        const keys = report.pending.filter(p => p.stalled).map(p => p.key).sort();
+        if (!keys.length) return;
+        void Promise.resolve(this.notifier.notify({
+            event: 'client_version_update', level: 'warn', targetId: 'rollout',
+            title: `自动升级停滞：${keys.length} 个客户端运行版本落后`,
+            message: `${keys.join('、')} 已等待至少 ${report.thresholdMin} 分钟。巡检结果不代表部署成功。`,
+        }, { dedupeKey: `rollout-stalled:${keys.join(',')}`, dedupeMs: 12 * 3600_000 })).catch(() => {});
+    }
+
     startSchedule() {
         this.stopSchedule();
         const cfg = this._readConfig();
@@ -228,7 +303,8 @@ export class DisguiseWatchManager {
             this._nextRunAt = Date.now() + delayMs;
             this._timer = setTimeout(async () => {
                 try {
-                    await this.runCheck({ trigger: 'scheduled' });
+                    try { await this.runCheck({ trigger: 'scheduled' }); }
+                    finally { this._warnStalled(); }
                 }
                 catch {
                     // ignore transient failures; state records last error
@@ -246,12 +322,32 @@ export class DisguiseWatchManager {
         };
         // First check 45s after boot so startup stays fast
         scheduleNext(Math.min(intervalMs, 45_000));
+        // Persistent autonomous recovery loop: resumes retryable pending upgrades across restarts
+        // without waiting a full patrol interval.
+        const scheduleRecovery = (delayMs) => {
+            this._retryTimer = setTimeout(() => {
+                if (gen !== this._scheduleGen) return;
+                try { this.recoverPendingRetries({ trigger: 'recovery' }); }
+                catch { /* best-effort */ }
+                if (gen !== this._scheduleGen) return;
+                const latestCfg = this._readConfig();
+                if (latestCfg.enabled && this._retryTimer) {
+                    scheduleRecovery(RECOVERY_SWEEP_MS);
+                }
+            }, delayMs);
+            this._retryTimer.unref?.();
+        };
+        scheduleRecovery(Math.min(RECOVERY_SWEEP_MS, 75_000));
     }
 
     stopSchedule() {
         if (this._timer) {
             clearTimeout(this._timer);
             this._timer = null;
+        }
+        if (this._retryTimer) {
+            clearTimeout(this._retryTimer);
+            this._retryTimer = null;
         }
         this._nextRunAt = null;
     }
@@ -361,10 +457,24 @@ export class DisguiseWatchManager {
             pushed: p.push?.status === 'pushed', verification: 'pending' };
     }
 
+    _isVersionOnlyCanaryEligible(p) {
+        if (!p || !VERSION_ONLY_SET.has(p.key)) return false;
+        if (typeof this.onVerifyDeploy !== 'function') return false;
+        if (p.analysis?.skippedReason !== 'no_artifact') return false;
+        if (p.download?.status !== 'skipped') return false;
+        const active = getDynamicClientVersion(p.key, CLIENT_VERSION_DEFAULTS[p.key]?.version || p.from);
+        return sameMajorSemver(active, p.to);
+    }
+
     _autoBlock(p, requireAnalysis) {
         const review = this.reviewFor(p.key);
         if (review && review.version !== p.to) return { inherited: true, reason: `v${review.version} 的兼容性审核尚未关闭`, endpointChanges: [], breakingRisk: 'unknown' };
+        const quarantined = this.experienceStore?.isQuarantined?.(p.key, p.to);
+        if (quarantined) return { quarantined: true, reason: `v${p.to} 已隔离：${quarantined.reason}`, endpointChanges: [], breakingRisk: 'high' };
         if (requireAnalysis && (!p.analysis?.aiUsed || p.analysis.status !== 'analyzed' || !p.analysis.diff)) {
+            if (this._isVersionOnlyCanaryEligible(p)) {
+                return null;
+            }
             return { unverified: true, reason: 'AI 分析未通过，未自动部署。请重新分析或人工核对官方版本。', endpointChanges: [], breakingRisk: 'unknown' };
         }
         return this._evaluateAutoDeployBlock(p) || (review ? { inherited: true, reason: '该版本仍需人工审核', endpointChanges: [], breakingRisk: 'unknown' } : null);
@@ -374,22 +484,400 @@ export class DisguiseWatchManager {
         const diff = p?.analysis?.diff;
         if (!diff) return null;
         const risk = String(diff.breakingRisk || '').toLowerCase();
-        const endpointChanges = Array.isArray(diff.changes)
-            ? diff.changes.filter((c) => /^endpoint$/i.test(String(c?.field || '')))
-            : [];
-        if (!diff.requiresManualReview && risk !== 'high' && !diff.hasEndpointChanges && endpointChanges.length === 0) return null;
+        const changes = Array.isArray(diff.changes) ? diff.changes : [];
+        const endpointChanges = changes.filter((c) => isMaterialEndpointChange(c));
+        const schemaChanges = changes.filter((c) => isMaterialSchemaChange(c));
+        // Only trust a raw boolean `hasEndpointChanges` when there is no changes array to inspect
+        // (avoids false positives from legacy v1 analyzer reports where unchanged endpoints were listed).
+        const hasRealEndpointChange = endpointChanges.length > 0 || (changes.length === 0 && Boolean(diff.hasEndpointChanges));
+        const hasRealSchemaChange = schemaChanges.length > 0 || (changes.length === 0 && Boolean(diff.hasSchemaChanges));
+        const explicitManual = Boolean(diff.requiresManualReview) && (p?.analysis?.analyzerVersion >= 2 || changes.length === 0);
+        if (!explicitManual && risk !== 'high' && !hasRealEndpointChange && !hasRealSchemaChange) return null;
         const parts = [];
         if (risk === 'high') parts.push('高破坏风险 (breakingRisk=high)');
-        if (endpointChanges.length > 0 || diff.hasEndpointChanges) {
+        if (hasRealEndpointChange) {
             parts.push(`检测到 ${Math.max(1, endpointChanges.length)} 处上游接口 (Endpoint) 变更`);
+        }
+        if (hasRealSchemaChange) {
+            parts.push(`检测到 ${Math.max(1, schemaChanges.length)} 处协议契约 (Schema) 变更`);
         }
         if (!parts.length) parts.push('接口契约需要审核');
         return {
             reason: `已自动拦截热部署：${parts.join('，')}，需人工审核接口兼容性后再手动部署`,
             breakingRisk: risk || 'high',
             endpointChanges,
+            schemaChanges,
             summary: diff.summary || '',
         };
+    }
+
+    _ensureIteration(p) {
+        const expCtx = this.experienceStore?.getClientContext?.(p.key);
+        const defaultStrategy = expCtx?.recommendedInitialStrategy || 'full-ai-override';
+        if (!p.iteration || typeof p.iteration !== 'object') {
+            p.iteration = {
+                phase: 'detected',
+                attempts: 0,
+                maxAttempts: MAX_AUTONOMOUS_ATTEMPTS,
+                strategy: defaultStrategy,
+                nextRetryAt: null,
+                lastFailureCategory: null,
+                lastError: null,
+                history: [],
+            };
+        }
+        if (!Array.isArray(p.iteration.history)) p.iteration.history = [];
+        if (!p.iteration.maxAttempts) p.iteration.maxAttempts = MAX_AUTONOMOUS_ATTEMPTS;
+        if (!p.iteration.strategy) p.iteration.strategy = defaultStrategy;
+        return p.iteration;
+    }
+
+    _recordIterationAttempt(p, entry) {
+        const it = this._ensureIteration(p);
+        it.history.unshift({ attempt: it.attempts, at: new Date().toISOString(), ...entry });
+        it.history = it.history.slice(0, 10);
+    }
+
+    /** Deduplicate/supersede older undeployed pending entries for the same client key, preserving earliest detectedAt. */
+    _supersedeStalePending(state) {
+        const list = Array.isArray(state.pendingUpdates) ? state.pendingUpdates : [];
+        const bestByKey = new Map();
+        const firstDetectedByKey = new Map();
+        for (const p of list) {
+            if (!p?.key || !p?.to || p.deploy?.status === 'deployed') continue;
+            const prevBest = bestByKey.get(p.key);
+            if (!prevBest || compareSemver(p.to, prevBest.to) > 0) {
+                bestByKey.set(p.key, p);
+            }
+            const t = Date.parse(p.detectedAt);
+            const prevFirst = firstDetectedByKey.get(p.key);
+            if (Number.isFinite(t) && (!Number.isFinite(prevFirst) || t < prevFirst)) {
+                firstDetectedByKey.set(p.key, t);
+            }
+        }
+        let changed = false;
+        const kept = [];
+        for (const p of list) {
+            const best = bestByKey.get(p.key);
+            if (p.deploy?.status !== 'deployed' && best && best !== p && compareSemver(p.to, best.to) < 0) {
+                changed = true;
+                this._pushHistory(state, { type: 'update-superseded', key: p.key, from: p.from, to: p.to, supersededBy: best.to });
+                continue;
+            }
+            if (best === p) {
+                const earliest = firstDetectedByKey.get(p.key);
+                if (Number.isFinite(earliest) && Date.parse(p.detectedAt) > earliest) {
+                    p.detectedAt = new Date(earliest).toISOString();
+                    changed = true;
+                }
+            }
+            kept.push(p);
+        }
+        if (changed) state.pendingUpdates = kept;
+        return changed;
+    }
+
+    _isRetryablePending(p, now = Date.now(), { force = false } = {}) {
+        if (!p?.key || !p?.to) return false;
+        if (p.deploy?.status === 'deployed') return false;
+        const active = getDynamicClientVersion(p.key);
+        if (active && compareSemver(p.to, active) <= 0) return false;
+        if (this._bgAutoDeploys.has(`${p.key}@${p.to}`)) return false;
+        if (this.reviewFor(p.key)) return false;
+        if (this.experienceStore?.isQuarantined?.(p.key, p.to)) return false;
+        const it = p.iteration;
+        const attempts = Number(it?.attempts) || 0;
+        const maxAttempts = Number(it?.maxAttempts) || MAX_AUTONOMOUS_ATTEMPTS;
+        if (!force && attempts >= maxAttempts) return false;
+        if (!force && it?.nextRetryAt && Date.parse(it.nextRetryAt) > now) return false;
+        // Skip permanent no-artifact items that are NOT eligible for version-only canary verification
+        if (p.analysis?.skippedReason === 'no_artifact' && p.download?.status === 'skipped' && !this._isVersionOnlyCanaryEligible(p)) {
+            return false;
+        }
+        const ds = p.deploy?.status;
+        if (!ds) return true;
+        if (ds === 'error' || ds === 'rolled_back_retrying' || ds === 'unverified') return true;
+        if (ds === 'blocked_manual_review') {
+            // Re-evaluate if a legacy v1 false-positive block or now-resolved review previously stopped this item
+            return !this._evaluateAutoDeployBlock(p);
+        }
+        return false;
+    }
+
+    /** Resume any retryable pending upgrades (called on boot recovery, periodic sweep, and after patrol). */
+    recoverPendingRetries({ trigger = 'recovery', force = false } = {}) {
+        const cfg = this._readConfig();
+        if (!cfg.enabled || !cfg.autoDeploy || this.isAlertOnly?.()) return [];
+        const state = this._readState();
+        if (this._supersedeStalePending(state)) {
+            this._saveState(state);
+        }
+        const now = Date.now();
+        const queued = [];
+        for (const p of state.pendingUpdates || []) {
+            if (!this._isRetryablePending(p, now, { force })) continue;
+            queued.push({ key: p.key, to: p.to });
+            this._scheduleBackgroundAutoDeploy(p.key, p.to, {
+                trigger,
+                downloadEnabled: Boolean(cfg.downloadEnabled),
+                aiAnalyzeEnabled: Boolean(cfg.aiAnalyzeEnabled),
+                autoPush: Boolean(cfg.autoPush),
+                forceReanalyze: force || p.analysis?.analyzerVersion !== 2 || p.analysis?.status !== 'analyzed',
+            });
+        }
+        return queued;
+    }
+
+    /** Called by ProtocolWatchManager when live-traffic regression triggers an automatic rollback. */
+    handleLiveRollback({ key, from, to, reason = 'channel-regression', overrideSummary = null } = {}) {
+        if (!key || !to) return null;
+        this.experienceStore?.recordRollback?.({ key, from, to, reason, overrideSummary, source: 'live-traffic' });
+        const hadOverrides = Boolean(overrideSummary && (overrideSummary.userAgent || (overrideSummary.headerKeys || []).length > 0));
+        const state = this._readState();
+        const existing = this._findPending(state, key, to);
+        if (hadOverrides) {
+            // Self-healing: if speculative AI header/UA overrides caused live regression, queue a safe
+            // version-only fallback iteration once the review is cleared or on retry.
+            const entry = existing || {
+                key,
+                label: CLIENT_VERSION_DEFAULTS[key]?.label || key,
+                from: from || CLIENT_VERSION_DEFAULTS[key]?.version || '',
+                to,
+                detectedAt: new Date().toISOString(),
+                trigger: 'live-rollback-recovery',
+                download: null,
+            };
+            const it = this._ensureIteration(entry);
+            it.strategy = 'version-only-safe';
+            it.phase = 'rolled_back_retrying';
+            it.lastFailureCategory = 'live_regression';
+            it.lastError = reason;
+            it.nextRetryAt = new Date(Date.now() + nextRetryDelayMs(Math.max(1, it.attempts))).toISOString();
+            entry.deploy = { status: 'rolled_back_retrying', reason: `实时流量回归已回滚，下轮将降级为纯版本号安全模式重试`, at: new Date().toISOString() };
+            if (!existing) state.pendingUpdates.unshift(entry);
+            this._pushHistory(state, { type: 'rollback-recovery-queued', key, from: entry.from, to, strategy: 'version-only-safe', reason });
+            this._saveState(state);
+            return { action: 'queued-safe-fallback', key, to };
+        }
+        // Pure version bump regressed live traffic: quarantine this specific version so we never loop on it
+        this.experienceStore?.quarantineVersion?.(key, to, `纯版本升级触发实时流量回归回滚 (${reason})`);
+        this._pushHistory(state, { type: 'version-quarantined', key, to, reason });
+        this._saveState(state);
+        return { action: 'quarantined', key, to };
+    }
+
+    async _executeAutonomousItem(p, opts = {}) {
+        const started = Date.now();
+        const it = this._ensureIteration(p);
+        it.attempts = (Number(it.attempts) || 0) + 1;
+        it.nextRetryAt = null;
+        const attemptNo = it.attempts;
+        const prevError = it.lastError || null;
+
+        // 1. Download / re-download on prior error or missing file
+        if (opts.downloadEnabled) {
+            it.phase = 'downloading';
+            const needDownload = !p.download
+                || p.download.status === 'error'
+                || ((p.download.status === 'downloaded' || p.download.status === 'exists') && (!p.download.file || !fs.existsSync(p.download.file)));
+            if (needDownload) {
+                await this._downloadOne(p);
+            }
+            if (p.download?.status === 'error') {
+                it.phase = 'retrying';
+                it.lastFailureCategory = 'download_error';
+                it.lastError = p.download.error || 'download_failed';
+                it.nextRetryAt = attemptNo < it.maxAttempts ? new Date(Date.now() + nextRetryDelayMs(attemptNo)).toISOString() : null;
+                this._recordIterationAttempt(p, { phase: 'downloading', strategy: it.strategy, outcome: 'failed', error: it.lastError });
+                this.experienceStore?.recordFailure?.({ key: p.key, from: p.from, to: p.to, phase: 'downloading', category: 'download_error', reason: it.lastError, strategy: it.strategy, attempt: attemptNo });
+            }
+        }
+
+        // 2. AI analysis (skip re-analyzing only if already v2-analyzed with valid AI report and not forced)
+        if (opts.aiAnalyzeEnabled && this.aiAnalyzer) {
+            const needAnalyze = opts.forceReanalyze
+                || !p.analysis
+                || p.analysis.status !== 'analyzed'
+                || !p.analysis.aiUsed
+                || (p.analysis.analyzerVersion !== 2 && p.deploy?.status === 'blocked_manual_review');
+            if (needAnalyze) {
+                it.phase = 'analyzing';
+                await this._analyzeOne(p, { downloadEnabled: Boolean(opts.downloadEnabled), previousAttemptError: prevError });
+            }
+        }
+
+        // 3. Gate evaluation
+        const block = this._autoBlock(p, opts.aiAnalyzeEnabled);
+        if (block) {
+            const isVersionOnly = VERSION_ONLY_SET.has(p.key) && p.analysis?.skippedReason === 'no_artifact';
+            const retryableUnverified = Boolean(block.unverified && !(isVersionOnly && typeof this.onVerifyDeploy !== 'function'));
+            it.phase = block.quarantined ? 'quarantined' : retryableUnverified ? (attemptNo < it.maxAttempts ? 'retrying' : 'exhausted') : 'needs_review';
+            it.lastFailureCategory = block.quarantined ? 'quarantined'
+                : block.inherited ? 'review_blocked'
+                : block.unverified ? (p.download?.status === 'error' ? 'download_error' : p.analysis?.skippedReason || 'ai_error')
+                : 'breaking_change';
+            it.lastError = block.reason;
+            it.nextRetryAt = retryableUnverified && attemptNo < it.maxAttempts
+                ? new Date(Date.now() + nextRetryDelayMs(attemptNo)).toISOString()
+                : null;
+            this._recordIterationAttempt(p, { phase: 'gate', strategy: it.strategy, outcome: block.unverified ? 'unverified' : 'blocked', error: block.reason });
+            this.experienceStore?.recordFailure?.({ key: p.key, from: p.from, to: p.to, phase: 'gate', category: it.lastFailureCategory, reason: block.reason, strategy: it.strategy, attempt: attemptNo });
+            p.deploy = { status: block.unverified ? 'unverified' : 'blocked_manual_review', reason: block.reason, at: new Date().toISOString() };
+            try { pruneArtifactDownloads(this.downloadsRoot, p.key, []); } catch { /* best-effort */ }
+            return { outcome: block.unverified ? 'unverified' : 'blocked', block };
+        }
+
+        // 4. Re-check live config right before mutating runtime state
+        const current = this._readConfig();
+        if (this.isAlertOnly?.()) return { outcome: 'aborted' };
+        if (!opts.manualOverride && (!current.enabled || !current.autoDeploy ||
+            (opts.checkConfigMatch !== false && current.aiAnalyzeEnabled !== opts.aiAnalyzeEnabled))) {
+            return { outcome: 'aborted' };
+        }
+
+        // 5-6. Serialize deploy -> canary -> rollback-if-failed so concurrent background tasks
+        // never interleave ProtocolWatch pre-deploy/post-deploy rollback snapshots.
+        const effectiveStrategy = this._isVersionOnlyCanaryEligible(p)
+            ? 'version-only-canary'
+            : it.strategy === 'version-only-safe'
+                ? 'version-only-safe'
+                : 'full-ai-override';
+        const applyAiOverrides = Boolean(current.aiAnalyzeEnabled) && effectiveStrategy === 'full-ai-override';
+        it.strategy = effectiveStrategy;
+
+        const criticalResult = await this._withDeployLock(async () => {
+            it.phase = 'deploying';
+            await this._deployOne(p, { push: false, applyAiOverrides });
+            try { pruneArtifactDownloads(this.downloadsRoot, p.key, []); } catch { /* best-effort */ }
+
+            let canary = null;
+            if (typeof this.onVerifyDeploy === 'function') {
+                it.phase = 'verifying_live';
+                try {
+                    canary = await this.onVerifyDeploy(p.key, p.to, {
+                        strategy: effectiveStrategy,
+                        appliedAiOverrides: Boolean(p.deploy?.appliedAiOverrides),
+                        overrideSummary: p.deploy?.overrideSummary || null,
+                    });
+                }
+                catch (err) {
+                    canary = { status: 'inconclusive', summary: `金丝雀执行异常：${err?.message || err}`, channels: [], at: new Date().toISOString() };
+                }
+                p.deploy.canary = canary;
+                try { this.onRecordCanary?.(p.key, p.to, canary); } catch { /* best-effort */ }
+
+                if (canary?.status === 'failed') {
+                    const hadOverrides = Boolean(p.deploy?.appliedAiOverrides);
+                    const rbOverrideSummary = p.deploy?.overrideSummary || null;
+                    let rbOk = false;
+                    if (typeof this.onRollbackDeploy === 'function') {
+                        try {
+                            const rbRes = await this.onRollbackDeploy(p.key, p.to, `canary-failed: ${canary.summary}`);
+                            rbOk = Boolean(rbRes?.rolledBack !== false);
+                        }
+                        catch {
+                            rbOk = false;
+                        }
+                    }
+                    return { failed: true, canary, hadOverrides, rbOverrideSummary, rbOk };
+                }
+            }
+            return { failed: false, canary };
+        });
+
+        const canary = criticalResult.canary;
+        if (criticalResult.failed) {
+            const { hadOverrides, rbOverrideSummary, rbOk } = criticalResult;
+            this.experienceStore?.recordRollback?.({
+                key: p.key,
+                from: p.deploy?.previousVersion || p.from,
+                to: p.to,
+                reason: canary.summary || '金丝雀探活失败',
+                overrideSummary: rbOverrideSummary,
+                source: 'canary',
+            });
+            this._recordIterationAttempt(p, {
+                phase: 'verifying_live',
+                strategy: effectiveStrategy,
+                outcome: 'canary_failed_rolled_back',
+                error: canary.summary,
+                overrideApplied: hadOverrides,
+            });
+            // Failure is the start of Iteration N+1: if AI overrides were applied, immediately adapt to
+            // `version-only-safe` and schedule retry; otherwise quarantine this incompatible version.
+            if (hadOverrides && attemptNo < it.maxAttempts) {
+                it.strategy = 'version-only-safe';
+                it.phase = 'rolled_back_retrying';
+                it.lastFailureCategory = 'canary_failed';
+                it.lastError = canary.summary || '金丝雀验证失败';
+                it.nextRetryAt = new Date(Date.now() + nextRetryDelayMs(attemptNo)).toISOString();
+                p.deploy = {
+                    status: 'rolled_back_retrying',
+                    rolledBack: rbOk,
+                    canary,
+                    reason: `AI 覆写金丝雀验证失败并已自动回滚，下轮将切换为纯版本号安全模式重试`,
+                    at: new Date().toISOString(),
+                };
+                return { outcome: 'rolled_back_retrying', canary };
+            }
+            // Safe version-only also failed canary (or attempts exhausted): quarantine version & open review
+            it.phase = 'quarantined';
+            it.lastFailureCategory = 'canary_failed';
+            it.lastError = canary.summary || '金丝雀验证失败';
+            it.nextRetryAt = null;
+            this.experienceStore?.quarantineVersion?.(p.key, p.to, canary.summary || '金丝雀验证失败');
+            this.onBreakingChangeDetected?.({
+                key: p.key,
+                label: p.label,
+                from: p.deploy?.previousVersion || p.from,
+                to: p.to,
+                channelId: p.analysis?.existing?.channelId || p.key,
+                breakingRisk: 'high',
+                endpointChanges: [],
+                reason: `自动部署后金丝雀验证失败并已回滚：${canary.summary || '上游拒绝新版本'}`,
+                summary: canary.summary || '',
+            });
+            p.deploy = {
+                status: 'blocked_manual_review',
+                rolledBack: rbOk,
+                canary,
+                reason: `金丝雀验证失败并已自动回滚，已隔离 v${p.to}：${canary.summary || ''}`,
+                at: new Date().toISOString(),
+            };
+            return { outcome: 'quarantined', canary };
+        }
+
+        // 7. Push downstream ONLY after canary passed / did not fail!
+        if (current.autoPush && opts.autoPush) {
+            try { await this._pushOne(p); }
+            catch (err) { p.push = { status: 'error', error: err.message, at: new Date().toISOString() }; }
+            p.deploy.pushed = p.push?.status === 'pushed';
+        }
+
+        it.phase = 'converged';
+        it.lastFailureCategory = null;
+        it.lastError = null;
+        it.nextRetryAt = null;
+        this._recordIterationAttempt(p, {
+            phase: 'converged',
+            strategy: effectiveStrategy,
+            outcome: 'succeeded',
+            model: p.analysis?.modelUsed || null,
+            overrideApplied: Boolean(p.deploy?.appliedAiOverrides),
+            canaryStatus: canary?.status || 'none',
+        });
+        this.experienceStore?.recordSuccess?.({
+            key: p.key,
+            from: p.deploy?.previousVersion || p.from,
+            to: p.to,
+            strategy: effectiveStrategy,
+            appliedOverrides: Boolean(p.deploy?.appliedAiOverrides),
+            headerKeys: p.deploy?.overrideSummary?.headerKeys || [],
+            canaryStatus: canary?.status || 'none',
+            durationMs: Date.now() - started,
+            attempt: attemptNo,
+        });
+        return { outcome: 'deployed', canary };
     }
 
     _scheduleBackgroundAutoDeploy(key, to, opts = {}) {
@@ -402,23 +890,22 @@ export class DisguiseWatchManager {
                 const state = this._readState();
                 const p = this._findPending(state, key, to);
                 if (!p) return;
-                if (opts.downloadEnabled) {
-                    await this._downloadOne(p);
+                const res = await this._executeAutonomousItem(p, opts);
+                if (res.outcome === 'aborted') return;
+
+                const fresh = this._readState();
+                const idx = (fresh.pendingUpdates || []).findIndex((x) => x.key === key && x.to === to);
+                const target = idx >= 0 ? fresh.pendingUpdates[idx] : null;
+                if (target) {
+                    if (p.download) target.download = p.download;
+                    if (p.analysis) target.analysis = p.analysis;
+                    if (p.deploy) target.deploy = p.deploy;
+                    if (p.push) target.push = p.push;
+                    if (p.iteration) target.iteration = p.iteration;
                 }
-                if (opts.aiAnalyzeEnabled && this.aiAnalyzer) {
-                    await this._analyzeOne(p);
-                }
-                const block = this._autoBlock(p, opts.aiAnalyzeEnabled);
-                if (block) {
-                    p.deploy = { status: block.unverified ? 'unverified' : 'blocked_manual_review', reason: block.reason, at: new Date().toISOString() };
-                    try { pruneArtifactDownloads(this.downloadsRoot, p.key, []); } catch { /* best-effort */ }
-                    const fresh = this._readState();
-                    const target = this._findPending(fresh, key, to);
-                    if (target) {
-                        if (p.download) target.download = p.download;
-                        if (p.analysis) target.analysis = p.analysis;
-                        target.deploy = p.deploy;
-                    }
+
+                if (res.outcome === 'unverified' || res.outcome === 'blocked') {
+                    const block = res.block;
                     this._pushHistory(fresh, {
                         type: block.unverified ? 'analysis-unverified' : 'update-blocked-manual',
                         trigger: opts.trigger || 'scheduled',
@@ -426,43 +913,43 @@ export class DisguiseWatchManager {
                         from: p.from,
                         to: p.to,
                         breakingRisk: block.breakingRisk,
-                        endpointChangesCount: block.endpointChanges.length,
+                        endpointChangesCount: block.endpointChanges?.length || 0,
                         reason: block.reason,
                     });
                     this._saveState(fresh);
-                    if (block.unverified) void this.notifier?.notify({ event: 'client_version_update', targetId: key, level: 'warn',
-                        title: `[${key}] v${to} 等待复核`, message: block.reason });
+                    if (block.unverified) {
+                        void this.notifier?.notify({ event: 'client_version_update', targetId: key, level: 'warn',
+                            title: `[${key}] v${to} 等待复核`, message: block.reason });
+                    }
                     return;
                 }
-                const current = this._readConfig();
-                if (!current.enabled || !current.autoDeploy || this.isAlertOnly?.() ||
-                    current.aiAnalyzeEnabled !== opts.aiAnalyzeEnabled || !this._findPending(this._readState(), key, to)) return;
-                await this._deployOne(p, { push: current.autoPush && opts.autoPush, applyAiOverrides: current.aiAnalyzeEnabled });
-                try {
-                    // Delete installer immediately after deploy (analysis & deploy metadata are persisted in SQLite).
-                    pruneArtifactDownloads(this.downloadsRoot, p.key, []);
+                if (res.outcome === 'rolled_back_retrying' || res.outcome === 'quarantined') {
+                    this._pushHistory(fresh, {
+                        type: res.outcome === 'quarantined' ? 'version-quarantined' : 'canary-rollback-retry',
+                        trigger: opts.trigger || 'scheduled',
+                        key: p.key,
+                        from: p.from,
+                        to: p.to,
+                        strategy: p.iteration?.strategy,
+                        reason: p.deploy?.reason || res.canary?.summary || '',
+                    });
+                    this._saveState(fresh);
+                    return;
                 }
-                catch {
-                    // best-effort
+
+                if (target && this._isPendingDone(target)) {
+                    fresh.pendingUpdates.splice(idx, 1);
+                    this._pushHistory(fresh, { type: 'update-resolved', key: target.key, from: target.from, to: target.to, note: 'auto-deployed' });
                 }
-                const fresh = this._readState();
-                const idx = (fresh.pendingUpdates || []).findIndex((x) => x.key === key && x.to === to);
-                if (idx >= 0) {
-                    const target = fresh.pendingUpdates[idx];
-                    if (p.download) target.download = p.download;
-                    if (p.analysis) target.analysis = p.analysis;
-                    if (p.deploy) target.deploy = p.deploy;
-                    if (p.push) target.push = p.push;
-                    if (this._isPendingDone(target)) {
-                        fresh.pendingUpdates.splice(idx, 1);
-                        this._pushHistory(fresh, { type: 'update-resolved', key: target.key, from: target.from, to: target.to, note: 'auto-deployed' });
-                    }
-                }
+                const deployRec = this._deploymentRecord(p);
+                if (res.canary?.status) deployRec.verification = res.canary.status;
+                deployRec.strategy = p.iteration?.strategy || 'full-ai-override';
+                deployRec.attempt = p.iteration?.attempts || 1;
                 this._pushHistory(fresh, {
                     type: 'update-deployed',
                     trigger: opts.trigger || 'scheduled',
                     auto: true,
-                    updates: [this._deploymentRecord(p)],
+                    updates: [deployRec],
                     pushed: p.push?.status === 'pushed',
                 });
                 this._saveState(fresh);
@@ -472,11 +959,18 @@ export class DisguiseWatchManager {
                     const fresh = this._readState();
                     const target = this._findPending(fresh, key, to);
                     if (target) {
+                        const it = this._ensureIteration(target);
+                        it.phase = it.attempts < it.maxAttempts ? 'retrying' : 'exhausted';
+                        it.lastFailureCategory = 'deploy_error';
+                        it.lastError = err?.message || String(err);
+                        it.nextRetryAt = it.attempts < it.maxAttempts ? new Date(Date.now() + nextRetryDelayMs(it.attempts)).toISOString() : null;
+                        this._recordIterationAttempt(target, { phase: 'deploying', strategy: it.strategy, outcome: 'error', error: it.lastError });
+                        this.experienceStore?.recordFailure?.({ key, from: target.from, to, phase: 'deploying', category: 'deploy_error', reason: it.lastError, strategy: it.strategy, attempt: it.attempts });
                         target.deploy = { status: 'error', error: err?.message || String(err), at: new Date().toISOString() };
-                        this._pushHistory(fresh, { type: 'update-action-failed', key, to, action: 'auto-deploy' });
+                        this._pushHistory(fresh, { type: 'update-action-failed', key, to, action: 'auto-deploy', error: it.lastError });
                         this._saveState(fresh);
                         void this.notifier?.notify({ event: 'client_version_update', targetId: key, level: 'warn',
-                            title: `[${key}] 自动部署未完成`, message: `v${to} 未通过部署，请检查配置和快照记录` });
+                            title: `[${key}] 自动部署未完成`, message: `v${to} 未通过部署，将在退避后自动重试：${it.lastError}` });
                     }
                 }
                 catch {
@@ -492,22 +986,27 @@ export class DisguiseWatchManager {
         void task;
     }
 
-    async _analyzeOne(p, { modelKey = '' } = {}) {
+    async _analyzeOne(p, { modelKey = '', downloadEnabled = true, previousAttemptError = null } = {}) {
         if (!this.aiAnalyzer) {
             p.analysis = { status: 'error', error: 'AI 分析引擎未挂载', at: new Date().toISOString() };
             return p.analysis;
         }
-        // Ensure the official package is downloaded first so we can extract its real request signatures
-        if (p.download?.status !== 'skipped' && (!p.download?.file || !fs.existsSync(p.download.file))) {
+        // Ensure the official package is downloaded first (when enabled) so we can extract its real request signatures
+        if (downloadEnabled && p.download?.status !== 'skipped' && (!p.download?.file || !fs.existsSync(p.download.file))) {
             await this._downloadOne(p);
         }
         try {
             const cfg = this._readConfig();
-            const report = await this.aiAnalyzer(p, { modelKey: modelKey || cfg.aiModelKey || '' });
+            const experienceContext = this.experienceStore?.getClientContext?.(p.key) || null;
+            const report = await this.aiAnalyzer(p, {
+                modelKey: modelKey || cfg.aiModelKey || '',
+                experienceContext,
+                previousAttemptError,
+            });
             if (!report || typeof report !== 'object') throw new Error('分析未返回有效报告');
             p.analysis = report;
             const block = report?.aiUsed && this._evaluateAutoDeployBlock(p);
-            if (block && this.reviewFor(p.key)?.version !== p.to) this.onBreakingChangeDetected?.({ ...block, key: p.key, from: p.from, to: p.to, channelId: report.existing?.channelId || p.key });
+            if (block && this.reviewFor(p.key)?.version !== p.to) this.onBreakingChangeDetected?.({ ...block, key: p.key, label: p.label, from: p.from, to: p.to, channelId: report.existing?.channelId || p.key });
         }
         catch (err) {
             p.analysis = { status: 'error', error: err?.message || String(err), at: new Date().toISOString() };
@@ -606,8 +1105,14 @@ export class DisguiseWatchManager {
      */
     async performUpdateAction({ action, key, to, keys, pushAfterDeploy = false, modelKey = '', applyOverrides = true } = {}) {
         const act = String(action || '').trim().toLowerCase();
-        if (!['download', 'analyze', 'deploy', 'ai-upgrade', 'push', 'dismiss'].includes(act)) {
-            throw new Error('仅支持 download / analyze / deploy / ai-upgrade / push / dismiss 操作');
+        if (!['download', 'analyze', 'deploy', 'ai-upgrade', 'push', 'dismiss', 'retry', 'clear-quarantine'].includes(act)) {
+            throw new Error('仅支持 download / analyze / deploy / ai-upgrade / push / dismiss / retry / clear-quarantine 操作');
+        }
+        if (act === 'clear-quarantine') {
+            const cleanKey = String(key || '').trim();
+            if (!cleanKey) throw new Error('缺少客户端 key');
+            const removed = this.experienceStore?.clearQuarantine?.(cleanKey, to || null) || 0;
+            return { ok: true, action: act, key: cleanKey, to: to || null, removed };
         }
         const state = this._readState();
         const targets = [];
@@ -664,6 +1169,30 @@ export class DisguiseWatchManager {
                     const r = await this._pushOne(p);
                     results.push({ key: p.key, to: p.to, action: act, ok: r.status !== 'error', error: r.status === 'error' ? r.reason : undefined, result: r });
                 }
+                else if (act === 'retry') {
+                    this.experienceStore?.clearQuarantine?.(p.key, p.to);
+                    const it = this._ensureIteration(p);
+                    if (it.attempts >= it.maxAttempts) it.attempts = 0;
+                    it.nextRetryAt = null;
+                    const cfg = this._readConfig();
+                    const res = await this._executeAutonomousItem(p, {
+                        trigger: 'manual-retry',
+                        downloadEnabled: Boolean(cfg.downloadEnabled),
+                        aiAnalyzeEnabled: Boolean(cfg.aiAnalyzeEnabled),
+                        autoPush: Boolean(pushAfterDeploy || cfg.autoPush),
+                        forceReanalyze: true,
+                        manualOverride: true,
+                        checkConfigMatch: false,
+                    });
+                    results.push({
+                        key: p.key,
+                        to: p.to,
+                        action: act,
+                        ok: res.outcome === 'deployed',
+                        error: res.outcome === 'deployed' ? undefined : (p.deploy?.reason || p.analysis?.aiError || p.download?.error || res.outcome),
+                        result: { outcome: res.outcome, download: p.download || null, analysis: p.analysis || null, deploy: p.deploy || null, canary: res.canary || null, iteration: p.iteration || null },
+                    });
+                }
                 else if (act === 'dismiss') {
                     results.push({ key: p.key, to: p.to, action: act, ok: true });
                 }
@@ -689,22 +1218,24 @@ export class DisguiseWatchManager {
             }
             if (idx < 0) continue;
             const target = fresh.pendingUpdates[idx];
-            if ((act === 'download' || act === 'analyze' || act === 'ai-upgrade') && p.download) target.download = p.download;
-            if ((act === 'analyze' || act === 'ai-upgrade') && p.analysis) target.analysis = p.analysis;
-            if (act === 'deploy' || act === 'ai-upgrade') {
+            if ((act === 'download' || act === 'analyze' || act === 'ai-upgrade' || act === 'retry') && p.download) target.download = p.download;
+            if ((act === 'analyze' || act === 'ai-upgrade' || act === 'retry') && p.analysis) target.analysis = p.analysis;
+            if (act === 'deploy' || act === 'ai-upgrade' || act === 'retry') {
                 if (p.deploy) target.deploy = p.deploy;
                 if (p.push) target.push = p.push;
+                if (p.iteration) target.iteration = p.iteration;
             }
             if (act === 'push' && p.push) target.push = p.push;
             if (this._isPendingDone(target)) {
                 // Deployed and installer handled: resolved now, not at the next scheduled check.
                 fresh.pendingUpdates.splice(idx, 1);
-                this._pushHistory(fresh, { type: 'update-resolved', key: target.key, from: target.from, to: target.to, note: act === 'ai-upgrade' ? 'ai-upgraded' : 'deployed' });
+                this._pushHistory(fresh, { type: 'update-resolved', key: target.key, from: target.from, to: target.to, note: act === 'ai-upgrade' ? 'ai-upgraded' : act === 'retry' ? 'auto-retried' : 'deployed' });
             }
         }
-        if ((act === 'deploy' || act === 'ai-upgrade') && results.some((r) => r.ok)) {
+        if ((act === 'deploy' || act === 'ai-upgrade' || act === 'retry') && results.some((r) => r.ok)) {
             this._pushHistory(fresh, {
                 type: act === 'ai-upgrade' ? 'update-ai-upgraded' : 'update-deployed',
+                auto: act === 'retry',
                 updates: results.filter(r => r.ok).map(r => this._deploymentRecord(targets.find(p => p.key === r.key && p.to === r.to))),
                 pushed: targets.every(p => p.push?.status === 'pushed'),
             });
@@ -775,6 +1306,7 @@ export class DisguiseWatchManager {
                     analysis: newer(p.analysis, f.analysis) || undefined,
                     deploy: newer(p.deploy, f.deploy) || undefined,
                     push: newer(p.push, f.push) || undefined,
+                    iteration: p.iteration || f.iteration || undefined,
                 };
             });
         const seen = new Set((state.history || []).map((h) => JSON.stringify(h)));
@@ -904,17 +1436,22 @@ export class DisguiseWatchManager {
                     this._pushHistory(state, { type: 'update-resolved', key: p.key, from: p.from, to: p.to, note: 'baseline or runtime synced' });
                 }
             }
+            // Supersede older undeployed versions of the same client so stale versions do not pile up
+            state.pendingUpdates = Array.from(pendingMap.values());
+            this._supersedeStalePending(state);
+            const activePendingMap = new Map(state.pendingUpdates.map((p) => [`${p.key}@${p.to}`, p]));
 
-            // Optional automatic pipeline for freshly detected updates:
+            // Optional automatic pipeline for freshly detected AND retryable stuck updates:
             //   auto-download (downloadEnabled) -> optional AI analyze (aiAnalyzeEnabled) ->
-            //   optional auto-deploy (autoDeploy) -> optional auto-push/对接 (autoPush).
-            // IMPORTANT: background downloads are scheduled AFTER _saveState(state) below so
-            // _scheduleBackgroundDownload can always find the freshly persisted pending items.
+            //   optional auto-deploy (autoDeploy) -> live canary verify -> optional auto-push (autoPush).
+            // IMPORTANT: background jobs are scheduled AFTER _saveState(state) below so
+            // _scheduleBackgroundAutoDeploy can always find the freshly persisted pending items.
             const useMock = Boolean(opts.fetcher && !opts.downloadWithMock);
             const bgDownloadQueue = [];
             const bgAutoDeployQueue = [];
             if (cfg.downloadEnabled && !opts.skipDownload) {
                 for (const p of freshlyAdded) {
+                    if (!activePendingMap.has(`${p.key}@${p.to}`)) continue;
                     if (useMock) await this._downloadOne(p);
                     else if (!cfg.autoDeploy) bgDownloadQueue.push({ key: p.key, to: p.to });
                 }
@@ -923,33 +1460,35 @@ export class DisguiseWatchManager {
             if (cfg.enabled && cfg.autoDeploy && !useMock && !alertOnlyActive) {
                 if (opts.syncAutoDeploy === true) {
                     const autoDeployed = [];
-                    for (const p of freshlyAdded) {
+                    const syncTargets = state.pendingUpdates.filter((p) =>
+                        freshlyAdded.some((f) => f.key === p.key && f.to === p.to)
+                        || this._isRetryablePending(p, Date.now()),
+                    );
+                    for (const p of syncTargets) {
                         try {
-                            if (cfg.downloadEnabled && !opts.skipDownload) {
-                                await this._downloadOne(p);
-                            }
-                            if (cfg.aiAnalyzeEnabled && this.aiAnalyzer) {
-                                await this._analyzeOne(p);
-                            }
-                            const block = this._autoBlock(p, cfg.aiAnalyzeEnabled);
-                            if (block) {
-                                p.deploy = { status: block.unverified ? 'unverified' : 'blocked_manual_review', reason: block.reason, at: new Date().toISOString() };
+                            const res = await this._executeAutonomousItem(p, {
+                                trigger,
+                                downloadEnabled: Boolean(cfg.downloadEnabled && !opts.skipDownload),
+                                aiAnalyzeEnabled: Boolean(cfg.aiAnalyzeEnabled),
+                                autoPush: Boolean(cfg.autoPush),
+                            });
+                            if (res.outcome === 'unverified' || res.outcome === 'blocked') {
                                 this._pushHistory(state, {
-                                    type: block.unverified ? 'analysis-unverified' : 'update-blocked-manual',
+                                    type: res.block.unverified ? 'analysis-unverified' : 'update-blocked-manual',
                                     trigger,
                                     key: p.key,
                                     from: p.from,
                                     to: p.to,
-                                    breakingRisk: block.breakingRisk,
-                                    endpointChangesCount: block.endpointChanges.length,
-                                    reason: block.reason,
+                                    breakingRisk: res.block.breakingRisk,
+                                    endpointChangesCount: res.block.endpointChanges?.length || 0,
+                                    reason: res.block.reason,
                                 });
-                                continue;
                             }
-                            const current = this._readConfig();
-                            if (!current.enabled || !current.autoDeploy || this.isAlertOnly?.() || current.aiAnalyzeEnabled !== cfg.aiAnalyzeEnabled) continue;
-                            await this._deployOne(p, { push: current.autoPush && cfg.autoPush, applyAiOverrides: Boolean(cfg.aiAnalyzeEnabled) });
-                            autoDeployed.push(this._deploymentRecord(p));
+                            else if (res.outcome === 'deployed') {
+                                const rec = this._deploymentRecord(p);
+                                if (res.canary?.status) rec.verification = res.canary.status;
+                                autoDeployed.push(rec);
+                            }
                         }
                         catch (err) {
                             p.deploy = { status: 'error', error: err?.message || String(err), at: new Date().toISOString() };
@@ -958,24 +1497,34 @@ export class DisguiseWatchManager {
                     if (autoDeployed.length > 0) {
                         this._pushHistory(state, { type: 'update-deployed', trigger, auto: true, updates: autoDeployed, pushed: autoDeployed.every(d => d.pushed) });
                         for (const d of autoDeployed) {
-                            try {
-                                pruneArtifactDownloads(this.downloadsRoot, d.key, []);
-                            }
-                            catch {
-                                // best-effort
-                            }
+                            try { pruneArtifactDownloads(this.downloadsRoot, d.key, []); } catch { /* best-effort */ }
                         }
                     }
+                    // Prune converged items from syncAutoDeploy immediately
+                    state.pendingUpdates = state.pendingUpdates.filter((p) => !this._isPendingDone(p));
                 }
                 else {
+                    const queuedIds = new Set();
                     for (const p of freshlyAdded) {
+                        const pid = `${p.key}@${p.to}`;
+                        if (!activePendingMap.has(pid) || queuedIds.has(pid)) continue;
                         bgAutoDeployQueue.push({ key: p.key, to: p.to });
+                        queuedIds.add(pid);
+                    }
+                    // Self-healing: also re-enqueue retryable stuck items whose backoff has elapsed!
+                    const nowMs = Date.now();
+                    for (const p of state.pendingUpdates) {
+                        const pid = `${p.key}@${p.to}`;
+                        if (queuedIds.has(pid)) continue;
+                        if (this._isRetryablePending(p, nowMs)) {
+                            bgAutoDeployQueue.push({ key: p.key, to: p.to, forceReanalyze: p.analysis?.analyzerVersion !== 2 || p.analysis?.status !== 'analyzed' });
+                            queuedIds.add(pid);
+                        }
                     }
                 }
             }
             // Never publish an uninstalled candidate, even in push-only configurations.
 
-            state.pendingUpdates = Array.from(pendingMap.values());
             state.latest = latest;
             state.lastCheckAt = nowIso;
             state.lastCheckSummary = {
@@ -1029,6 +1578,7 @@ export class DisguiseWatchManager {
                         downloadEnabled: Boolean(cfg.downloadEnabled && !opts.skipDownload),
                         aiAnalyzeEnabled: Boolean(cfg.aiAnalyzeEnabled),
                         autoPush: Boolean(cfg.autoPush),
+                        forceReanalyze: Boolean(item.forceReanalyze),
                     });
                 }
             }

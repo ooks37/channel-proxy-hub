@@ -1,9 +1,9 @@
-import { AddRoute } from './cph-add-route.js?v=1.25.2';
-import { healthPanel } from './cph-update-health.js?v=1.25.2';
-import { createVisibility } from './cph-visibility.js?v=1.25.2';
+import { AddRoute } from './cph-add-route.js?v=1.26.0';
+import { healthPanel } from './cph-update-health.js?v=1.26.0';
+import { createVisibility } from './cph-visibility.js?v=1.26.0';
 /* Auto-compiled via @vue/compiler-sfc 3.5.46 */
-import { create_CreditTokenRatioTab } from './cph-ratio-calc.js?v=1.25.2';
-export { create_GlobalRouterView } from './cph-router-pro.js?v=1.25.2';
+import { create_CreditTokenRatioTab } from './cph-ratio-calc.js?v=1.26.0';
+export { create_GlobalRouterView } from './cph-router-pro.js?v=1.26.0';
 // ── Shared UX helpers (single source for version / units / danger confirms / skeleton / pager) ──
 const CPH_APP_VERSION = '1.18.5';
 function cphTrimNum(v, dec) { return v.toFixed(dec).replace(/\.?0+$/, ''); }
@@ -12449,10 +12449,14 @@ export function create_SettingsDisguiseWatchPanel() {
         return clientRows.value.filter(c => (!q || [c.label, c.key, c.active, c.baked, c.live?.version].join(' ').toLowerCase().includes(q)) &&
           (filter.value === 'all' || (filter.value === 'pending' ? c.pending : c.stateLabel === filter.value)));
       });
-      const eventLabels = { 'analysis-unverified': '分析未通过', 'update-blocked-manual': '待人工审核', 'update-action-failed': '操作未完成', 'update-ai-upgraded': 'AI 分析后部署', 'update-analyzed': '分析完成', 'update-detected': '发现更新', 'update-resolved': '已同步', 'update-dismissed': '已忽略', 'update-deployed': '已部署', 'update-pushed': '已推送', 'check-error': '巡检失败' };
+      const eventLabels = { 'analysis-unverified': '分析未通过', 'update-blocked-manual': '待人工审核', 'update-action-failed': '操作未完成', 'update-ai-upgraded': 'AI 分析后部署', 'update-analyzed': '分析完成', 'update-detected': '发现更新', 'update-resolved': '已同步', 'update-superseded': '新版取代旧待审', 'update-dismissed': '已忽略', 'update-deployed': '已部署', 'update-pushed': '已推送', 'canary-rollback-retry': '金丝雀回滚降级重试', 'rollback-recovery-queued': '流量回滚后排队重试', 'version-quarantined': '异常版本已隔离', 'check-error': '巡检失败' };
+      const strategyLabels = { 'full-ai-override': 'AI 完整适配', 'version-only-safe': '纯版本安全降级', 'version-only-canary': '纯版本金丝雀验证' };
+      const canaryLabels = { passed: '实网金丝雀通过', offline_verified: '离线配置校验通过', inconclusive: '探活待实时观察', failed: '金丝雀未通过已回滚' };
       const auditSummary = computed(() => status.value?.state?.lastAuditSummary || null);
       const auditFindings = computed(() => status.value?.state?.latestAudit?.findings || []);
       const historyRows = computed(() => status.value?.state?.history || []);
+      const experience = computed(() => status.value?.experience || null);
+      const recovering = ref(false);
 
       function hydrate(st, saved) {
         status.value = st;
@@ -12526,6 +12530,21 @@ export function create_SettingsDisguiseWatchPanel() {
         }
       }
 
+      async function runRecoverNow() {
+        if (recovering.value) return;
+        recovering.value = true;
+        try {
+          const res = await R.apiFetch('/api/system/disguise-watch/recover', { method: 'POST', body: JSON.stringify({ force: true }) });
+          const n = res?.count ?? 0;
+          emit('notify', n > 0 ? `已排队 ${n} 项待处理升级进入后台自主迭代` : '当前没有可自动重试的待处理项');
+          await loadStatus();
+        } catch (err) {
+          emit('notify', err?.message || '触发自主迭代失败', 'error');
+        } finally {
+          recovering.value = false;
+        }
+      }
+
       async function runAuditNow() {
         if (auditing.value) return;
         auditing.value = true;
@@ -12567,6 +12586,10 @@ export function create_SettingsDisguiseWatchPanel() {
             emit('notify', `${label} AI 报告已通过，已部署，业务待验收${dep.appliedAiOverrides ? '（含请求头覆写）' : ''}${ai.modelUsed ? ' · 模型 ' + ai.modelUsed : ''}`);
           } else if (action === 'deploy') {
             emit('notify', `${label} 已热部署生效（零重启）${extra.pushAfterDeploy ? (r.result?.pushed ? '，下游已推送' : '，请核对下游推送记录') : ''}`);
+          } else if (action === 'retry') {
+            emit('notify', `${label} 自主迭代已收敛生效${r?.result?.canary?.status ? '（' + (canaryLabels[r.result.canary.status] || r.result.canary.status) + '）' : ''}`);
+          } else if (action === 'clear-quarantine') {
+            emit('notify', `已解除 ${label} 的版本隔离，下轮将重新参与自动迭代`);
           } else if (action === 'push') {
             const rr = r?.result || {};
             emit('notify', rr.status === 'skipped' ? `推送 ${label} 已跳过：${rr.reason || '未开启发布'}` : `已推送 ${label} 至 ${rr.pushedCount ?? 0}/${rr.totalTargets ?? 0} 台下游`);
@@ -12712,6 +12735,9 @@ export function create_SettingsDisguiseWatchPanel() {
               h('div', { class: 'cph-cfg-title' }, `${clientCount.value} 路官方客户端版本对照`),
               h('div', { class: 'cph-cfg-sub' }, '对照内置版本、当前生效版本与最近一次巡检结果。刷新状态不会触发巡检。'),
             ]),
+            (status.value?.state?.pendingUpdates || []).length > 0
+              ? h('button', { type: 'button', class: 'btn sm', disabled: recovering.value || !!actionBusy.value, onClick: runRecoverNow }, recovering.value ? '调度中…' : '立即触发自主迭代')
+              : null,
           ]),
           h('div', { class: 'cph-cfg-body' }, [
             h('div', { class: 'watch-filter' }, [
@@ -12742,6 +12768,16 @@ export function create_SettingsDisguiseWatchPanel() {
                     c.pending?.deploy?.status === 'error' && h('div', { class: 'watch-alert' }, c.pending.deploy.error || '部署未完成，请查看操作记录'),
                     c.pending && c.pending.to !== c.active && !c.pending.superseded && !c.pending.deploy && h('div', { class: 'muted' }, status.value.alertOnly ? '仅告警，不自动部署' : !status.value.config.enabled ? '定时巡检已关闭' : !status.value.config.autoDeploy ? '自动部署已关闭' : `待处理版本 v${c.pending.to}`),
                     c.pending?.review ? h('div', { class: 'muted' }, `v${c.pending.review.version} 仍待审核，当前 v${c.active}。请在上游接口状态中复核。`) : null,
+                    c.pending?.quarantined ? h('div', { class: 'watch-alert', style: { 'font-size': '11.5px', 'margin-top': '2px' } }, `已隔离 v${c.pending.quarantined.version}：${c.pending.quarantined.reason}`) : null,
+                    c.pending?.iteration
+                      ? h('div', { class: 'text-muted', style: { 'font-size': '11px', 'margin-top': '2px' } },
+                          `自主迭代：第 ${c.pending.iteration.attempts || 0}/${c.pending.iteration.maxAttempts || 4} 轮 · ${strategyLabels[c.pending.iteration.strategy] || c.pending.iteration.strategy || '自动'}` +
+                          (c.pending.iteration.nextRetryAt ? ` · 下次自动重试 ${fmtTimeBj(c.pending.iteration.nextRetryAt)}` : ''))
+                      : null,
+                    c.pending?.deploy?.canary
+                      ? h('div', { class: 'text-muted', style: { 'font-size': '11px', 'margin-top': '2px' } },
+                          `金丝雀验证：${canaryLabels[c.pending.deploy.canary.status] || c.pending.deploy.canary.status} · ${c.pending.deploy.canary.summary || ''}`)
+                      : null,
                     c.pending?.deploy?.reason && !c.pending.review ? h('div', { class: 'muted' }, c.pending.deploy.reason) : null,
                     c.pending && c.pending.download
                       ? h('div', { class: 'text-muted', style: { 'font-size': '11px', 'margin-top': '2px' } },
@@ -12778,6 +12814,10 @@ export function create_SettingsDisguiseWatchPanel() {
                             ? null
                             : h('button', { type: 'button', class: 'btn sm primary', disabled: !!actionBusy.value || !!c.pending.review || c.pending.superseded, onClick: () => runUpdateAction('ai-upgrade', c.key, c.pending.to) },
                                 actionBusy.value === `ai-upgrade:${c.key}` ? 'AI升级中...' : 'AI分析并升级覆盖'),
+                          c.pending.deploy && c.pending.deploy.status === 'deployed'
+                            ? null
+                            : h('button', { type: 'button', class: 'btn sm', disabled: !!actionBusy.value || !!c.pending.review || c.pending.superseded, onClick: () => runUpdateAction('retry', c.key, c.pending.to) },
+                                actionBusy.value === `retry:${c.key}` ? '迭代中...' : '立即重试迭代'),
                           c.pending.deploy && c.pending.deploy.status === 'deployed'
                             ? null
                             : h('button', { type: 'button', class: 'btn sm', disabled: !!actionBusy.value || !!c.pending.review || c.pending.superseded, onClick: () => runUpdateAction('deploy', c.key, c.pending.to) },
@@ -12824,6 +12864,50 @@ export function create_SettingsDisguiseWatchPanel() {
           ]),
         ]),
 
+        experience.value
+          ? h('section', { class: 'cph-cfg-card' }, [
+              h('div', { class: 'cph-cfg-head' }, [
+                h('div', null, [
+                  h('div', { class: 'cph-cfg-title' }, '自主迭代经验库'),
+                  h('div', { class: 'cph-cfg-sub' }, '持久化记录各客户端成功收敛、自动降级自愈、金丝雀回滚与异常版本隔离，供后续 AI 分析与重试策略参考'),
+                ]),
+                h('div', { class: 'row', style: { gap: '6px', 'flex-wrap': 'wrap' } }, [
+                  h('span', { class: 'pill green', style: { 'font-size': '11px' } }, `已收敛 ${experience.value.metrics?.totalConverged ?? 0}`),
+                  h('span', { class: 'pill slate', style: { 'font-size': '11px' } }, `自动修复 ${experience.value.metrics?.totalAutoHealed ?? 0}`),
+                  h('span', { class: wt(['pill', (experience.value.metrics?.totalRollbacks ?? 0) > 0 ? 'amber' : 'slate']), style: { 'font-size': '11px' } }, `回滚 ${experience.value.metrics?.totalRollbacks ?? 0}`),
+                  h('span', { class: wt(['pill', (experience.value.metrics?.quarantinedCount ?? 0) > 0 ? 'red' : 'slate']), style: { 'font-size': '11px' } }, `已隔离 ${experience.value.metrics?.quarantinedCount ?? 0}`),
+                ]),
+              ]),
+              h('div', { class: 'cph-cfg-body', style: { display: 'flex', 'flex-direction': 'column', gap: '8px' } }, [
+                (experience.value.quarantined || []).length > 0
+                  ? h('div', { style: { display: 'flex', 'flex-direction': 'column', gap: '4px' } },
+                      experience.value.quarantined.map((q) => h('div', {
+                        key: `${q.key}@${q.version}`,
+                        class: 'row',
+                        style: { 'justify-content': 'space-between', gap: '8px', padding: '6px 10px', border: '1px solid var(--border)', 'border-radius': '6px', 'font-size': '12px' },
+                      }, [
+                        h('span', null, `已隔离 ${q.key} v${q.version} · ${q.reason}`),
+                        h('button', { type: 'button', class: 'btn sm', disabled: !!actionBusy.value, onClick: () => runUpdateAction('clear-quarantine', q.key, q.version) }, '解除隔离'),
+                      ])))
+                  : null,
+                (experience.value.recentEvents || []).length === 0
+                  ? h('div', { class: 'text-muted', style: { 'font-size': '12px' } }, '尚无自主迭代经验记录，首次自动部署与金丝雀验证完成后将自动沉淀。')
+                  : (experience.value.recentEvents || []).slice(0, 12).map((ev, i) => h('div', {
+                      key: i,
+                      class: 'row',
+                      style: { 'justify-content': 'space-between', gap: '8px', padding: '5px 10px', border: '1px solid var(--border)', 'border-radius': '6px', 'font-size': '12px', 'flex-wrap': 'wrap' },
+                    }, [
+                      h('div', { class: 'row', style: { gap: '8px', 'flex-wrap': 'wrap' } }, [
+                        h('span', { class: wt(['pill', ev.type === 'converged' ? 'green' : ev.type === 'rollback' || ev.type === 'quarantined' ? 'red' : 'amber']), style: { 'font-size': '10.5px' } },
+                          ev.type === 'converged' ? '已收敛' : ev.type === 'rollback' ? '已回滚' : ev.type === 'quarantined' ? '已隔离' : '失败记录'),
+                        h('span', { style: { color: 'var(--ink-secondary)' } },
+                          `${ev.key}${ev.to ? ' v' + ev.to : ''}${ev.strategy ? ' · ' + (strategyLabels[ev.strategy] || ev.strategy) : ''}${ev.canaryStatus ? ' · ' + (canaryLabels[ev.canaryStatus] || ev.canaryStatus) : ''}${ev.reason ? ' · ' + ev.reason : ''}`),
+                      ]),
+                      h('span', { class: 'mono text-muted', style: { 'font-size': '11px' } }, fmtTimeBj(ev.at)),
+                    ])),
+              ]),
+            ])
+          : null,
         historyRows.value.length > 0
           ? h('section', { class: 'cph-cfg-card' }, [
               h('div', { class: 'cph-cfg-head' }, [
@@ -13289,11 +13373,14 @@ export function create_SettingsDisguiseWatchPanel() {
             edit.dirty.value && h('button', { class: 'btn sm', disabled: busy.value, onClick: edit.discard }, '放弃未保存修改'),
           ]),
           !syncView && view.value !== 'health' && status.value?.state && (() => {
-            const { state, nextRunAt, stateSaveFailed } = status.value;
+            const { state, nextRunAt, stateSaveFailed, rollout, experience: exp, autoDeployInFlight } = status.value;
             const summary = state.lastCheckSummary;
             const outcome = !summary ? '暂无结果' : summary.failed ? '巡检中断' : `${summary.partial ? '部分检测' : '最近检测'}：成功 ${summary.okCount}，失败 ${summary.failCount}，跳过 ${summary.skippedCount}`;
+            const expMetrics = exp?.metrics;
             return h('div', { class: 'text-muted', style: { fontSize: '12px' } }, [
-              `${outcome} · 最近全量成功：${state.lastSuccessAt ? fmtTimeBj(state.lastSuccessAt) : '暂无记录'} · 连续异常 ${state.consecutiveFailures ?? 0} 轮`,
+              rollout && h('div', { role: 'status' }, `最近自动部署记录：${rollout.lastAutoDeployAt ? fmtTimeBj(rollout.lastAutoDeployAt) : '历史中暂无记录'} · 运行版本落后 ${rollout.pending.length} 个客户端${rollout.unknown ? ` · ${rollout.unknown} 条无法核对` : ''}${autoDeployInFlight ? ` · 正在执行 ${autoDeployInFlight} 项自主迭代` : ''}${expMetrics ? ` · 累计自主收敛 ${expMetrics.totalConverged ?? 0} 次（自愈 ${expMetrics.totalAutoHealed ?? 0} / 回滚 ${expMetrics.totalRollbacks ?? 0}）` : ''}`),
+              rollout?.stalledCount > 0 && h('div', { class: 'watch-alert', role: 'alert' }, `已积压至少 ${rollout.thresholdMin} 分钟：` + rollout.pending.filter(p => p.stalled).map(p => `${p.key} ${p.active} → ${p.target}`).join('、')),
+              `${outcome} · 最近全量巡检成功：${state.lastSuccessAt ? fmtTimeBj(state.lastSuccessAt) : '暂无记录'} · 连续异常 ${state.consecutiveFailures ?? 0} 轮`,
               nextRunAt ? ` · 下次巡检：${fmtTimeBj(nextRunAt)}` : '',
               stateSaveFailed && h('div', { class: 'watch-alert', role: 'alert' }, '状态保存失败，当前显示的可能是旧记录。'),
             ]);

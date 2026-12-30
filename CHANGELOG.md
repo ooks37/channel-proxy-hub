@@ -7,6 +7,25 @@ All notable releases of **Channel Proxy Hub** follow [Semantic Versioning](https
 
 ---
 
+## [v1.26.0] — 2026-12-30
+
+### 自主迭代升级闭环引擎（智能解包、防误判、主动金丝雀校验、自动回滚降级自愈与经验库）
+
+- **持久化迭代经验库与异常版本隔离（`upgrade-experience.js`）**：
+  - 在 SQLite `app_meta`（`upgrade_experience_v1`）中持久化记录每个客户端的成功收敛、失败根因、回滚记录与隔离版本（`quarantined`）；回滚原因自动沉淀为后续 AI 分析的 `historicalExperience` 提示，并在附加头/UA 覆写导致回滚时自动收敛策略为 `version-only-safe`。
+  - 同一异常版本在安全降级仍验证失败后自动隔离，避免无限循环回滚；上游发布更新版本后自动解禁。
+- **消除 AI 分析误判与多源安装包智能提取（`disguise-ai-analyzer.js`、`disguise-audit.js`）**：
+  - 引入 `isMaterialEndpointChange` / `isMaterialSchemaChange`，明确区分“未变更审计说明 / 发布 CDN 域名 / 第三方供应商目录”与真实破坏性接口/契约变更，消除低风险更新被误拦截的死循环；保留真实破坏变更与高风险拦截门禁。
+  - 增加 AI 严格 JSON 校验失败后的单次自校正二次重试（回传具体校验错误）。
+  - 升级安装包解析器：`kiro` / `trae` 优先拉取官方 Linux `.tar.gz` 归档，`qoder` / `phanthyLauncher` 支持 `npmmirror` + `npmjs` 双源降级，`modelscopeSdk` / `kimiCodeCli` 支持 PyPI + 阿里云镜像降级；大体积 Electron/VSCode `.tar.gz` 启用选择性核心文件解包（跳过数百个 `locales` / 二进制噪声），Windows `.exe` 支持 `innoextract` 与 `strings` 兜底。
+- **全自动多轮自愈迭代与主动金丝雀验证（`disguise-watch-manager.js`、`canary-verifier.js`、`protocol-watch-manager.js`）**：
+  - 突破“仅首次发现触发一次”的瓶颈：巡检与独立恢复定时器自动覆盖旧待处理版本（保留最早发现时间以准确核算积压）、按指数退避重试下载/分析/部署失败项；部署→金丝雀→回滚临界区通过 `_withDeployLock` 严格串行，避免并发覆盖回滚快照。
+  - 新增 `verifyDeployedClient` 主动只读金丝雀探活（优先执行渠道 `quota` 只读活动或 `syncModels`，自动跳过单号过期 401/代理超时并验证次优健康账号，无启用账号时执行离线配置与请求头校验）；验证失败秒级自动回滚并降级为纯版本号安全模式自动二次重试。
+  - 解除 `ProtocolWatch` 零流量死锁：通过实网金丝雀或离线校验且无失败请求的发布在 6 小时观察窗结束时正常结案（`canary-verified` / `offline-verified` / `no-enabled-accounts`），不再永久阻塞后续自动迭代；实网流量回归回滚时自动回调经验库与自愈队列。
+  - 纯版本号客户端（如 `doubao`）在同主版本升级且通过实网金丝雀验证时可安全收敛，验证失败立即回滚。
+- **控制台自主迭代状态与经验库视图（`cph-pro-views.js`、`cph-protocol-watch.js`）**：
+  - 新增 `POST /api/system/disguise-watch/recover` 与 `retry` / `clear-quarantine` 操作；版本对照与审计页展示自主收敛统计、逐客户端迭代轮次/策略/金丝雀验证状态、经验库事件及一键解除隔离/立即重试迭代入口。
+
 ## [v1.24.3] — 2026-12-28
 
 - **控制台交互与移动端样式精修**：优化积分/Token 换算器自定义进度条滑块与场景预设精确匹配（`cph-ratio-calc.js`）；统一紧凑开关热区与键盘 Esc 关闭侧栏体验、移除重复浮动菜单按钮、优化窄操作列吸顶与高频 Range 拖动防抖（`cph-ux-fix.js`）；收紧控制台卡片、按钮、弹窗与移动端安全区样式（`index-Ceh0eB5Q.css`）。
