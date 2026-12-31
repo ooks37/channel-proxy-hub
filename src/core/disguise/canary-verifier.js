@@ -167,6 +167,22 @@ export async function verifyDeployedClient({ key, version, registry, accountRepo
                     const res = await withTimeout(pod.executeActivity(quotaAct, acc), timeoutMs);
                     if (res?.success || res?.alreadyCompleted) {
                         channelResult = { id: cid, status: 'passed', probe: quotaAct, account: acc.name || acc.id, detail: String(res.message || 'ok').slice(0, 140) };
+                        // Also run read-only previewActivities (marketing/gift/checkin status) when supported so activity/gift endpoint regressions are caught immediately instead of passing silently.
+                        if (typeof pod.previewActivities === 'function') {
+                            try {
+                                const prev = await withTimeout(pod.previewActivities(acc), timeoutMs);
+                                const prevErr = prev && prev.ok === false ? String(prev.error || prev.message || '') : '';
+                                if (prevErr && classifyCanaryError(prevErr) === 'failed') {
+                                    channelResult = { id: cid, status: 'failed', probe: `${quotaAct}+previewActivities`, account: acc.name || acc.id, detail: `活动/礼包探测接口退化: ${prevErr.slice(0, 160)}` };
+                                }
+                            }
+                            catch (prevEx) {
+                                const prevMsg = String(prevEx?.message || prevEx).slice(0, 200);
+                                if (classifyCanaryError(prevMsg) === 'failed') {
+                                    channelResult = { id: cid, status: 'failed', probe: `${quotaAct}+previewActivities`, account: acc.name || acc.id, detail: `活动/礼包探测接口退化: ${prevMsg.slice(0, 160)}` };
+                                }
+                            }
+                        }
                         break;
                     }
                     const msg = String(res?.message || 'activity failed').slice(0, 200);

@@ -212,6 +212,26 @@ export function createMuseAiChannel(transport) {
             }));
         },
 
+        async refreshCredentials(account) {
+            const parsed = parseMuseAiAuthInput(account?.credentials || {});
+            const creds = parsed.credentials || {};
+            if (!creds.cookieHeader && !creds.hatchSess) {
+                return null;
+            }
+            const info = await renewMuseAiSessionHttp(transport, account, creds, { wakeVm: true });
+            if (!info.ok && !info.cookieHeader && !info.hatchSess) {
+                throw new Error(`Muse.ai 会话保活/One-Tap 续签未确认 (status=${info.session?.status || 'unknown'})`);
+            }
+            const nextCreds = {
+                ...creds,
+                ...(info.cookieHeader ? { cookieHeader: info.cookieHeader } : {}),
+                ...(info.hatchSess ? { hatchSess: info.hatchSess } : {}),
+                ...(info.vmId ? { vmId: info.vmId } : {}),
+                refreshedAt: Date.now(),
+            };
+            return { credentials: nextCreds };
+        },
+
         async executeActivity(arg1, arg2) {
             const isStdSig = typeof arg1 === 'string';
             const activityId = isStdSig ? arg1 : arg2;

@@ -19,18 +19,7 @@ export const DEFAULT_TRANSIENT_RETRY_HOURS = 6;
 const MAX_RECENT_RECOVERIES = 50;
 const PROBE_TIMEOUT_MS = 20_000;
 
-const LEGACY_ACC_FIRST_CHANNELS = new Set([
-    'github-copilot',
-    'minimax-code-cn',
-    'minimax-code-intl',
-    'mobook',
-    'meoo',
-    'bailucode',
-    'opendesign',
-    'cline',
-    'factory',
-    'nous',
-]);
+const LEGACY_ACC_FIRST_CHANNELS = new Set([]);
 
 const RISK_OR_BAN_RE = /risk[_\s-]?block|710022004|verify_decision|account[_\s-]?(?:suspend|ban|disabled|deactivated|blocked|frozen|locked|restricted)|access_program_not_enabled|key\s+suspended|user\s+banned|account\s+has\s+been\s+(?:disabled|suspended|banned|blocked|locked)|风控|封禁|封号|账号异常|异常行为|安全验证|人机验证|已暂停该渠道的对话请求|反作弊|触发安全校验/i;
 
@@ -565,7 +554,7 @@ export class AccountQuarantineManager {
             }
             if (prepared.forceUpstreamStream) {
                 const proto = prepared.upstreamProtocol || 'openai-chat';
-                const preserveBody = ['google-gemini', 'cloudcode-gemini', 'doubao-native', 'gemini-web'].includes(proto) || typeof prepared.body === 'string' || Buffer.isBuffer(prepared.body);
+                const preserveBody = ['google-gemini', 'doubao-native'].includes(proto) || typeof prepared.body === 'string' || Buffer.isBuffer(prepared.body);
                 const streamBody = preserveBody ? prepared.body : { ...(prepared.body || {}), stream: true };
                 const streamRes = await this.transport.requestStream(probeAcc, {
                     method: prepared.method || 'POST',

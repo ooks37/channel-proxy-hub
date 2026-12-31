@@ -10,7 +10,17 @@ import { redactProxyUrl } from '../egress/proxy-agent-factory.js';
 import { classifyActivity, getPrimaryCheckinActivity, isWithinScheduleWindow, isSkippedActivity } from './activity-catalog.js';
 const TRAE_IAT_REFRESH_AGE_MS = 15 * 86400_000; // 15 days
 const TRAE_EXPIRY_LEAD_MS = 24 * 3600_000; // 24 hours
-const STANDARD_EXPIRY_LEAD_MS = 30 * 60_000; // 30 minutes
+const WORKBUDDY_EXPIRY_LEAD_MS = 5 * 86400_000; // 5 days (protect AT & RT before simultaneous expiry)
+const WORKBUDDY_ROTATE_AGE_MS = 14 * 86400_000; // 14 days periodic rolling refresh
+const RACCOON_EXPIRY_LEAD_MS = 7 * 86400_000; // 7 days (AT and RT expire at the exact same second!)
+const RACCOON_ROTATE_AGE_MS = 10 * 86400_000; // 10 days periodic rolling refresh
+const QODER_EXPIRY_LEAD_MS = 5 * 86400_000; // 5 days
+const QODER_ROTATE_AGE_MS = 14 * 86400_000; // 14 days
+const CODEX_EXPIRY_LEAD_MS = 24 * 3600_000; // 24 hours
+const CODEX_ROTATE_AGE_MS = 7 * 86400_000; // 7 days (official <=8d rule)
+const MUSE_KEY_REFRESH_AGE_MS = 12 * 3600_000; // 12 hours
+const MUSE_AI_KEEPALIVE_AGE_MS = 12 * 3600_000; // 12 hours
+const STANDARD_EXPIRY_LEAD_MS = 30 * 60_000; // 30 minutes for short-lived 30m-1h tokens (aws-quick, phanthy-work)
 // Progressive full-day retry ladder (~10.8h span across the Beijing day; final slot clamps before 23:45 BJ).
 export const RETRY_DELAYS_MS = [5 * 60_000, 15 * 60_000, 30 * 60_000, 60 * 60_000, 120 * 60_000, 180 * 60_000, 240 * 60_000];
 export const DAILY_CATCHUP_CRON = '30 12,16,20,22 * * *';
@@ -126,145 +136,66 @@ function decodeJwtIatAndExp(token) {
         return {};
     }
 }
+function parseTimestampMsSafe(raw) {
+    if (raw === undefined || raw === null || raw === '') return undefined;
+    if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0) {
+        return raw < 1e11 ? raw * 1000 : raw;
+    }
+    const s = String(raw).trim();
+    if (!s) return undefined;
+    if (/^\d+$/.test(s)) {
+        const n = Number(s);
+        return Number.isFinite(n) && n > 0 ? (n < 1e11 ? n * 1000 : n) : undefined;
+    }
+    const d = Date.parse(s);
+    return Number.isFinite(d) && d > 0 ? d : undefined;
+}
 export function shouldProactivelyRefreshAccount(channelId, account, now = Date.now()) {
     const refreshToken = String(account.credentials?.refreshToken || account.credentials?.refresh_token || '').trim();
     const personalToken = String(account.credentials?.personalToken || account.credentials?.personal_token || '').trim();
     const accessToken = String(account.credentials?.accessToken || account.credentials?.access_token || '').trim();
-    if (channelId === 'codearts') {
-        const credKind = String(account.credentials?.credentialKind || account.credentials?.credential_kind || '').trim().toLowerCase();
-        if (credKind === 'aksk')
-            return false;
-        const codeVerifier = String(account.credentials?.codeVerifier || account.credentials?.code_verifier || '').trim();
-        const dpopPriv = account.credentials?.dpopPrivateKeyJwk || account.credentials?.dpop_private_key_jwk || account.credentials?.dpopPrivateJwk || account.credentials?.dpop_private_jwk;
-        if (!refreshToken || !codeVerifier || !dpopPriv)
-            return false;
-        const rawExpCa = account.credentials?.expiresAt ?? account.credentials?.expires_at;
-        let expMsCa;
-        if (typeof rawExpCa === 'number' && Number.isFinite(rawExpCa) && rawExpCa > 0) {
-            expMsCa = rawExpCa < 1e11 ? rawExpCa * 1000 : rawExpCa;
-        }
-        else if (typeof rawExpCa === 'string' && rawExpCa.trim()) {
-            const parsed = /^\d+$/.test(rawExpCa.trim()) ? Number(rawExpCa.trim()) : Date.parse(rawExpCa.trim());
-            if (Number.isFinite(parsed) && parsed > 0)
-                expMsCa = parsed < 1e11 ? parsed * 1000 : parsed;
-        }
-        return !expMsCa || expMsCa - now <= STANDARD_EXPIRY_LEAD_MS;
-    }
-    if (channelId === 'officeace') {
-        const dpopPriv = account.credentials?.dpopPrivateKeyJwk || account.credentials?.dpop_private_key_jwk || account.credentials?.dpopPrivateJwk || account.credentials?.dpop_private_jwk;
-        if (!refreshToken || !dpopPriv)
-            return false;
-        const rawExpOa = account.credentials?.expiresAt ?? account.credentials?.expires_at;
-        let expMsOa;
-        if (typeof rawExpOa === 'number' && Number.isFinite(rawExpOa) && rawExpOa > 0) {
-            expMsOa = rawExpOa < 1e11 ? rawExpOa * 1000 : rawExpOa;
-        }
-        else if (typeof rawExpOa === 'string' && rawExpOa.trim()) {
-            const parsed = /^\d+$/.test(rawExpOa.trim()) ? Number(rawExpOa.trim()) : Date.parse(rawExpOa.trim());
-            if (Number.isFinite(parsed) && parsed > 0)
-                expMsOa = parsed < 1e11 ? parsed * 1000 : parsed;
-        }
-        return !expMsOa || expMsOa - now <= STANDARD_EXPIRY_LEAD_MS;
-    }
-    if (channelId === 'kiro') {
-        if (!refreshToken) return false;
-        const rawExpKi = Number(account.credentials?.expiresAt ?? account.credentials?.expires_at ?? 0);
-        const expMsKi = rawExpKi > 0 ? (rawExpKi < 1e11 ? rawExpKi * 1000 : rawExpKi) : decodeJwtIatAndExp(accessToken).expMs;
-        if (!accessToken) return true;
-        return Boolean(expMsKi && expMsKi - now <= STANDARD_EXPIRY_LEAD_MS);
-    }
+    const jwtTimes = accessToken ? decodeJwtIatAndExp(accessToken) : {};
+    const rtJwtTimes = refreshToken ? decodeJwtIatAndExp(refreshToken) : {};
+    const expMs = parseTimestampMsSafe(account.credentials?.expiresAt ?? account.credentials?.expires_at) ?? jwtTimes.expMs;
+    const rtExpMs = parseTimestampMsSafe(account.credentials?.refreshExpiresAt ?? account.credentials?.refreshTokenExpiresAt ?? account.credentials?.refresh_expires_at) ?? rtJwtTimes.expMs;
+    const earliestExpMs = [expMs, rtExpMs].filter((t) => typeof t === 'number' && t > 0).sort((a, b) => a - b)[0];
+    const lastRefMs = parseTimestampMsSafe(account.credentials?.refreshedAt ?? account.credentials?.lastRefresh ?? account.credentials?.lastRefreshAt ?? account.credentials?.last_refresh)
+        ?? jwtTimes.iatMs
+        ?? parseTimestampMsSafe(account.createdAt)
+        ?? 0;
+
     if (channelId === 'codex') {
         if (!refreshToken) return false;
-        const rawExpCx = Number(account.credentials?.expiresAt ?? account.credentials?.expires_at ?? 0);
-        const expMsCx = rawExpCx > 0 ? (rawExpCx < 1e11 ? rawExpCx * 1000 : rawExpCx) : decodeJwtIatAndExp(accessToken).expMs;
         if (!accessToken) return true;
-        if (expMsCx && expMsCx - now <= 5 * 60_000) return true;
-        // Official Codex rule: refresh at least every 8 days even if the access token has not expired yet.
-        const rawLastRefresh = Number(account.credentials?.lastRefresh ?? account.credentials?.last_refresh ?? 0);
-        const lastRefreshMs = rawLastRefresh > 0 ? (rawLastRefresh < 1e11 ? rawLastRefresh * 1000 : rawLastRefresh) : 0;
-        return Boolean(lastRefreshMs && now - lastRefreshMs >= 8 * 86400_000);
-    }
-    if (channelId === 'antigravity') {
-        if (!refreshToken) return false;
-        const rawExpGc = Number(account.credentials?.expiresAt ?? account.credentials?.expires_at ?? 0);
-        const expMsGc = rawExpGc > 0 ? (rawExpGc < 1e11 ? rawExpGc * 1000 : rawExpGc) : decodeJwtIatAndExp(accessToken).expMs;
-        if (!accessToken) return true;
-        return Boolean(expMsGc && expMsGc - now <= 5 * 60_000);
-    }
-    if (channelId === 'gemini') {
-        const cookieHeader = String(account.credentials?.cookieHeader || account.credentials?.cookie || '').trim();
-        if (!cookieHeader) return false;
-        const lastRotate = Number(account.credentials?.lastRotateAt ?? 0);
-        const lastInit = Number(account.credentials?.lastInitAt ?? 0);
-        // Rotate __Secure-1PSIDTS every 10 minutes (the ticket lives ~30 min; browser refreshes every
-        // 10 min) and refresh page tokens every 20 minutes. Respect 429 backoff windows.
-        const backoffUntil = Number(account.credentials?.rotateBackoffUntil ?? 0);
-        if ((!lastRotate || now - lastRotate >= 10 * 60_000) && now >= backoffUntil) return true;
-        return !lastInit || now - lastInit >= 20 * 60_000;
+        if (expMs && expMs - now <= CODEX_EXPIRY_LEAD_MS) return true;
+        return Boolean(lastRefMs > 0 && now - lastRefMs >= CODEX_ROTATE_AGE_MS);
     }
     if (channelId === 'aws-quick') {
         if (!refreshToken) return false;
         const idTok = String(account.credentials?.idToken || account.credentials?.id_token || '').trim();
-        const rawExpAq = Number(account.credentials?.expiresAt ?? account.credentials?.expires_at ?? 0);
-        const expMsAq = rawExpAq > 0 ? (rawExpAq < 1e11 ? rawExpAq * 1000 : rawExpAq) : decodeJwtIatAndExp(idTok || accessToken).expMs;
+        const expMsAq = expMs ?? decodeJwtIatAndExp(idTok || accessToken).expMs;
         if (!accessToken && !idTok) return true;
         return Boolean(expMsAq && expMsAq - now <= STANDARD_EXPIRY_LEAD_MS);
     }
-    if (channelId === 'kimi-work') {
-        const webRt = String(account.credentials?.webRefreshToken || account.credentials?.web_refresh_token || '').trim();
-        if (!webRt)
-            return false;
-        const webExp = Number(account.credentials?.webExpiresAt || 0);
-        return !webExp || webExp - now <= STANDARD_EXPIRY_LEAD_MS;
-    }
     if (channelId === 'phanthy-work') {
-        const rawExpPw = Number(account.credentials?.expiresAt ?? account.credentials?.expires_at ?? 0);
-        const expMsPw = rawExpPw > 0 ? (rawExpPw < 1e11 ? rawExpPw * 1000 : rawExpPw) : decodeJwtIatAndExp(accessToken).expMs;
-        if (refreshToken && (!accessToken || (expMsPw && expMsPw - now <= STANDARD_EXPIRY_LEAD_MS))) {
+        if (refreshToken && (!accessToken || (expMs && expMs - now <= STANDARD_EXPIRY_LEAD_MS))) {
             return true;
         }
-        const deskExp = Number(account.credentials?.desktopInferenceExpiresAt || 0);
+        const deskExp = parseTimestampMsSafe(account.credentials?.desktopInferenceExpiresAt) ?? 0;
         if (accessToken && deskExp > 0 && deskExp - now <= STANDARD_EXPIRY_LEAD_MS) {
             return true;
         }
         return false;
     }
-    if (channelId === 'bohrium') {
-        const brmToken = String(account.credentials?.brmToken || '').trim();
-        if (!brmToken) return false;
-        const apiKey = String(account.credentials?.apiKey || '').trim();
-        if (!apiKey) return true;
-        const rawExpBr = Number(account.credentials?.expiresAt ?? account.credentials?.expires_at ?? 0);
-        const expMsBr = rawExpBr > 0 ? (rawExpBr < 1e11 ? rawExpBr * 1000 : rawExpBr) : decodeJwtIatAndExp(brmToken).expMs;
-        return Boolean(expMsBr && expMsBr - now <= 7 * 86400_000);
-    }
-    if (channelId === 'github-copilot') {
-        if (!refreshToken) return false;
-        const rawExpCp = Number(account.credentials?.expiresAt ?? 0);
-        if (!accessToken) return true;
-        return Boolean(!rawExpCp || rawExpCp - now <= 5 * 60_000);
-    }
-    if (channelId === 'minimax-code-cn' || channelId === 'minimax-code-intl' || channelId === 'cline' || channelId === 'factory' || channelId === 'nous') {
-        if (!refreshToken) return false;
-        if (channelId === 'factory' && account.credentials?.apiKey) return false;
-        if (channelId === 'cline' && account.credentials?.apiKey) return false;
-        const rawExpO = Number(account.credentials?.expiresAt ?? account.credentials?.expires_at ?? 0);
-        const expMsO = rawExpO > 0 ? (rawExpO < 1e11 ? rawExpO * 1000 : rawExpO) : decodeJwtIatAndExp(accessToken).expMs;
-        if (!accessToken) return true;
-        return Boolean(expMsO && expMsO - now <= 5 * 60_000);
-    }
     if (channelId === 'muse') {
-        return Boolean(account.credentials?.accessToken && !account.credentials?.apiKey);
+        if (!accessToken) return false;
+        if (!String(account.credentials?.apiKey || '').trim()) return true;
+        return Boolean(lastRefMs > 0 && now - lastRefMs >= MUSE_KEY_REFRESH_AGE_MS);
     }
-    if (channelId === 'loomy') {
-        const webCookie = String(account.credentials?.webSessionCookie || account.credentials?.web_session_cookie || account.credentials?.cookie || '').trim();
-        if (!webCookie)
-            return false;
-        if (!accessToken)
-            return true;
-        const rawExpLm = Number(account.credentials?.expiresAt ?? account.credentials?.expires_at ?? 0);
-        const expMsLm = rawExpLm > 0 ? (rawExpLm < 1e11 ? rawExpLm * 1000 : rawExpLm) : decodeJwtIatAndExp(accessToken).expMs;
-        return !expMsLm || expMsLm - now <= STANDARD_EXPIRY_LEAD_MS;
+    if (channelId === 'muse-ai') {
+        const hasCookie = Boolean(String(account.credentials?.cookieHeader || account.credentials?.hatchSess || '').trim());
+        if (!hasCookie) return false;
+        return !lastRefMs || now - lastRefMs >= MUSE_AI_KEEPALIVE_AGE_MS;
     }
     const isQoderPat = (channelId === 'qoder-cn' || channelId === 'qoder-intl') &&
         (/^pt-/i.test(personalToken) || /^pt-/i.test(accessToken));
@@ -272,18 +203,34 @@ export function shouldProactivelyRefreshAccount(channelId, account, now = Date.n
         return false;
     if (isQoderPat && (!accessToken || /^pt-/i.test(accessToken)))
         return true;
-    const jwtTimes = accessToken ? decodeJwtIatAndExp(accessToken) : {};
-    const rawExp = Number(account.credentials?.expiresAt ?? account.credentials?.expires_at ?? 0);
-    const expMs = rawExp > 0 ? (rawExp < 1e11 ? rawExp * 1000 : rawExp) : jwtTimes.expMs;
     if (channelId === 'trae') {
         if (expMs && expMs - now <= TRAE_EXPIRY_LEAD_MS)
             return true;
-        const iatMs = jwtTimes.iatMs || Number(account.credentials?.refreshedAt || account.createdAt || 0);
-        if (iatMs > 0 && now - iatMs >= TRAE_IAT_REFRESH_AGE_MS)
+        if (lastRefMs > 0 && now - lastRefMs >= TRAE_IAT_REFRESH_AGE_MS)
             return true;
         return false;
     }
-    // WorkBuddy CN/Intl & Raccoon
+    if (channelId === 'raccoon') {
+        if (earliestExpMs && earliestExpMs - now <= RACCOON_EXPIRY_LEAD_MS)
+            return true;
+        if (lastRefMs > 0 && now - lastRefMs >= RACCOON_ROTATE_AGE_MS)
+            return true;
+        return false;
+    }
+    if (channelId === 'workbuddy-cn' || channelId === 'workbuddy-intl') {
+        if (earliestExpMs && earliestExpMs - now <= WORKBUDDY_EXPIRY_LEAD_MS)
+            return true;
+        if (lastRefMs > 0 && now - lastRefMs >= WORKBUDDY_ROTATE_AGE_MS)
+            return true;
+        return false;
+    }
+    if (channelId === 'qoder-cn' || channelId === 'qoder-intl') {
+        if (expMs && expMs - now <= QODER_EXPIRY_LEAD_MS)
+            return true;
+        if (lastRefMs > 0 && now - lastRefMs >= QODER_ROTATE_AGE_MS)
+            return true;
+        return false;
+    }
     if (expMs && expMs - now <= STANDARD_EXPIRY_LEAD_MS)
         return true;
     return false;
@@ -949,7 +896,13 @@ export class ChannelScheduler {
                                 continue;
                             }
                         }
-                        const backoffMs = isPermanentRevoked ? 12 * 3600_000 : 3600_000;
+                        const expLeftMs = (() => {
+                            const e = parseTimestampMsSafe(latestAcc.credentials?.expiresAt ?? latestAcc.credentials?.expires_at);
+                            return e ? e - Date.now() : Infinity;
+                        })();
+                        const backoffMs = isPermanentRevoked
+                            ? 12 * 3600_000
+                            : (expLeftMs <= 2 * 3600_000 ? 2 * 60_000 : 10 * 60_000);
                         this.proactiveRefreshBackoffUntil.set(acc.id, Date.now() + backoffMs);
                         this.accountRepo.update(channelId, acc.id, {
                             lastError: isPermanentRevoked

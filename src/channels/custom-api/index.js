@@ -1,7 +1,6 @@
 import crypto from 'node:crypto';
-import { isOfficialAnthropicEndpoint, openAiChatToAnthropicBody, sanitizeNativeResponsesBody, sanitizeThirdPartyAnthropicBeta, sanitizeThirdPartyAnthropicBody } from '../../core/protocol/canonical.js';
+import { isOfficialAnthropicEndpoint, openAiChatToAnthropicBody, openAiChatToGeminiBody, sanitizeNativeResponsesBody, sanitizeThirdPartyAnthropicBeta, sanitizeThirdPartyAnthropicBody } from '../../core/protocol/canonical.js';
 import { buildGeminiVeoRequest, buildMultipartFormData, decodeVeoVideoId, openAiQualityToGeminiImageSize, openAiSizeToGeminiAspectRatio, parseBase64DataUrl } from '../../core/protocol/multipart.js';
-import { openAiChatToGeminiBody } from '../opencode/index.js';
 import { sanitizeToolHistory } from '../../core/disguise/history-sanitizer.js';
 import { isPoolOrConcurrencyRateLimitText, parseUpstreamQuotaCooldownMs } from '../../core/router/quota-cooldown.js';
 import { isContextLengthError } from '../../core/router/context-window.js';

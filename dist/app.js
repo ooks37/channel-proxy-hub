@@ -256,6 +256,115 @@ export async function buildApp(options = {}) {
         responseCache,
     });
     quarantineManager.adoptExistingDisabledAccounts();
+    // Prune orphaned targets from global_model_routes & quarantine entries referencing retired channels (v1.34.0 slim-down)
+    try {
+        const activeChannelSet = new Set(CHANNEL_IDS);
+        for (const r of routerRepo.listAll()) {
+            const orig = Array.isArray(r.targets) ? r.targets : [];
+            const kept = orig.filter((t) => activeChannelSet.has(t.channelId));
+            if (kept.length !== orig.length) {
+                routerRepo.upsert({
+                    ...r,
+                    targets: kept,
+                    enabled: kept.length > 0 ? r.enabled : false,
+                });
+            }
+        }
+        const qRow = db.prepare('SELECT value FROM app_meta WHERE key = ?').get('account_quarantine_v1');
+        if (qRow?.value) {
+            const qState = JSON.parse(qRow.value);
+            if (qState?.entries && typeof qState.entries === 'object') {
+                let changed = false;
+                for (const [k, v] of Object.entries(qState.entries)) {
+                    if (!activeChannelSet.has(v?.channelId)) {
+                        delete qState.entries[k];
+                        changed = true;
+                    }
+                }
+                if (changed) {
+                    db.prepare('INSERT OR REPLACE INTO app_meta (key, value) VALUES (?, ?)').run('account_quarantine_v1', JSON.stringify(qState));
+                }
+            }
+        }
+        // Also prune retired clients from persisted disguise_watch_state_v1, protocol_watch_state_v1, upgrade_experience_v1 & app_meta
+        const activeClientKeys = new Set(Object.keys(CLIENT_VERSION_DEFAULTS));
+        const dwRow = db.prepare('SELECT value FROM app_meta WHERE key = ?').get('disguise_watch_state_v1');
+        if (dwRow?.value) {
+            const dwState = JSON.parse(dwRow.value);
+            let dwChanged = false;
+            if (Array.isArray(dwState.pendingUpdates)) {
+                const keptPending = dwState.pendingUpdates.filter((p) => p?.key && activeClientKeys.has(p.key));
+                if (keptPending.length !== dwState.pendingUpdates.length) {
+                    dwState.pendingUpdates = keptPending;
+                    dwChanged = true;
+                }
+            }
+            if (Array.isArray(dwState.dismissed)) {
+                const keptDismissed = dwState.dismissed.filter((d) => d?.key && activeClientKeys.has(d.key));
+                if (keptDismissed.length !== dwState.dismissed.length) {
+                    dwState.dismissed = keptDismissed;
+                    dwChanged = true;
+                }
+            }
+            for (const mapField of ['latest', 'previousVersions', 'lastKnown']) {
+                if (dwState[mapField] && typeof dwState[mapField] === 'object' && !Array.isArray(dwState[mapField])) {
+                    for (const k of Object.keys(dwState[mapField])) {
+                        if (!activeClientKeys.has(k)) { delete dwState[mapField][k]; dwChanged = true; }
+                    }
+                }
+            }
+            if (dwChanged) {
+                db.prepare('INSERT OR REPLACE INTO app_meta (key, value) VALUES (?, ?)').run('disguise_watch_state_v1', JSON.stringify(dwState));
+            }
+        }
+        const pwRow = db.prepare('SELECT value FROM app_meta WHERE key = ?').get('protocol_watch_state_v1');
+        if (pwRow?.value) {
+            const pwState = JSON.parse(pwRow.value);
+            if (Array.isArray(pwState.incidents)) {
+                const keptIncidents = pwState.incidents.filter((inc) => !inc?.channelId || inc.channelId === '*' || activeChannelSet.has(inc.channelId));
+                if (keptIncidents.length !== pwState.incidents.length) {
+                    pwState.incidents = keptIncidents;
+                    db.prepare('INSERT OR REPLACE INTO app_meta (key, value) VALUES (?, ?)').run('protocol_watch_state_v1', JSON.stringify(pwState));
+                }
+            }
+        }
+        const expRow = db.prepare('SELECT value FROM app_meta WHERE key = ?').get('upgrade_experience_v1');
+        if (expRow?.value) {
+            const expState = JSON.parse(expRow.value);
+            let expChanged = false;
+            if (expState.clients && typeof expState.clients === 'object') {
+                for (const k of Object.keys(expState.clients)) {
+                    if (!activeClientKeys.has(k)) { delete expState.clients[k]; expChanged = true; }
+                }
+            }
+            if (expState.quarantined && typeof expState.quarantined === 'object') {
+                for (const k of Object.keys(expState.quarantined)) {
+                    const clientKey = String(k).split('@')[0];
+                    if (clientKey && !activeClientKeys.has(clientKey)) { delete expState.quarantined[k]; expChanged = true; }
+                }
+            }
+            if (expChanged) {
+                db.prepare('INSERT OR REPLACE INTO app_meta (key, value) VALUES (?, ?)').run('upgrade_experience_v1', JSON.stringify(expState));
+            }
+        }
+        const metaRows = db.prepare("SELECT key FROM app_meta WHERE key LIKE 'activity_recovery_v1:%' OR key LIKE 'initial_models_seeded_%' OR key = 'magpie_plugin_state_v1'").all();
+        for (const r of metaRows) {
+            const mk = String(r.key || '');
+            if (mk === 'magpie_plugin_state_v1') {
+                db.prepare('DELETE FROM app_meta WHERE key = ?').run(mk);
+            } else if (mk.startsWith('activity_recovery_v1:')) {
+                const cid = mk.slice('activity_recovery_v1:'.length);
+                if (cid && cid !== 'heartbeat' && !activeChannelSet.has(cid)) {
+                    db.prepare('DELETE FROM app_meta WHERE key = ?').run(mk);
+                }
+            } else if (mk.startsWith('initial_models_seeded_')) {
+                const cid = mk.slice('initial_models_seeded_'.length);
+                if (cid && !activeChannelSet.has(cid)) {
+                    db.prepare('DELETE FROM app_meta WHERE key = ?').run(mk);
+                }
+            }
+        }
+    } catch {}
     const scheduler = new ChannelScheduler(registry, accountRepo, configRepo, proxyRepo, statsRepo, refreshMutex, globalSettingsRepo, cooldownRepo, notifier);
     scheduler.setAgentFactory?.(transport.agentFactory);
     scheduler.setDbPath?.(dbPath);

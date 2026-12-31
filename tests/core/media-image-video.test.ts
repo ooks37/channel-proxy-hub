@@ -17,10 +17,7 @@ import {
 import { executeModelScopeAsyncImage } from '../../src/core/protocol/modelscope-images.js';
 import { buildCustomApiUrl, createCustomApiChannel } from '../../src/channels/custom-api/index.js';
 import { createModelScopeChannel } from '../../src/channels/modelscope-shared/core.js';
-import { createMoBookChannel } from '../../src/channels/mobook/index.js';
-import { createGeminiChannel } from '../../src/channels/gemini/index.js';
 import { createDoubaoChannel, DOUBAO_DEFAULT_MODELS } from '../../src/channels/doubao/index.js';
-import { createJimengChannel, JIMENG_DEFAULT_MODELS, parseJimengSessionInput } from '../../src/channels/jimeng/index.js';
 import { createMuseChannel, MUSE_DEFAULT_MODELS } from '../../src/channels/muse/index.js';
 import { createMuseAiChannel, MUSE_AI_DEFAULT_MODELS, parseMuseAiAuthInput } from '../../src/channels/muse-ai/index.js';
 import { createCodexChannel, CODEX_DEFAULT_MODELS, CODEX_IMAGE_MODEL } from '../../src/channels/codex/index.js';
@@ -33,7 +30,6 @@ import {
   writeBytesField,
   writeVarintField,
 } from '../../src/core/protocol/muse-ai-hatch.js';
-import { signJimengRequest } from '../../src/core/protocol/jimeng-media.js';
 import { parseUpstreamStreamToCanonical } from '../../src/core/protocol/stream-translator.js';
 import { buildApp } from '../../src/app.js';
 
@@ -227,24 +223,6 @@ describe('Image & Video Generation Complete Stack (v1.28.0)', () => {
     });
     expect(asyncRes.status).toBe(200);
     expect(asyncRes.data.data[0].b64_json).toBe(TINY_PNG_B64);
-
-    const mbPod = createMoBookChannel({ requestJson: async () => ({ status: 200, data: {} }) });
-    const mbImg = await mbPod.prepareChatRequest(
-      { id: 'mb1', credentials: { apiKey: 'dcg-test' } },
-      { protocol: 'images', upstreamModel: 'flux', body: { model: 'flux', prompt: 'ink wash' } },
-    );
-    expect(mbImg.url).toBe('https://model-gateway.shuwenda.com/v3/images/generations');
-    expect(mbImg.body.model).toBeUndefined();
-    expect(mbImg.rawPassthrough).toBe(true);
-    expect(mbImg.disguiseReport).toContain('书灵墨宝 Images');
-
-    const gemPod = createGeminiChannel({ requestJson: async () => ({ status: 200, data: {} }) });
-    const gemImg = await gemPod.prepareChatRequest(
-      { id: 'gw1', credentials: { cookieHeader: '__Secure-1PSID=test-psid', at: 'tok', bl: 'boq', fsid: '123', _tier: 1, _tierAt: Date.now() } },
-      { protocol: 'images', upstreamModel: 'gemini-3-pro', body: { prompt: 'draw a glass owl', size: '16:9' } },
-    );
-    expect(gemImg.responseAdapter).toBe('stream-to-openai-image');
-    expect(gemImg.upstreamProtocol).toBe('gemini-web');
   });
 
   it('runs end-to-end Veo LRO create/poll/content redirect, /v1/videos/generations, persistent SQLite affinity & /api/test-video/*', async () => {
@@ -471,17 +449,10 @@ describe('Image & Video Generation Complete Stack (v1.28.0)', () => {
     }
   });
 
-  it('supports Jimeng (即梦) image/video pod, Doubao block_type=2074 creation_block & ModelScope AIGC catalog preservation (v1.29.0)', async () => {
+  it('supports Doubao block_type=2074 creation_block, ModelScope AIGC catalog & Meta Muse Code image/video preservation', async () => {
     process.env.ALLOW_LOCAL_UPSTREAM = '1';
 
-    // 1. Jimeng signing, session parsing & default image/video catalog
-    expect(parseJimengSessionInput('sessionid=abc1234567890xyz; other=1').credentials.sessionid).toBe('abc1234567890xyz');
-    expect(parseJimengSessionInput('abc1234567890xyz').credentials.sessionid).toBe('abc1234567890xyz');
-    expect(signJimengRequest('/mweb/v1/aigc_draft/generate', 1700000000)).toMatch(/^[0-9a-f]{32}$/);
-    expect(JIMENG_DEFAULT_MODELS.some((m) => m.modelId === 'jimeng-4.0' && m.capabilities.imageGeneration)).toBe(true);
-    expect(JIMENG_DEFAULT_MODELS.some((m) => m.modelId === 'jimeng-video-3.0' && m.capabilities.videoGeneration)).toBe(true);
-
-    // 2. Doubao media models & block_type 2074 creation_block stream parser (image + video)
+    // 1. Doubao media models & block_type 2074 creation_block stream parser (image + video)
     expect(DOUBAO_DEFAULT_MODELS.some((m) => m.modelId === 'doubao-seedream' && m.capabilities.imageGeneration)).toBe(true);
     expect(DOUBAO_DEFAULT_MODELS.some((m) => m.modelId === 'doubao-seedance' && m.capabilities.videoGeneration)).toBe(true);
     const dbPod = createDoubaoChannel({ requestJson: async () => ({ status: 200, data: {} }) });
@@ -525,7 +496,7 @@ describe('Image & Video Generation Complete Stack (v1.28.0)', () => {
     expect(events.some((e) => e.type === 'image' && e.url === 'https://cdn.byteimg.com/owl.png')).toBe(true);
     expect(events.some((e) => e.type === 'video' && e.url === 'https://cdn.byteimg.com/ocean.mp4')).toBe(true);
 
-    // 3. ModelScope syncModels preserves curated AIGC image models even when /v1/models omits them
+    // 2. ModelScope syncModels preserves curated AIGC image models even when /v1/models omits them
     const msPod = createModelScopeChannel({
       requestJson: async () => ({ status: 200, headers: {}, data: { data: [{ id: 'Qwen/Qwen3.5-27B' }] }, rawText: '{}' }),
     }, 'cn');
@@ -534,129 +505,35 @@ describe('Image & Video Generation Complete Stack (v1.28.0)', () => {
     expect(msSynced.some((m: any) => m.modelId === 'Tongyi-MAI/Z-Image-Turbo' && m.capabilities.imageGeneration)).toBe(true);
     expect(msSynced.some((m: any) => m.modelId === 'Qwen/Qwen-Image-Edit' && m.capabilities.imageEditing)).toBe(true);
 
-    // 4. Jimeng full Fastify E2E: checkin + balance + async image + async video create/poll/content
-    let jmMockBase = '';
-    const jmServer = await startMockServer((req, res) => {
-      const chunks: Buffer[] = [];
-      req.on('data', (c) => chunks.push(c));
-      req.on('end', () => {
-        const raw = Buffer.concat(chunks).toString('utf8');
-        if (req.url?.startsWith('/commerce/v1/benefits/user_credit')) {
-          res.writeHead(200, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify({ ret: '0', data: { credit: { gift_credit: 66, purchase_credit: 0, vip_credit: 20 } } }));
-          return;
-        }
-        if (req.url?.startsWith('/commerce/v1/benefits/credit_receive')) {
-          res.writeHead(200, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify({ ret: '0', data: { cur_total_credits: 86 } }));
-          return;
-        }
-        if (req.url?.startsWith('/mweb/v1/aigc_draft/generate')) {
-          const parsed = JSON.parse(raw || '{}');
-          const isVid = String(parsed.draft_content || '').includes('video_base_component');
-          res.writeHead(200, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify({ ret: '0', data: { aigc_data: { history_record_id: isVid ? 'jmhistvid01' : 'jmhistimg01' } } }));
-          return;
-        }
-        if (req.url?.startsWith('/mweb/v1/get_history_by_ids')) {
-          const parsed = JSON.parse(raw || '{}');
-          const hid = parsed.history_ids?.[0] || '';
-          res.writeHead(200, { 'Content-Type': 'application/json' });
-          if (hid === 'jmhistvid01') {
-            res.end(JSON.stringify({ ret: '0', data: { jmhistvid01: { status: 50, item_list: [{ video: { transcoded_video: { origin: { video_url: `${jmMockBase}/jm.mp4` } } } }] } } }));
-          } else {
-            res.end(JSON.stringify({ ret: '0', data: { jmhistimg01: { status: 50, item_list: [{ image: { large_images: [{ image_url: `${jmMockBase}/jm.png` }] } }] } } }));
-          }
-          return;
-        }
-        if (req.url === '/jm.mp4') {
-          res.writeHead(200, { 'Content-Type': 'video/mp4' });
-          res.end(FAKE_MP4_BUF);
-          return;
-        }
-        res.writeHead(404).end('{}');
-      });
-    });
-    jmMockBase = jmServer.baseUrl;
-
-    const app = await buildApp({ dbPath: ':memory:', disableScheduler: true });
-    try {
-      const addRes = await app.inject({
-        method: 'POST',
-        url: '/api/channels/jimeng/accounts',
-        payload: { name: '即梦测试号', credentials: { sessionid: 'jm-sess-mock-123456', baseUrl: jmMockBase } },
-      });
-      expect(addRes.statusCode).toBe(200);
-      const jmAcc = addRes.json().account;
-
-      const jmPod = createJimengChannel({
-        requestJson: async (_acc: any, o: any) => {
-          const r = await fetch(o.url, { method: o.method, headers: o.headers, body: JSON.stringify(o.body) });
-          return { status: r.status, headers: {}, data: await r.json(), rawText: '' };
+    // 3. Meta Muse Code native Responses image_generation + edits + syncModels image/video retention
+    expect(MUSE_DEFAULT_MODELS.some((m) => m.modelId === 'muse-image' && m.capabilities.imageGeneration && m.capabilities.imageEditing)).toBe(true);
+    const musePod = createMuseChannel({
+      requestJson: async () => ({
+        status: 200,
+        headers: {},
+        data: {
+          data: [
+            { id: 'muse-spark-1.3', metadata: { 'muse-code': { name: 'Muse Spark 1.3', modalities: { input: ['text', 'image'], output: ['text'] } } } },
+            { id: 'muse-imagine-2', metadata: { 'muse-code': { name: 'Muse Imagine 2', modalities: { input: ['text'], output: ['image'] } } } },
+            { id: 'muse-movie-gen', metadata: { 'muse-code': { name: 'Muse Movie Gen', modalities: { input: ['text'], output: ['video'] } } } },
+          ],
         },
-      });
-      const bal = await jmPod.executeActivity('get_balance', { id: jmAcc.id, credentials: { sessionid: 'jm-sess-mock-123456', baseUrl: jmMockBase } });
-      expect(bal.success).toBe(true);
-      expect(bal.quotaUpdate?.remainCredits).toBe(86);
+        rawText: '{}',
+      }),
+    });
+    const museImgPrep = await musePod.prepareChatRequest(
+      { id: 'm1', credentials: { apiKey: 'LLM|1|k' } },
+      { protocol: 'images-edits', upstreamModel: 'muse-image', body: { prompt: 'Turn into watercolor', size: '1024x1024', image: `data:image/png;base64,${TINY_PNG_B64}` } },
+    );
+    expect(museImgPrep.responseAdapter).toBe('stream-to-openai-image');
+    expect(museImgPrep.upstreamProtocol).toBe('openai-responses');
+    expect(museImgPrep.body.tools[0].type).toBe('image_generation');
+    expect(museImgPrep.body.input[0].content[0].type).toBe('input_image');
 
-      // Jimeng /v1/videos create -> poll -> content
-      const vCreate = await app.inject({
-        method: 'POST',
-        url: '/v1/videos',
-        payload: { model: 'jimeng-video-3.0', prompt: 'Mountain river drone shot', seconds: '5' },
-      });
-      expect(vCreate.statusCode).toBe(200);
-      expect(vCreate.json().id).toBe('jm_jmhistvid01');
-
-      const vPoll = await app.inject({ method: 'GET', url: '/v1/videos/jm_jmhistvid01' });
-      expect(vPoll.statusCode).toBe(200);
-      expect(vPoll.json().status).toBe('completed');
-      expect(vPoll.json().video_url).toBe(`${jmMockBase}/jm.mp4`);
-
-      const vContent = await app.inject({ method: 'GET', url: '/v1/videos/jm_jmhistvid01/content' });
-      expect(vContent.statusCode).toBe(200);
-      expect(vContent.rawPayload.equals(FAKE_MP4_BUF)).toBe(true);
-
-      // Verify /jimeng/v1/models exposes both image & video models
-      const mRes = await app.inject({ method: 'GET', url: '/jimeng/v1/models' });
-      expect(mRes.statusCode).toBe(200);
-      const mList = mRes.json().data;
-      expect(mList.find((m: any) => m.id === 'jimeng-4.0')?.supports_image_generation).toBe(true);
-      expect(mList.find((m: any) => m.id === 'jimeng-video-3.0')?.supports_video_generation).toBe(true);
-
-      // 5. Meta Muse Code native Responses image_generation + edits + syncModels image/video retention
-      expect(MUSE_DEFAULT_MODELS.some((m) => m.modelId === 'muse-image' && m.capabilities.imageGeneration && m.capabilities.imageEditing)).toBe(true);
-      const musePod = createMuseChannel({
-        requestJson: async () => ({
-          status: 200,
-          headers: {},
-          data: {
-            data: [
-              { id: 'muse-spark-1.3', metadata: { 'muse-code': { name: 'Muse Spark 1.3', modalities: { input: ['text', 'image'], output: ['text'] } } } },
-              { id: 'muse-imagine-2', metadata: { 'muse-code': { name: 'Muse Imagine 2', modalities: { input: ['text'], output: ['image'] } } } },
-              { id: 'muse-movie-gen', metadata: { 'muse-code': { name: 'Muse Movie Gen', modalities: { input: ['text'], output: ['video'] } } } },
-            ],
-          },
-          rawText: '{}',
-        }),
-      });
-      const museImgPrep = await musePod.prepareChatRequest(
-        { id: 'm1', credentials: { apiKey: 'LLM|1|k' } },
-        { protocol: 'images-edits', upstreamModel: 'muse-image', body: { prompt: 'Turn into watercolor', size: '1024x1024', image: `data:image/png;base64,${TINY_PNG_B64}` } },
-      );
-      expect(museImgPrep.responseAdapter).toBe('stream-to-openai-image');
-      expect(museImgPrep.upstreamProtocol).toBe('openai-responses');
-      expect(museImgPrep.body.tools[0].type).toBe('image_generation');
-      expect(museImgPrep.body.input[0].content[0].type).toBe('input_image');
-
-      const museSynced = await musePod.syncModels({ id: 'm1', credentials: { apiKey: 'LLM|1|k' } });
-      expect(museSynced.find((m: any) => m.modelId === 'muse-imagine-2')?.capabilities?.imageGeneration).toBe(true);
-      expect(museSynced.find((m: any) => m.modelId === 'muse-movie-gen')?.capabilities?.videoGeneration).toBe(true);
-      expect(museSynced.some((m: any) => m.modelId === 'muse-image')).toBe(true);
-    } finally {
-      await app.close();
-      await closeServer(jmServer.server);
-    }
+    const museSynced = await musePod.syncModels({ id: 'm1', credentials: { apiKey: 'LLM|1|k' } });
+    expect(museSynced.find((m: any) => m.modelId === 'muse-imagine-2')?.capabilities?.imageGeneration).toBe(true);
+    expect(museSynced.find((m: any) => m.modelId === 'muse-movie-gen')?.capabilities?.videoGeneration).toBe(true);
+    expect(museSynced.some((m: any) => m.modelId === 'muse-image')).toBe(true);
   });
 
   it('supports Meta Muse Web (muse.ai) 41st pod: Cookie/WSS parsing, One-Tap + VM wake, live Noise_XX_25519_AESGCM_SHA256 WebSocket Chat, Image & Async Video', async () => {
@@ -1093,7 +970,7 @@ describe('Image & Video Generation Complete Stack (v1.28.0)', () => {
       const ids = listRes.json().data.map((m: any) => m.id);
       expect(ids).toContain('my-chat-route');
       expect(ids).toContain('gpt-image-2-codex');
-      expect(ids).not.toContain('jimeng-4.0'); // 0 accounts on jimeng -> stays hidden
+      expect(ids).not.toContain('muse-ai-video'); // 0 accounts on muse-ai -> stays hidden
       expect(ids).not.toContain('gpt-6-luna'); // chat channel models stay hidden unless ?includeChannels=1
       const cxModelMeta = listRes.json().data.find((m: any) => m.id === 'gpt-image-2-codex');
       expect(cxModelMeta?.supports_image_generation).toBe(true);

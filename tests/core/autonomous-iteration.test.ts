@@ -89,7 +89,7 @@ describe('Autonomous self-iterating upgrade engine', () => {
   it('selectively extracts priority client/product files from large >300-entry Electron .tar.gz archives', async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cph-bigtar-'));
     tmpDirs.push(dir);
-    const pkgRoot = path.join(dir, 'kiro-ide');
+    const pkgRoot = path.join(dir, 'trae-ide');
     fs.mkdirSync(path.join(pkgRoot, 'locales'), { recursive: true });
     fs.mkdirSync(path.join(pkgRoot, 'resources', 'app', 'out'), { recursive: true });
     // Create 280 noisy locale files that would otherwise starve a naive 350-file walk
@@ -98,23 +98,23 @@ describe('Autonomous self-iterating upgrade engine', () => {
     }
     fs.writeFileSync(
       path.join(pkgRoot, 'resources', 'app', 'product.json'),
-      JSON.stringify({ applicationName: 'kiro', version: '1.7.115', electronVersion: '37.2.0' }),
+      JSON.stringify({ applicationName: 'trae', version: '3.6.46', electronVersion: '37.2.0' }),
     );
     fs.writeFileSync(
       path.join(pkgRoot, 'resources', 'app', 'out', 'client.js'),
-      `const headers = { "User-Agent": "KiroIDE-1.7.115-abc", "X-Kiro-Client": "desktop" }; const api = "https://runtime.us-east-1.kiro.dev/v1/chat";`,
+      `const headers = { "User-Agent": "Trae/3.6.46", "X-Ide-Client": "desktop" }; const api = "https://api.trae.ai/v1/chat";`,
     );
-    const tarFile = path.join(dir, 'kiro-ide-1.7.115-stable-linux-x64.tar.gz');
-    execFileSync('tar', ['-czf', tarFile, '-C', dir, 'kiro-ide']);
+    const tarFile = path.join(dir, 'trae-ide-3.6.46-linux-x64.tar.gz');
+    execFileSync('tar', ['-czf', tarFile, '-C', dir, 'trae-ide']);
 
-    const extracted = await extractArtifactSignals(tarFile, { key: 'kiro', version: '1.7.115' });
+    const extracted = await extractArtifactSignals(tarFile, { key: 'trae', version: '3.6.46' });
     expect(extracted.available).toBe(true);
     expect(extracted.fileType).toBe('tar.gz');
-    expect(extracted.packageMeta?.version).toBe('1.7.115');
+    expect(extracted.packageMeta?.version).toBe('3.6.46');
     expect(extracted.runtimeVersions).toContain('Electron/37.2.0');
-    expect(extracted.userAgents.some((u) => u.includes('KiroIDE-1.7.115'))).toBe(true);
-    expect(extracted.headers.some((h) => h.includes('X-Kiro-Client'))).toBe(true);
-    expect(extracted.endpoints.some((e) => e.includes('kiro.dev'))).toBe(true);
+    expect(extracted.userAgents.some((u) => u.includes('Trae/3.6.46'))).toBe(true);
+    expect(extracted.headers.some((h) => h.includes('X-Ide-Client'))).toBe(true);
+    expect(extracted.endpoints.some((e) => e.includes('trae.ai'))).toBe(true);
   });
 
   it('self-corrects malformed AI JSON on a second pass and injects historical experience', async () => {
@@ -263,7 +263,7 @@ describe('Autonomous self-iterating upgrade engine', () => {
             breakingRisk: 'low',
             hasEndpointChanges: false,
             requiresManualReview: false,
-            changes: [{ field: 'Version', before: '4.2.1', after: '4.2.9', reason: '新版本', impact: 'compatible' }],
+            changes: [{ field: 'Version', before: '4.2.4', after: '4.2.9', reason: '新版本', impact: 'compatible' }],
             recommendedOverride: { version: '4.2.9', userAgent: '', headers: { 'X-Speculative-Hdr': 'bad' } },
           },
         }),
@@ -272,7 +272,7 @@ describe('Autonomous self-iterating upgrade engine', () => {
       mgr.stopSchedule();
 
       const st0 = mgr._readState();
-      st0.pendingUpdates = [{ key: 'zcode', label: 'ZCode', from: '4.2.1', to: '4.2.9', detectedAt: new Date().toISOString() }];
+      st0.pendingUpdates = [{ key: 'zcode', label: 'ZCode', from: '4.2.4', to: '4.2.9', detectedAt: new Date().toISOString() }];
       mgr._saveState(st0);
 
       // Iteration 1: deploys with AI override -> canary fails -> auto-rollback -> schedules version-only-safe retry
@@ -281,7 +281,7 @@ describe('Autonomous self-iterating upgrade engine', () => {
 
       expect(canaryCalls).toHaveLength(1);
       expect(canaryCalls[0].meta.appliedAiOverrides).toBe(true);
-      expect(getDynamicClientVersion('zcode')).toBe('4.2.1'); // Rolled back cleanly!
+      expect(getDynamicClientVersion('zcode')).toBe('4.2.4'); // Rolled back cleanly!
       const midPending = mgr.getStatus().state.pendingUpdates[0];
       expect(midPending.deploy.status).toBe('rolled_back_retrying');
       expect(midPending.iteration.strategy).toBe('version-only-safe');
@@ -344,7 +344,7 @@ describe('Autonomous self-iterating upgrade engine', () => {
             breakingRisk: 'low',
             hasEndpointChanges: false,
             requiresManualReview: false,
-            changes: [{ field: 'Version', before: '1.3.6', after: '1.3.99', reason: 'update', impact: 'compatible' }],
+            changes: [{ field: 'Version', before: '1.3.9', after: '1.3.99', reason: 'update', impact: 'compatible' }],
             recommendedOverride: { version: '1.3.99', userAgent: '', headers: {} },
           },
         }),
@@ -353,13 +353,13 @@ describe('Autonomous self-iterating upgrade engine', () => {
       mgr.stopSchedule();
 
       const st = mgr._readState();
-      st.pendingUpdates = [{ key: 'raccoon', from: '1.3.6', to: '1.3.99', detectedAt: new Date().toISOString() }];
+      st.pendingUpdates = [{ key: 'raccoon', from: '1.3.9', to: '1.3.99', detectedAt: new Date().toISOString() }];
       mgr._saveState(st);
 
       mgr._scheduleBackgroundAutoDeploy('raccoon', '1.3.99', { downloadEnabled: false, aiAnalyzeEnabled: true, autoPush: false });
       await Promise.all(mgr._bgAutoDeployPromises.values());
 
-      expect(getDynamicClientVersion('raccoon')).toBe('1.3.6');
+      expect(getDynamicClientVersion('raccoon')).toBe('1.3.9');
       expect(exp.isQuarantined('raccoon', '1.3.99')).toBeTruthy();
       expect(exp.isQuarantined('raccoon', '1.3.100')).toBeNull();
       expect(mgr.recoverPendingRetries()).toEqual([]); // Must NOT infinite-loop on quarantined version
@@ -393,18 +393,18 @@ describe('Autonomous self-iterating upgrade engine', () => {
       const st = mgr._readState();
       st.pendingUpdates = [{
         key: 'doubao',
-        from: '3.51.4',
-        to: '3.52.0',
+        from: '3.52.2',
+        to: '3.52.5',
         detectedAt: new Date().toISOString(),
         download: { status: 'skipped', reason: 'no public installer URL' },
       }];
       mgr._saveState(st);
 
-      mgr._scheduleBackgroundAutoDeploy('doubao', '3.52.0', { downloadEnabled: false, aiAnalyzeEnabled: true, autoPush: false });
+      mgr._scheduleBackgroundAutoDeploy('doubao', '3.52.5', { downloadEnabled: false, aiAnalyzeEnabled: true, autoPush: false });
       await Promise.all(mgr._bgAutoDeployPromises.values());
 
       expect(canaryRan).toBe(1);
-      expect(getDynamicClientVersion('doubao')).toBe('3.52.0');
+      expect(getDynamicClientVersion('doubao')).toBe('3.52.5');
       expect(mgr.getStatus().state.pendingUpdates).toHaveLength(0);
     } finally {
       db.close();
@@ -435,7 +435,7 @@ describe('Autonomous self-iterating upgrade engine', () => {
   });
 
   it('canary verifier skips expired 401 account to test 2nd healthy account and catches real HTTP 400 regressions', async () => {
-    setDynamicClientVersion('qoder', '1.2.7');
+    setDynamicClientVersion('qoder', '1.2.9');
     const accountRepo = {
       listByChannel: (cid: string) => cid === 'qoder-cn'
         ? [
@@ -456,12 +456,12 @@ describe('Autonomous self-iterating upgrade engine', () => {
       'qoder-intl': { meta: { activities: [] } },
     };
 
-    const okRes = await verifyDeployedClient({ key: 'qoder', version: '1.2.7', registry, accountRepo });
+    const okRes = await verifyDeployedClient({ key: 'qoder', version: '1.2.9', registry, accountRepo });
     expect(okRes.status).toBe('passed');
 
     // Now simulate a genuine protocol version rejection (HTTP 400 version unsupported)
     registry['qoder-cn'].executeActivity = async () => ({ success: false, message: 'HTTP 400 client version unsupported' });
-    const badRes = await verifyDeployedClient({ key: 'qoder', version: '1.2.7', registry, accountRepo });
+    const badRes = await verifyDeployedClient({ key: 'qoder', version: '1.2.9', registry, accountRepo });
     expect(badRes.status).toBe('failed');
   });
 });

@@ -8,7 +8,6 @@ import { getAdminPassword, timingSafeEqualStr } from '../core/auth/admin-auth.js
 import { applyAnthropicContextManagementPreEdits, buildAnthropicCompactionChatBody, buildAnthropicPostCompactionBody, estimateAnthropicInputTokens, extractAnthropicCompactionConfig, extractResponsesCustomToolNames, hasResponsesCompactionTrigger, isOfficialAnthropicEndpoint, normalizeInboundToCanonicalChat, } from '../core/protocol/canonical.js';
 import { aggregateCanonicalStreamToJson, formatCanonicalStreamForClient, inferJsonErrorStatus, openGatedCanonicalStream, parseUpstreamStreamToCanonical, StreamIdleTimeoutError, UpstreamStreamError, withIdleStallGuard, } from '../core/protocol/stream-translator.js';
 import { executeModelScopeAsyncImage, UncertainImageChargeError, } from '../core/protocol/modelscope-images.js';
-import { executeJimengAsyncImage, adaptJimengHistoryToOpenAiVideo, extractJimengHistoryId, extractJimengHistoryRecord, extractJimengVideoUrlFromRecord } from '../core/protocol/jimeng-media.js';
 import { executeMuseAiChatCanonical, executeMuseAiImage, startMuseAiVideoJob, getMuseAiVideoJob, getMuseAiVideoFile, isMuseAiVideoId } from '../core/protocol/muse-ai-hatch.js';
 import { readAllBuffer } from '../core/egress/account-transport.js';
 import { adaptGeminiImageResponseToOpenAi, adaptGeminiVeoOperationToOpenAi, extractGeminiVeoVideoAsset, extractMediaResourceId, parseBase64DataUrl } from '../core/protocol/multipart.js';
@@ -977,7 +976,7 @@ export function registerProxyGatewayRoutes(app, deps) {
                 if (!forcedChannelId) {
                     forcedChannelId = isMuseAiVideoId(resourceId)
                         ? 'muse-ai'
-                        : (String(resourceId || '').startsWith('jm_') ? 'jimeng' : 'custom-api');
+                        : 'custom-api';
                 }
             }
             else {
@@ -1927,10 +1926,9 @@ export function registerProxyGatewayRoutes(app, deps) {
                 };
                 const streamPrepared = (p) => {
                     const proto = p.upstreamProtocol ?? 'openai-chat';
-                    const isGemini = proto === 'google-gemini' || proto === 'cloudcode-gemini';
+                    const isGemini = proto === 'google-gemini';
                     const isDoubao = proto === 'doubao-native';
-                    const isGeminiWeb = proto === 'gemini-web';
-                    const preserveBody = isGemini || isDoubao || isGeminiWeb || typeof p.body === 'string' || Buffer.isBuffer(p.body);
+                    const preserveBody = isGemini || isDoubao || typeof p.body === 'string' || Buffer.isBuffer(p.body);
                     const nextBody = preserveBody
                         ? (p.body && typeof p.body === 'object' && !Buffer.isBuffer(p.body) ? { ...p.body } : p.body)
                         : { ...p.body, stream: true };
@@ -1949,7 +1947,7 @@ export function registerProxyGatewayRoutes(app, deps) {
                     const next = {
                         ...p,
                         url: nextUrl,
-                        headers: { ...p.headers, Accept: isGeminiWeb ? '*/*' : isDoubao ? 'text/event-stream, application/json' : 'text/event-stream' },
+                        headers: { ...p.headers, Accept: isDoubao ? 'text/event-stream, application/json' : 'text/event-stream' },
                         body: nextBody,
                     };
                     return typeof pod.signPreparedRequest === 'function'
@@ -2037,9 +2035,7 @@ export function registerProxyGatewayRoutes(app, deps) {
                             });
                             const cmpProto = cmpPrepared.upstreamProtocol ?? 'openai-chat';
                             const cmpStripHb = lease.channelId === 'workbuddy-cn' ||
-                                lease.channelId === 'workbuddy-intl' ||
-                                lease.channelId === 'autoclaw-cn' ||
-                                lease.channelId === 'autoclaw-intl';
+                                lease.channelId === 'workbuddy-intl';
                             const cmpCanonicalEvents = parseUpstreamStreamToCanonical(cmpProto, cmpGuarded, {
                                 filterLeadingNewlineHeartbeats: cmpStripHb,
                                 ...(cmpPrepared.streamOptions || {}),
@@ -2436,88 +2432,8 @@ export function registerProxyGatewayRoutes(app, deps) {
                         return;
                     }
                 }
-                // ── Path A-Jimeng: 即梦 AI Async Image Generation ──────────
-                if (isImageReq && lease.channelId === 'jimeng') {
-                    const imgRes = await executeJimengAsyncImage({
-                        transport: deps.transport,
-                        account: lease.account,
-                        creds: prepared.jimengCreds,
-                        model: prepared.jimengModel || lease.upstreamModel,
-                        body: prepared.body,
-                        signal: abortController.signal,
-                    });
-                    const latencyMs = Date.now() - startMs;
-                    attemptsTrace.push({
-                        attempt: attempt + 1,
-                        routeModel: lease.routeTargetModel || lease.upstreamModel,
-                        outboundModel: lease.outboundModel || lease.upstreamModel,
-                        channelId: lease.channelId,
-                        accountId: lease.account.id,
-                        accountName: lease.account.name,
-                        proxyLabel,
-                        statusCode: imgRes.status,
-                        latencyMs,
-                        error: imgRes.status >= 400 ? JSON.stringify(imgRes.data).slice(0, 200) : null,
-                        stickyHit: lease.stickyHit,
-                    });
-                    const imgRecord = {
-                        channelId: lease.channelId,
-                        accountId: lease.account.id,
-                        proxyId: lease.account.proxyId,
-                        proxyLabel,
-                        model: requestedModel,
-                        upstreamModel: lease.upstreamModel,
-                        routeSource,
-                        statusCode: imgRes.status,
-                        inputTokens: 0,
-                        outputTokens: 0,
-                        cachedTokens: 0,
-                        latencyMs,
-                        ttftMs: latencyMs,
-                        apiKeyId: apiKey?.id ?? null,
-                        apiKeyName: auth?.keyLabel ?? null,
-                        isTest,
-                        stickyHit: lease.stickyHit,
-                        attemptsCount: attemptsTrace.length,
-                        trace: [...attemptsTrace],
-                        disguiseReport: `${prepared.disguiseReport} [Async Image Poll]`,
-                        errorMsg: imgRes.status >= 400 ? JSON.stringify(imgRes.data).slice(0, 200) : null,
-                        outputTps: null,
-                        debugReqJson: shouldCaptureDebug(imgRes.status >= 400) ? buildRedactedDebugReq(prepared, inboundSnapshot) : null,
-                        debugResJson: shouldCaptureDebug(imgRes.status >= 400) ? buildRedactedDebugRes(imgRes.status, imgRes.data) : null,
-                    };
-                    if (imgRes.status >= 200 && imgRes.status < 300) {
-                        safeRecordRequest(imgRecord, apiKey);
-                        if (lease.account.lastError) {
-                            try { deps.accountRepo.update(lease.channelId, lease.account.id, { lastError: null }); } catch {}
-                        }
-                        exposeHeaders(reply.code(imgRes.status), attemptsTrace.length).send(imgRes.data);
-                        return;
-                    }
-                    const imgErrSnippet = JSON.stringify(imgRes.data ?? '').slice(0, 300);
-                    const imgErrKind = classifyChatError(imgRes.status, imgRes.data);
-                    if (isFatal4xxError(imgRes.status, imgErrKind) &&
-                        imgRes.status !== 403 &&
-                        !(attempt + 1 < maxAttempts && hasRouteFailoverCandidate(lease, imgRes.status, imgErrKind))) {
-                        safeRecordRequest(imgRecord, apiKey);
-                        releaseOutcome = { cancelled: true, breakSticky: true };
-                        exposeHeaders(reply.code(imgRes.status), attemptsTrace.length).send(imgRes.data);
-                        return;
-                    }
-                    pendingFailureRecord = imgRecord;
-                    excludeChannelIfScopedFatal(lease, imgRes.status, imgErrKind);
-                    excludedAccountIds.add(lease.account.id);
-                    rememberRetry(imgRes.status, imgRes.headers);
-                    lastErrorStatus = imgRes.status;
-                    lastErrorBody = imgRes.data;
-                    releaseOutcome = buildFailureReleaseOutcome(pod, imgRes.status, imgErrKind, imgRes.data, imgRes.headers, imgErrSnippet);
-                    if (!shouldRetryError(imgRes.status, imgErrKind, attempt, lease, imgErrSnippet))
-                        break;
-                    scheduleRetry(imgErrKind);
-                    continue;
-                }
                 // ── Path A: ModelScope Official Async Image Generation / Edit ──────────
-                if (isImageReq && (lease.channelId === 'modelscope-cn' || lease.channelId === 'modelscope-intl')) {
+                if (isImageReq && lease.channelId === 'modelscope-cn') {
                     const base = prepared.url.replace(/\/images\/(generations|edits)$/, '');
                     const ep = protocol === 'images-edits' ? '/images/edits' : '/images/generations';
                     const imgRes = await executeModelScopeAsyncImage({
@@ -2609,7 +2525,7 @@ export function registerProxyGatewayRoutes(app, deps) {
                     continue;
                 }
                 // ── Path A2: Raw Passthrough for Non-Chat OpenAI Endpoints (Images / Audio / Embeddings / Videos / Files / Streaming Images) ──
-                if (isNonChatReq && prepared.rawPassthrough && typeof deps.transport.requestRaw === 'function' && lease.channelId !== 'modelscope-cn' && lease.channelId !== 'modelscope-intl') {
+                if (isNonChatReq && prepared.rawPassthrough && typeof deps.transport.requestRaw === 'function' && lease.channelId !== 'modelscope-cn') {
                     if (typeof pod.signPreparedRequest === 'function') {
                         prepared = pod.signPreparedRequest(lease.account, prepared);
                         currentPrepared = prepared;
@@ -3079,9 +2995,7 @@ export function registerProxyGatewayRoutes(app, deps) {
                             abortController.abort();
                         });
                         const stripNewlineHeartbeats = lease.channelId === 'workbuddy-cn' ||
-                            lease.channelId === 'workbuddy-intl' ||
-                            lease.channelId === 'autoclaw-cn' ||
-                            lease.channelId === 'autoclaw-intl';
+                            lease.channelId === 'workbuddy-intl';
                         const canonicalEvents = parseUpstreamStreamToCanonical(upstreamProto, guardedChunks, {
                             filterLeadingNewlineHeartbeats: stripNewlineHeartbeats,
                             ...(prepared.streamOptions || {}),
@@ -3677,101 +3591,6 @@ export function registerProxyGatewayRoutes(app, deps) {
                     }
                 }
                 const latencyMs = Date.now() - startMs;
-                if (prepared.responseAdapter === 'jimeng-video-content') {
-                    const rec = extractJimengHistoryRecord(res.data, prepared.jimengMeta?.historyId);
-                    const stNum = Number(rec?.status ?? 20);
-                    if (stNum === 30) {
-                        exposeHeaders(reply.code(502), attemptsTrace.length + 1).send(formatProtocolError(protocol, String(rec?.fail_msg || '即梦视频生成失败'), 'server_error'));
-                        return;
-                    }
-                    if (stNum !== 50) {
-                        exposeHeaders(reply.code(409), attemptsTrace.length + 1).send(formatProtocolError(protocol, '即梦视频仍在渲染中，请待 status 变为 completed 后再下载', 'invalid_request_error', 'video_not_ready'));
-                        return;
-                    }
-                    const jmVidUrl = extractJimengVideoUrlFromRecord(rec);
-                    if (!jmVidUrl) {
-                        exposeHeaders(reply.code(404), attemptsTrace.length + 1).send(formatProtocolError(protocol, '即梦任务已完成但未找到可下载的视频地址', 'not_found_error'));
-                        return;
-                    }
-                    const safeFileId = String(prepared.jimengMeta?.videoId || 'jimeng-video').replace(/[^A-Za-z0-9._-]/g, '_').slice(0, 64);
-                    const downloadRes = await deps.transport.requestRaw(getEffTransportAccount(prepared), {
-                        method: 'GET',
-                        url: jmVidUrl,
-                        headers: { Accept: 'video/mp4,application/octet-stream,*/*' },
-                        headerTimeoutMs: effReqTimeoutMs,
-                        timeoutMs: effReqTimeoutMs,
-                        signal: abortController.signal,
-                        skipProtocolOverrides: true,
-                    });
-                    if (downloadRes.status < 200 || downloadRes.status >= 300 || !downloadRes.stream) {
-                        exposeHeaders(reply.code(downloadRes.status || 502), attemptsTrace.length + 1).send(formatProtocolError(protocol, `下载即梦视频失败 (HTTP ${downloadRes.status})`, 'server_error'));
-                        return;
-                    }
-                    leaseTransferredToStream = true;
-                    const ttftMs = Date.now() - startMs;
-                    const outHeaders = {
-                        'Content-Type': String(downloadRes.headers?.['content-type'] || 'video/mp4'),
-                        'Content-Disposition': `inline; filename="${safeFileId}.mp4"`,
-                        'X-Content-Type-Options': 'nosniff',
-                        'Access-Control-Allow-Origin': '*',
-                        'X-CPH-Request-Id': cphRequestId,
-                        'X-CPH-Channel': lease.channelId,
-                        'X-CPH-Account': encodeURIComponent(lease.account.name),
-                    };
-                    if (!downloadRes.headers?.['content-encoding'] && downloadRes.headers?.['content-length']) {
-                        outHeaders['Content-Length'] = String(downloadRes.headers['content-length']);
-                    }
-                    let pipeErr = null;
-                    try {
-                        reply.hijack();
-                        reply.raw.writeHead(downloadRes.status, outHeaders);
-                        for await (const chunk of downloadRes.stream) {
-                            if (reply.raw.destroyed || abortController.signal.aborted) break;
-                            const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-                            if (!reply.raw.write(buf)) await new Promise((r) => reply.raw.once('drain', r));
-                        }
-                    }
-                    catch (err) {
-                        if (!clientDisconnected && !abortController.signal.aborted) pipeErr = err?.message || String(err);
-                    }
-                    finally {
-                        deps.router.unregisterInFlightRequest(inFlightId);
-                        detachPreStreamListeners();
-                        try { if (!reply.raw.writableEnded) reply.raw.end(); } catch {}
-                        const totalLatency = Date.now() - startMs;
-                        const wasAborted = !pipeErr && Boolean(clientDisconnected || abortController.signal.aborted);
-                        const finalCode = pipeErr ? 502 : (wasAborted ? 499 : downloadRes.status);
-                        deps.router.releaseLease(lease, pipeErr ? { failed: true, cooldownMs: 15_000, reason: pipeErr.slice(0, 120) } : (wasAborted ? { cancelled: true, clientAborted: true } : { success: true, latencyMs: totalLatency, ttftMs }));
-                        safeRecordRequest({
-                            channelId: lease.channelId,
-                            accountId: lease.account.id,
-                            proxyId: effectiveProxyId,
-                            proxyLabel,
-                            model: statModelLabel,
-                            upstreamModel: lease.upstreamModel || statModelLabel,
-                            routeSource,
-                            statusCode: finalCode,
-                            inputTokens: 0,
-                            outputTokens: 0,
-                            cachedTokens: 0,
-                            latencyMs: totalLatency,
-                            ttftMs,
-                            outputTps: null,
-                            apiKeyId: apiKey?.id ?? null,
-                            apiKeyName: auth?.keyLabel ?? null,
-                            isTest,
-                            stickyHit: lease.stickyHit,
-                            attemptsCount: attemptsTrace.length + 1,
-                            creditMultiplier: resolveCreditMultiplier(lease),
-                            trace: [...attemptsTrace, { attempt: attemptsTrace.length + 1, routeModel: lease.routeTargetModel || lease.upstreamModel, outboundModel: lease.outboundModel || lease.upstreamModel, channelId: lease.channelId, accountId: lease.account.id, accountName: lease.account.name, proxyLabel, statusCode: finalCode, latencyMs: totalLatency, error: pipeErr, stickyHit: lease.stickyHit }],
-                            disguiseReport: prepared.disguiseReport,
-                            errorMsg: pipeErr || (wasAborted ? '客户端中途断开连接' : null),
-                            debugReqJson: null,
-                            debugResJson: null,
-                        }, apiKey);
-                    }
-                    return;
-                }
                 if (prepared.responseAdapter === 'gemini-veo-content') {
                     const opData = res.data && typeof res.data === 'object' ? res.data : {};
                     if (opData.error) {
@@ -3962,8 +3781,8 @@ export function registerProxyGatewayRoutes(app, deps) {
                     }
                     return;
                 }
-                const storedVeoAff = ((prepared.responseAdapter === 'gemini-veo-poll' && prepared.veoMeta?.videoId) || (prepared.responseAdapter === 'jimeng-video-poll' && prepared.jimengMeta?.videoId))
-                    ? lookupResourceAffinity('videos', prepared.veoMeta?.videoId || prepared.jimengMeta?.videoId)
+                const storedVeoAff = (prepared.responseAdapter === 'gemini-veo-poll' && prepared.veoMeta?.videoId)
+                    ? lookupResourceAffinity('videos', prepared.veoMeta.videoId)
                     : null;
                 const adaptedResData = (prepared.responseAdapter === 'gemini-imagen' || prepared.responseAdapter === 'gemini-inline-image')
                     ? adaptGeminiImageResponseToOpenAi(prepared.responseAdapter, res.data)
@@ -3973,16 +3792,10 @@ export function registerProxyGatewayRoutes(app, deps) {
                             ...(prepared.veoMeta || {}),
                             isCreate: prepared.responseAdapter === 'gemini-veo-create',
                         })
-                        : (prepared.responseAdapter === 'jimeng-video-create' || prepared.responseAdapter === 'jimeng-video-poll')
-                            ? adaptJimengHistoryToOpenAiVideo(res.data, {
-                                ...(storedVeoAff ? { model: storedVeoAff.model, seconds: storedVeoAff.seconds, size: storedVeoAff.size, createdAt: Math.floor(storedVeoAff.createdAt / 1000) } : {}),
-                                ...(prepared.jimengMeta || {}),
-                                ...(prepared.responseAdapter === 'jimeng-video-create' ? { historyId: extractJimengHistoryId(res.data), isCreate: true } : {}),
-                            })
-                            : (prepared.responseAdapter === 'unwrap-data-envelope' && res.data && typeof res.data === 'object' && Array.isArray(res.data.data?.choices))
-                                ? res.data.data
-                                : res.data;
-                if ((prepared.responseAdapter === 'gemini-veo-create' || prepared.responseAdapter === 'gemini-veo-poll' || prepared.responseAdapter === 'jimeng-video-create' || prepared.responseAdapter === 'jimeng-video-poll') && adaptedResData?.id) {
+                        : (prepared.responseAdapter === 'unwrap-data-envelope' && res.data && typeof res.data === 'object' && Array.isArray(res.data.data?.choices))
+                            ? res.data.data
+                            : res.data;
+                if ((prepared.responseAdapter === 'gemini-veo-create' || prepared.responseAdapter === 'gemini-veo-poll') && adaptedResData?.id) {
                     rememberResourceAffinity('videos', adaptedResData.id, {
                         channelId: lease.channelId,
                         accountId: lease.account.id,

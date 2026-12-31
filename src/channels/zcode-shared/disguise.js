@@ -5,7 +5,7 @@ import { zcodeCaptchaPool } from './captcha-pool.js';
 import { extractErrorTextAndCode, parseQuotaHeaderCooldownMs, parseUpstreamQuotaCooldownMs } from '../../core/router/quota-cooldown.js';
 import { isContextLengthError } from '../../core/router/context-window.js';
 const ENV_ZCODE_APP_VERSION = (process.env.ZCODE_APP_VERSION || '').trim();
-export const ZCODE_APP_VERSION = ENV_ZCODE_APP_VERSION || '4.2.1';
+export const ZCODE_APP_VERSION = ENV_ZCODE_APP_VERSION || '4.2.4';
 let dynamicZCodeAppVersion = null;
 export function getEffectiveZCodeAppVersion(override) {
     const o = (override || '').trim();

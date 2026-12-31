@@ -28,7 +28,7 @@ export function registerAdminChannelLoginRoutes(app, deps, helpers) {
         const body = req.body || {};
         let resolvedPx = null;
         try {
-            const isModelScopeBatch = (channelId === 'modelscope-cn' || channelId === 'modelscope-intl') && (!body.mode || body.mode === 'token');
+            const isModelScopeBatch = channelId === 'modelscope-cn' && (!body.mode || body.mode === 'token');
             const wantsAuto = String(body.proxyMode || '').trim().toLowerCase() === 'auto' || String(body.proxyId || '').trim() === '__auto__';
             resolvedPx = resolveRequestedProxy(channelId, body, { advance: false });
             const result = await deps.loginManager.start({
@@ -97,7 +97,7 @@ export function registerAdminChannelLoginRoutes(app, deps, helpers) {
                 commitAutoProxyIfNeeded(resolvedPx);
             }
             if (result.account) {
-                if (['opencode', 'loomy', 'officeace', 'doubao', 'doubao-work', 'stepcode', 'kimi-work', 'kiro', 'aws-quick', 'phanthy-work', 'bohrium', 'codex', 'gemini', 'antigravity', 'muse', 'muse-ai', 'github-copilot', 'minimax-code-cn', 'minimax-code-intl', 'mobook', 'meoo', 'bailucode', 'opendesign', 'cline', 'factory', 'nous', 'jimeng'].includes(channelId)) {
+                if (['doubao', 'doubao-work', 'aws-quick', 'phanthy-work', 'codex', 'muse', 'muse-ai'].includes(channelId)) {
                     triggerBestEffortChannelModelSync(channelId, result.account.id);
                 }
                 triggerBestEffortQuotaProbe(channelId, result.account.id);
@@ -125,70 +125,6 @@ export function registerAdminChannelLoginRoutes(app, deps, helpers) {
                 ...(err?.captchaFailed ? { captchaFailed: true } : {}),
                 ...(rotated ? { proxyRotated: true } : {}),
             });
-        }
-    });
-    app.get('/api/channels/autoclaw-cn/login/captcha-config', async (req, reply) => {
-        try {
-            const q = req.query || {};
-            const resolvedPx = resolveRequestedProxy('autoclaw-cn', { proxyMode: q.proxyMode || 'direct', proxyId: q.proxyId || null }, { advance: false });
-            return await deps.loginManager.getAutoClawCnCaptchaConfig(resolvedPx.proxyMode, resolvedPx.proxyId);
-        }
-        catch (err) {
-            return reply.code(400).send({ error: err?.message || '获取 AutoClaw 国内版滑块配置失败' });
-        }
-    });
-    app.post('/api/channels/autoclaw-cn/login/captcha-config', async (req, reply) => {
-        try {
-            const body = req.body || {};
-            const resolvedPx = resolveRequestedProxy('autoclaw-cn', body, { advance: false });
-            return await deps.loginManager.getAutoClawCnCaptchaConfig(resolvedPx.proxyMode, resolvedPx.proxyId);
-        }
-        catch (err) {
-            return reply.code(400).send({ error: err?.message || '获取 AutoClaw 国内版滑块配置失败' });
-        }
-    });
-    app.post('/api/channels/autoclaw-cn/login/sms/send', async (req, reply) => {
-        const body = req.body || {};
-        let resolvedPx = null;
-        try {
-            resolvedPx = resolveRequestedProxy('autoclaw-cn', body, { advance: false });
-            const res = await deps.loginManager.sendAutoClawSms({
-                proxyMode: resolvedPx.proxyMode,
-                proxyId: resolvedPx.proxyId,
-                phone: String(body.phone || ''),
-                captchaVerifyParam: body.captchaVerifyParam ? String(body.captchaVerifyParam) : undefined,
-                inviteCode: body.inviteCode ? String(body.inviteCode) : undefined,
-                accountName: body.accountName ? String(body.accountName) : undefined,
-            });
-            commitAutoProxyIfNeeded(resolvedPx);
-            return res;
-        }
-        catch (err) {
-            const rotated = rotateAutoProxyOnRetryableFailure(resolvedPx, err);
-            return reply.code(err?.statusCode || 400).send({
-                error: err?.message || '发送短信验证码失败',
-                ...(err?.captchaFailed ? { captchaFailed: true } : {}),
-                ...(rotated ? { proxyRotated: true } : {}),
-            });
-        }
-    });
-    app.post('/api/channels/autoclaw-cn/login/sms/verify', async (req, reply) => {
-        const body = req.body || {};
-        try {
-            const res = await deps.loginManager.verifyAutoClawSms({
-                loginId: String(body.loginId || ''),
-                code: String(body.code || ''),
-                inviteCode: body.inviteCode ? String(body.inviteCode) : undefined,
-                accountName: body.accountName ? String(body.accountName) : undefined,
-            });
-            triggerBestEffortQuotaProbe('autoclaw-cn', res.account.id);
-            return {
-                session: res.session,
-                account: deps.accountRepo.toPublicAccount(res.account),
-            };
-        }
-        catch (err) {
-            return reply.code(400).send({ error: err?.message || '短信验证码登录失败' });
         }
     });
     app.get('/api/channels/raccoon/login/captcha-config', async (req, reply) => {
@@ -235,80 +171,6 @@ export function registerAdminChannelLoginRoutes(app, deps, helpers) {
                 captchaFailed: Boolean(err?.captchaFailed),
                 ...(rotated ? { proxyRotated: true } : {}),
             });
-        }
-    });
-    app.get('/api/channels/loomy/login/captcha-config', async (req, reply) => {
-        const q = req.query || {};
-        try {
-            const resolvedPx = resolveRequestedProxy('loomy', q, { advance: false });
-            return await deps.loginManager.getLoomyCaptchaConfig(resolvedPx.proxyMode, resolvedPx.proxyId);
-        }
-        catch (err) {
-            return reply.code(err?.statusCode || 400).send({ error: err?.message || '拉取 Loomy 极验滑块配置失败' });
-        }
-    });
-    app.post('/api/channels/loomy/login/captcha-config', async (req, reply) => {
-        const body = req.body || {};
-        try {
-            const resolvedPx = resolveRequestedProxy('loomy', body, { advance: false });
-            return await deps.loginManager.getLoomyCaptchaConfig(resolvedPx.proxyMode, resolvedPx.proxyId);
-        }
-        catch (err) {
-            return reply.code(err?.statusCode || 400).send({ error: err?.message || '拉取 Loomy 极验滑块配置失败' });
-        }
-    });
-    app.post('/api/channels/loomy/login/sms/send', async (req, reply) => {
-        const body = req.body || {};
-        let resolvedPx = null;
-        try {
-            resolvedPx = resolveRequestedProxy('loomy', body, { advance: false });
-            const res = await deps.loginManager.sendLoomySms({
-                proxyMode: resolvedPx.proxyMode,
-                proxyId: resolvedPx.proxyId,
-                phone: String(body.phone || ''),
-                captcha: body.captcha,
-                lot_number: body.lot_number,
-                captcha_output: body.captcha_output,
-                pass_token: body.pass_token,
-                gen_time: body.gen_time,
-                inviteCode: body.inviteCode ? String(body.inviteCode) : undefined,
-                accountName: body.accountName ? String(body.accountName) : undefined,
-                endpoint: body.endpoint ? String(body.endpoint) : undefined,
-                upstreamProtocol: body.upstreamProtocol ? String(body.upstreamProtocol) : undefined,
-            });
-            commitAutoProxyIfNeeded(resolvedPx);
-            return res;
-        }
-        catch (err) {
-            const rotated = rotateAutoProxyOnRetryableFailure(resolvedPx, err);
-            const safeMsg = String(err?.message || '发送讯飞 Loomy 短信验证码失败').replace(/1[3-9]\d{9}/g, '1**********').slice(0, 220);
-            console.warn(`[LoomyLogin] sms/send failed: ${safeMsg}${rotated ? ' (auto proxy rotated)' : ''}`);
-            return reply.code(err?.statusCode || 400).send({
-                error: err?.message || '发送讯飞 Loomy 短信验证码失败',
-                captchaFailed: Boolean(err?.captchaFailed),
-                ...(rotated ? { proxyRotated: true } : {}),
-            });
-        }
-    });
-    app.post('/api/channels/loomy/login/sms/verify', async (req, reply) => {
-        const body = req.body || {};
-        try {
-            const res = await deps.loginManager.verifyLoomySms({
-                loginId: String(body.loginId || ''),
-                code: String(body.code || ''),
-                inviteCode: body.inviteCode ? String(body.inviteCode) : undefined,
-                accountName: body.accountName ? String(body.accountName) : undefined,
-            });
-            triggerBestEffortQuotaProbe('loomy', res.account.id);
-            return {
-                session: res.session,
-                account: deps.accountRepo.toPublicAccount(res.account),
-            };
-        }
-        catch (err) {
-            const safeMsg = String(err?.message || '讯飞 Loomy 短信验证码登录失败').replace(/1[3-9]\d{9}/g, '1**********').slice(0, 220);
-            console.warn(`[LoomyLogin] sms/verify failed: ${safeMsg}`);
-            return reply.code(400).send({ error: err?.message || '讯飞 Loomy 短信验证码登录失败' });
         }
     });
     app.post('/api/channels/raccoon/login/sms/verify', async (req, reply) => {
@@ -398,58 +260,6 @@ export function registerAdminChannelLoginRoutes(app, deps, helpers) {
             const safeMsg = String(err?.message || 'PhanthyWork 短信验证码登录失败').replace(/1[3-9]\d{9}/g, '1**********').slice(0, 220);
             console.warn(`[PhanthyWorkLogin] sms/verify failed: ${safeMsg}`);
             return reply.code(400).send({ error: err?.message || 'PhanthyWork 短信验证码登录失败' });
-        }
-    });
-    app.post('/api/channels/mobook/login/sms/send', async (req, reply) => {
-        const body = req.body || {};
-        let resolvedPx = null;
-        try {
-            resolvedPx = resolveRequestedProxy('mobook', body, { advance: false });
-            const res = await deps.loginManager.sendMoBookSmsLogin({
-                proxyMode: resolvedPx.proxyMode,
-                proxyId: resolvedPx.proxyId,
-                phone: String(body.phone || ''),
-                accountName: body.accountName ? String(body.accountName) : undefined,
-            });
-            commitAutoProxyIfNeeded(resolvedPx);
-            return res;
-        }
-        catch (err) {
-            const rotated = rotateAutoProxyOnRetryableFailure(resolvedPx, err);
-            return reply.code(err?.statusCode || 400).send({
-                error: err?.message || '发送书灵墨宝短信验证码失败',
-                ...(rotated ? { proxyRotated: true } : {}),
-            });
-        }
-    });
-    app.post('/api/channels/mobook/login/sms/verify', async (req, reply) => {
-        const body = req.body || {};
-        try {
-            const res = await deps.loginManager.verifyMoBookSmsLogin({
-                loginId: String(body.loginId || ''),
-                code: String(body.code || ''),
-                accountName: body.accountName ? String(body.accountName) : undefined,
-            });
-            triggerBestEffortChannelModelSync('mobook', res.account.id);
-            triggerBestEffortQuotaProbe('mobook', res.account.id);
-            return {
-                session: res.session,
-                account: deps.accountRepo.toPublicAccount(res.account),
-            };
-        }
-        catch (err) {
-            return reply.code(400).send({ error: err?.message || '书灵墨宝短信验证码登录失败' });
-        }
-    });
-    app.post('/api/channels/autoclaw-intl/login/oauth-captcha-config', async (req, reply) => {
-        const body = req.body || {};
-        try {
-            const resolvedPx = resolveRequestedProxy('autoclaw-intl', body, { advance: false });
-            const cfg = await deps.loginManager.getAutoClawOauthCaptchaConfig(resolvedPx.proxyMode, resolvedPx.proxyId);
-            return cfg;
-        }
-        catch (err) {
-            return reply.code(err?.statusCode || 400).send({ error: err?.message || '拉取 AutoClaw 国际版滑块配置失败' });
         }
     });
     app.post('/api/channels/:channelId/login/:loginId/browser/open', async (req, reply) => {

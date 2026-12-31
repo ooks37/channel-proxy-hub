@@ -1,20 +1,8 @@
 import { normalizeFlexibleProxyLine } from '../../db/repos/proxy-repo.js';
 import { isChannelId } from '../../types/channel.js';
-import { parseCodeArtsSessionInput } from '../../channels/codearts/index.js';
-import { parseLoomySessionInput } from '../../channels/loomy/index.js';
 import { parseCodexAuthInput } from '../../channels/codex/index.js';
-import { parseCloudCodeAuthInput } from '../../channels/cloudcode-shared/core.js';
-import { parseGeminiWebSessionInput } from '../../channels/gemini-web-shared/core.js';
 import { parseMuseAuthInput } from '../../channels/muse/index.js';
-import { parseCopilotAuthInput } from '../../channels/github-copilot/index.js';
-import { parseMiniMaxAuthInput } from '../../channels/minimax-shared/index.js';
-import { parseMoBookAuthInput } from '../../channels/mobook/index.js';
-import { parseMeooAuthInput } from '../../channels/meoo/index.js';
-import { parseBailuCodeAuthInput } from '../../channels/bailucode/index.js';
-import { parseOpenDesignAuthInput } from '../../channels/opendesign/index.js';
-import { parseClineAuthInput } from '../../channels/cline/index.js';
-import { parseFactoryAuthInput } from '../../channels/factory/index.js';
-import { parseNousAuthInput } from '../../channels/nous/index.js';
+import { parseMuseAiAuthInput } from '../../channels/muse-ai/index.js';
 function getLegacyCredFingerprint(creds) {
     if (!creds || typeof creds !== 'object')
         return '';
@@ -57,31 +45,13 @@ export function classifyLegacyAccountChannel(raw) {
             return 'zcode-cn';
         return 'zcode-intl';
     }
-    if (provider === 'autoclaw-intl' ||
-        provider === 'autoclaw_intl' ||
-        provider === 'openclaw-intl' ||
-        endpoint.includes('autoglm-api.autoglm.ai')) {
-        return 'autoclaw-intl';
-    }
-    if (provider === 'autoclaw' ||
-        provider === 'autoclaw-cn' ||
-        provider === 'openclaw' ||
-        endpoint.includes('autoglm-acceleration-api.zhipuai.cn')) {
-        if (region === 'intl' || region === 'global')
-            return 'autoclaw-intl';
-        return 'autoclaw-cn';
-    }
     if (provider === 'raccoon' || provider === 'sensetime' || provider === 'xiaohuanxiong' || endpoint.includes('xiaohuanxiong.com')) {
         return 'raccoon';
     }
     if (provider === 'trae' || provider === 'trae-solo') {
         return 'trae';
     }
-    if (provider === 'modelscope-intl' || endpoint.includes('modelscope.ai'))
-        return 'modelscope-intl';
     if (provider === 'modelscope' || provider === 'modelscope-cn' || endpoint.includes('modelscope.cn')) {
-        if (region === 'intl' || region === 'global')
-            return 'modelscope-intl';
         return 'modelscope-cn';
     }
     if (provider === 'qoder-intl' ||
@@ -102,94 +72,23 @@ export function classifyLegacyAccountChannel(raw) {
             return 'qoder-intl';
         return 'qoder-cn';
     }
-    if (provider === 'loomy' ||
-        provider === 'imodel' ||
-        provider === 'imodel-anthropic' ||
-        provider === 'xunfei' ||
-        provider === 'xfyun' ||
-        endpoint.includes('loomyad.xunfei.cn') ||
-        endpoint.includes('loomy.xunfei.cn') ||
-        (Boolean(raw.session || nested.session) && Boolean(raw.userid || raw.userId || nested.userid || nested.userId))) {
-        return 'loomy';
-    }
-    if (provider === 'opencode' || provider === 'opencode-zen' || endpoint.includes('opencode.ai')) {
-        return 'opencode';
-    }
-    if (provider === 'officeace' || provider === 'officeclaw' || endpoint.includes('officeace.') || endpoint.includes('agentarts.') || Boolean(raw.modelAppKey || nested.modelAppKey)) {
-        return 'officeace';
-    }
     if (provider === 'doubao-work' || provider === 'doubaowork') {
         return 'doubao-work';
     }
     if (provider === 'doubao' || endpoint.includes('doubao.com')) {
         return 'doubao';
     }
-    if (provider === 'stepcode' || provider === 'stepfun' || endpoint.includes('stepfun.com') || endpoint.includes('stepfun.ai')) {
-        return 'stepcode';
-    }
-    if (provider === 'kimi-work' || endpoint.includes('agent-gw.kimi.com')) {
-        return 'kimi-work';
-    }
     if (provider === 'phanthy-work' || provider === 'phanthy' || provider === 'phanthywork' || endpoint.includes('code.phanthy.com')) {
         return 'phanthy-work';
-    }
-    if (provider === 'bohrium' || provider === 'bohr' || provider === 'bohrium-scix' || endpoint.includes('bohrium.com') || Boolean(raw.brmToken || nested.brmToken)) {
-        return 'bohrium';
-    }
-    if (provider === 'antigravity' || provider === 'agy' || endpoint.includes('daily-cloudcode-pa.googleapis.com') || Boolean(raw.antigravityOauthToken || nested.antigravityOauthToken)) {
-        return 'antigravity';
-    }
-    if (provider === 'gemini' || provider === 'gemini-web' || provider === 'geminiweb' || endpoint.includes('gemini.google.com')) {
-        return 'gemini';
     }
     if (provider === 'codex' || provider === 'chatgpt' || provider === 'openai-codex' || endpoint.includes('chatgpt.com/backend-api/codex') || Boolean(raw.chatgptAccountId || nested.chatgptAccountId || raw.accountId && raw.refreshToken)) {
         return 'codex';
     }
+    if (provider === 'muse-ai' || endpoint.includes('muse.ai')) {
+        return 'muse-ai';
+    }
     if (provider === 'muse' || provider === 'muse-code' || endpoint.includes('api.meta.ai')) {
         return 'muse';
-    }
-    if (provider === 'github-copilot' || provider === 'copilot' || endpoint.includes('githubcopilot.com')) {
-        return 'github-copilot';
-    }
-    if (provider === 'minimax-code-intl' || provider === 'minimax-code-global' || endpoint.includes('agent.minimax.io')) {
-        return 'minimax-code-intl';
-    }
-    if (provider === 'minimax-code' || provider === 'minimax-code-cn' || endpoint.includes('agent.minimax.cn')) {
-        return 'minimax-code-cn';
-    }
-    if (provider === 'mobook' || endpoint.includes('shuwenda.com') || endpoint.includes('mobook.me')) {
-        return 'mobook';
-    }
-    if (provider === 'meoo' || endpoint.includes('meoo.host') || endpoint.includes('meoo.com')) {
-        return 'meoo';
-    }
-    if (provider === 'bailucode' || provider === 'bailu' || endpoint.includes('bailucode.com')) {
-        return 'bailucode';
-    }
-    if (provider === 'opendesign' || provider === 'open-design' || endpoint.includes('open-design.ai')) {
-        return 'opendesign';
-    }
-    if (provider === 'cline' || endpoint.includes('api.cline.bot')) {
-        return 'cline';
-    }
-    if (provider === 'factory' || provider === 'factory-droid' || endpoint.includes('api.factory.ai') || endpoint.includes('api.eu.factory.ai')) {
-        return 'factory';
-    }
-    if (provider === 'nous' || provider === 'nous-portal' || endpoint.includes('nousresearch.com')) {
-        return 'nous';
-    }
-    if (provider === 'codearts' ||
-        provider === 'codearts-agent' ||
-        provider === 'codearts-cn' ||
-        provider === 'huawei' ||
-        provider === 'huaweicloud' ||
-        provider === 'madao' ||
-        endpoint.includes('snap-access') ||
-        endpoint.includes('myhuaweicloud.com') ||
-        endpoint.includes('myhuaweicloud.cn') ||
-        endpoint.includes('codearts.huaweicloud.com') ||
-        Boolean(raw.accessKey || raw.access_key || raw.access_key_id || nested.accessKey || nested.access_key_id)) {
-        return 'codearts';
     }
     return null;
 }
@@ -296,72 +195,26 @@ function importSingleRecord(targetChannel, raw, index, accountRepo, proxyRepo, e
     if (credentials.expires_at && !credentials.expiresAt) {
         credentials.expiresAt = credentials.expires_at;
     }
-    if (targetChannel === 'codearts') {
-        try {
-            const parsedCa = parseCodeArtsSessionInput(merged);
-            Object.assign(credentials, parsedCa.credentials);
-        }
-        catch {
-            // fallback to copied keys
-        }
-    }
-    if (targetChannel === 'loomy') {
-        try {
-            const parsedLoomy = parseLoomySessionInput(merged);
-            Object.assign(credentials, parsedLoomy.credentials);
-        }
-        catch {
-            // fallback to copied keys
-        }
-    }
     if (targetChannel === 'codex') {
         try {
             const parsedCodex = parseCodexAuthInput(merged.tokens && typeof merged.tokens === 'object' ? { ...merged, ...merged.tokens } : merged);
             Object.assign(credentials, parsedCodex.credentials);
         }
-        catch {
-            // fallback to copied keys
-        }
+        catch {}
     }
-    if (targetChannel === 'antigravity') {
+    if (targetChannel === 'muse') {
         try {
-            const parsedCloud = parseCloudCodeAuthInput(merged, targetChannel);
-            Object.assign(credentials, parsedCloud.credentials);
-        }
-        catch {
-            // fallback to copied keys
-        }
-    }
-    if (targetChannel === 'gemini') {
-        try {
-            const parsedWeb = parseGeminiWebSessionInput(merged);
-            Object.assign(credentials, parsedWeb.credentials);
-        }
-        catch {
-            // fallback to copied keys
-        }
-    }
-    const magpieParsers = {
-        muse: parseMuseAuthInput,
-        'github-copilot': parseCopilotAuthInput,
-        'minimax-code-cn': parseMiniMaxAuthInput,
-        'minimax-code-intl': parseMiniMaxAuthInput,
-        mobook: parseMoBookAuthInput,
-        meoo: parseMeooAuthInput,
-        bailucode: parseBailuCodeAuthInput,
-        opendesign: parseOpenDesignAuthInput,
-        cline: parseClineAuthInput,
-        factory: parseFactoryAuthInput,
-        nous: parseNousAuthInput,
-    };
-    if (magpieParsers[targetChannel]) {
-        try {
-            const parsedM = magpieParsers[targetChannel](merged);
+            const parsedM = parseMuseAuthInput(merged);
             if (parsedM?.credentials) Object.assign(credentials, parsedM.credentials);
         }
-        catch {
-            // fallback to copied keys
+        catch {}
+    }
+    if (targetChannel === 'muse-ai') {
+        try {
+            const parsedMa = parseMuseAiAuthInput(merged);
+            if (parsedMa?.credentials) Object.assign(credentials, parsedMa.credentials);
         }
+        catch {}
     }
     const accName = String(raw.name || raw.nickname || raw.accountLabel || raw.account_label || raw.account?.label || raw.email || nested.email || credentials.userName || `${targetChannel}-imported-${index + 1}`);
     const credFp = getLegacyCredFingerprint(credentials);

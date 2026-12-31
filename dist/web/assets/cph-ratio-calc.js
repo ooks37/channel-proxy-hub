@@ -186,7 +186,7 @@ export function create_CreditTokenRatioTab() {
       const mode2CachePct = ref(90);
 
       // Mode 3: Calibrator & Price Config
-      const calTargetChannelId = ref('codearts');
+      const calTargetChannelId = ref('workbuddy-cn');
       const calInputMode = ref('diff'); // 'diff' | 'direct' | 'price-only'
       const calBeforeCredits = ref(1000);
       const calAfterCredits = ref(995);
@@ -646,7 +646,7 @@ export function create_CreditTokenRatioTab() {
         const rows = [];
 
         for (const ch of mergedChannels.value) {
-          if (radarOnlyEnabled.value && Number(ch.enabledAccountCount || 0) <= 0 && ch.channelId !== 'opencode') continue;
+          if (radarOnlyEnabled.value && Number(ch.enabledAccountCount || 0) <= 0) continue;
           const models = Array.isArray(ch.models) ? ch.models : [];
           for (const m of models) {
             if (m.enabled === false) continue;
@@ -1534,7 +1534,7 @@ export function create_CreditTokenRatioTab() {
                               type: 'button',
                               class: 'btn sm primary',
                               style: { 'margin-top': '10px' },
-                              onClick: () => { calTargetChannelId.value = sel?.channelId || 'codearts'; calInputMode.value = 'diff'; calcMode.value = 'calibrate'; },
+                              onClick: () => { calTargetChannelId.value = sel?.channelId || 'workbuddy-cn'; calInputMode.value = 'diff'; calcMode.value = 'calibrate'; },
                             }, '立即去校准该端 →'),
                           ])
                         : calcMode.value === 'credits-to-tokens'

@@ -61,19 +61,19 @@ describe('Account Risk-Control & 401 Circuit-Breaker Quarantine + Weekly Unban P
     expect(qm.getEntry(riskAcc.id)?.nextProbeAt).toBe(1_700_000_000_000 + DEFAULT_PROBE_INTERVAL_DAYS * 86400_000);
 
     // 401 requires 3 consecutive strikes; live success resets strikes
-    const authAcc = accountRepo.create('codearts', {
-      name: 'CodeArts-401',
+    const authAcc = accountRepo.create('workbuddy-intl', {
+      name: 'WBIntl-401',
       credentials: { accessToken: 'tok-1', refreshToken: 'ref-1' },
     });
-    expect(qm.recordLiveGatewayFailure('codearts', authAcc, { statusCode: 401, errKind: 'token_expired', message: '401', now: 1_700_000_001_000 }).quarantined).toBe(false);
-    expect(qm.recordLiveGatewayFailure('codearts', authAcc, { statusCode: 401, errKind: 'token_expired', message: '401', now: 1_700_000_002_000 }).quarantined).toBe(false);
+    expect(qm.recordLiveGatewayFailure('workbuddy-intl', authAcc, { statusCode: 401, errKind: 'token_expired', message: '401', now: 1_700_000_001_000 }).quarantined).toBe(false);
+    expect(qm.recordLiveGatewayFailure('workbuddy-intl', authAcc, { statusCode: 401, errKind: 'token_expired', message: '401', now: 1_700_000_002_000 }).quarantined).toBe(false);
     qm.recordLiveGatewaySuccess(authAcc.id);
-    expect(qm.recordLiveGatewayFailure('codearts', authAcc, { statusCode: 401, errKind: 'token_expired', message: '401', now: 1_700_000_003_000 }).count).toBe(1);
-    expect(qm.recordLiveGatewayFailure('codearts', authAcc, { statusCode: 401, errKind: 'token_expired', message: '401', now: 1_700_000_004_000 }).count).toBe(2);
-    const s3 = qm.recordLiveGatewayFailure('codearts', authAcc, { statusCode: 401, errKind: 'token_expired', message: '401 Unauthorized', now: 1_700_000_005_000 });
+    expect(qm.recordLiveGatewayFailure('workbuddy-intl', authAcc, { statusCode: 401, errKind: 'token_expired', message: '401', now: 1_700_000_003_000 }).count).toBe(1);
+    expect(qm.recordLiveGatewayFailure('workbuddy-intl', authAcc, { statusCode: 401, errKind: 'token_expired', message: '401', now: 1_700_000_004_000 }).count).toBe(2);
+    const s3 = qm.recordLiveGatewayFailure('workbuddy-intl', authAcc, { statusCode: 401, errKind: 'token_expired', message: '401 Unauthorized', now: 1_700_000_005_000 });
     expect(s3.quarantined).toBe(true);
     expect(s3.category).toBe('auth_401');
-    expect(accountRepo.getById('codearts', authAcc.id)?.enabled).toBe(false);
+    expect(accountRepo.getById('workbuddy-intl', authAcc.id)?.enabled).toBe(false);
     expect(notifications.some((n) => n.event === 'account_quarantined' && n.level === 'info')).toBe(true);
 
     db.close();
@@ -85,26 +85,26 @@ describe('Account Risk-Control & 401 Circuit-Breaker Quarantine + Weekly Unban P
     const proxyRepo = new ProxyRepo(db);
     const qm = new AccountQuarantineManager({ db, registry: {}, accountRepo, proxyRepo });
 
-    const a401 = accountRepo.create('codearts', { name: 'Old-401', credentials: { accessToken: 't1' } });
-    accountRepo.update('codearts', a401.id, { enabled: false, lastError: '刷新令牌已吊销/失效，已自动停用隔离（STS5.1806）' });
+    const a401 = accountRepo.create('workbuddy-intl', { name: 'Old-401', credentials: { accessToken: 't1' } });
+    accountRepo.update('workbuddy-intl', a401.id, { enabled: false, lastError: '刷新令牌已吊销/失效，已自动停用隔离（invalid_grant）' });
 
     const aRisk = accountRepo.create('doubao', { name: 'Old-Risk', credentials: { cookieHeader: 'sessionid=x' } });
     accountRepo.update('doubao', aRisk.id, { enabled: false, lastError: '触发风控 710022004 账号异常' });
 
-    const aProxyDel = accountRepo.create('codearts', { name: 'Deleted-Proxy', proxyMode: 'bound', proxyId: null, credentials: { accessToken: 't2' } });
-    accountRepo.update('codearts', aProxyDel.id, { enabled: false, lastError: '绑定的代理节点已被删除，已自动停用并保持 Fail-Closed 防止直连泄漏' });
+    const aProxyDel = accountRepo.create('workbuddy-intl', { name: 'Deleted-Proxy', proxyMode: 'bound', proxyId: null, credentials: { accessToken: 't2' } });
+    accountRepo.update('workbuddy-intl', aProxyDel.id, { enabled: false, lastError: '绑定的代理节点已被删除，已自动停用并保持 Fail-Closed 防止直连泄漏' });
 
-    const aProxyMissing401 = accountRepo.create('codearts', { name: 'Missing-Proxy-401', proxyMode: 'bound', proxyId: 'nonexistent-px', credentials: { accessToken: 't3' } });
-    accountRepo.update('codearts', aProxyMissing401.id, { enabled: false, lastError: '401 Unauthorized' });
+    const aProxyMissing401 = accountRepo.create('workbuddy-intl', { name: 'Missing-Proxy-401', proxyMode: 'bound', proxyId: 'nonexistent-px', credentials: { accessToken: 't3' } });
+    accountRepo.update('workbuddy-intl', aProxyMissing401.id, { enabled: false, lastError: '401 Unauthorized' });
 
-    const aLimiter = accountRepo.create('codearts', { name: 'Limiter-Stop', credentials: { accessToken: 't4' } });
-    accountRepo.update('codearts', aLimiter.id, { enabled: false, lastError: '触发声明式限额自动停用: daily requests' });
+    const aLimiter = accountRepo.create('workbuddy-intl', { name: 'Limiter-Stop', credentials: { accessToken: 't4' } });
+    accountRepo.update('workbuddy-intl', aLimiter.id, { enabled: false, lastError: '触发声明式限额自动停用: daily requests' });
 
-    const aManual = accountRepo.create('codearts', { name: 'Manual-Stop', credentials: { accessToken: 't5' } });
-    accountRepo.update('codearts', aManual.id, { enabled: false, lastError: null });
+    const aManual = accountRepo.create('workbuddy-intl', { name: 'Manual-Stop', credentials: { accessToken: 't5' } });
+    accountRepo.update('workbuddy-intl', aManual.id, { enabled: false, lastError: null });
 
-    const aLocal = accountRepo.create('opencode', { name: 'Local-Engine', credentials: { apiKey: 'k' } });
-    accountRepo.update('opencode', aLocal.id, { enabled: false, lastError: '127.0.0.1:18080 opencode2api 不可达' });
+    const aLocal = accountRepo.create('custom-api', { name: 'Local-Engine', credentials: { apiKey: 'k' } });
+    accountRepo.update('custom-api', aLocal.id, { enabled: false, lastError: '127.0.0.1:18080 本地服务不可达' });
 
     const res = qm.adoptExistingDisabledAccounts(1_700_000_000_000);
     expect(res.adopted).toBe(2);
@@ -126,22 +126,22 @@ describe('Account Risk-Control & 401 Circuit-Breaker Quarantine + Weekly Unban P
     const notifier = { notify: vi.fn() };
     const responseCache = { clear: vi.fn() };
 
-    let codeartsMode: 'still_401' | 'transient' | 'recovered' = 'still_401';
+    let authMode: 'still_401' | 'transient' | 'recovered' = 'still_401';
     let doubaoInferenceOk = false;
 
     const registry: any = {
-      codearts: {
-        meta: { id: 'codearts', activities: [{ id: 'get_quota', category: 'quota' }] },
+      'workbuddy-intl': {
+        meta: { id: 'workbuddy-intl', activities: [{ id: 'get_quota', category: 'quota' }] },
         refreshCredentials: vi.fn(async () => {
-          if (codeartsMode === 'still_401') throw new Error('STS5.1806 invalid_grant');
-          if (codeartsMode === 'transient') throw new Error('connect ETIMEDOUT 1.2.3.4:443');
+          if (authMode === 'still_401') throw new Error('12153 invalid_grant');
+          if (authMode === 'transient') throw new Error('connect ETIMEDOUT 1.2.3.4:443');
           return { credentials: { accessToken: 'fresh-tok', refreshToken: 'fresh-ref' } };
         }),
         executeActivity: vi.fn(async (_actId: string, acc: any) => {
-          if (codeartsMode === 'recovered' && acc.credentials.accessToken === 'fresh-tok') {
+          if (authMode === 'recovered' && acc.credentials.accessToken === 'fresh-tok') {
             return { success: true, message: 'ok', quotaUpdate: { remainCredits: 500 } };
           }
-          if (codeartsMode === 'transient') return { success: false, message: 'proxy connection timed out' };
+          if (authMode === 'transient') return { success: false, message: 'proxy connection timed out' };
           return { success: false, message: 'HTTP 401 Unauthorized' };
         }),
       },
@@ -166,9 +166,9 @@ describe('Account Risk-Control & 401 Circuit-Breaker Quarantine + Weekly Unban P
     });
 
     const t0 = 1_700_000_000_000;
-    const acc401 = accountRepo.create('codearts', { name: 'CA-1', credentials: { accessToken: 'old', refreshToken: 'old-ref' } });
+    const acc401 = accountRepo.create('workbuddy-intl', { name: 'WB-1', credentials: { accessToken: 'old', refreshToken: 'old-ref' } });
     const accRisk = accountRepo.create('doubao', { name: 'DB-1', credentials: { cookieHeader: 'sessionid=db1' } });
-    qm.quarantineAccount('codearts', acc401, { category: 'auth_401', reason: '401', now: t0 });
+    qm.quarantineAccount('workbuddy-intl', acc401, { category: 'auth_401', reason: '401', now: t0 });
     qm.quarantineAccount('doubao', accRisk, { category: 'risk_blocked', reason: '710022004', now: t0 });
 
     // Before 7 days: dueOnly sweep probes nothing
@@ -177,7 +177,7 @@ describe('Account Risk-Control & 401 Circuit-Breaker Quarantine + Weekly Unban P
 
     // Day 7: still 401 & still risk-blocked (even though doubao quota returned 200!)
     const day7 = t0 + 7 * 86400_000;
-    const p1 = await qm.probeAccount('codearts', acc401.id, { now: day7 });
+    const p1 = await qm.probeAccount('workbuddy-intl', acc401.id, { now: day7 });
     expect(p1.ok).toBe(false);
     expect(p1.outcome).toBe('still_blocked');
     expect(qm.getEntry(acc401.id)?.nextProbeAt).toBe(day7 + 7 * 86400_000);
@@ -188,18 +188,18 @@ describe('Account Risk-Control & 401 Circuit-Breaker Quarantine + Weekly Unban P
     expect(accountRepo.getById('doubao', accRisk.id)?.enabled).toBe(false);
 
     // Transient network outage schedules 6h retry instead of 7d
-    codeartsMode = 'transient';
+    authMode = 'transient';
     const day14 = day7 + 7 * 86400_000;
-    const pTrans = await qm.probeAccount('codearts', acc401.id, { now: day14 });
+    const pTrans = await qm.probeAccount('workbuddy-intl', acc401.id, { now: day14 });
     expect(pTrans.outcome).toBe('transient_error');
     expect(qm.getEntry(acc401.id)?.nextProbeAt).toBe(day14 + 6 * 3600_000);
 
-    // 6h later: codearts recovers via refresh + quota activity -> auto re-enabled into pool!
-    codeartsMode = 'recovered';
-    const pRec = await qm.probeAccount('codearts', acc401.id, { now: day14 + 6 * 3600_000 });
+    // 6h later: account recovers via refresh + quota activity -> auto re-enabled into pool!
+    authMode = 'recovered';
+    const pRec = await qm.probeAccount('workbuddy-intl', acc401.id, { now: day14 + 6 * 3600_000 });
     expect(pRec.ok).toBe(true);
     expect(pRec.outcome).toBe('recovered');
-    const restored401 = accountRepo.getById('codearts', acc401.id)!;
+    const restored401 = accountRepo.getById('workbuddy-intl', acc401.id)!;
     expect(restored401.enabled).toBe(true);
     expect(restored401.credentials.accessToken).toBe('fresh-tok');
     expect(restored401.remainCredits).toBe(500);

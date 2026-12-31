@@ -22,11 +22,11 @@ describe('Task 6 / M2: Raccoon, Trae, and ModelScope CN/Intl Pods', () => {
       fingerprint: { deviceId: '11111111-2222-3333-4444-555555555555' },
     };
     const headers = buildRaccoonHeaders(acc);
-    expect(Buffer.from(headers['User-Agent'], 'latin1').toString('utf8')).toContain('商汤小浣熊/1.3.6');
+    expect(Buffer.from(headers['User-Agent'], 'latin1').toString('utf8')).toContain('商汤小浣熊/1.3.9');
     expect(headers['User-Agent']).toContain('Chrome/146.0.7680.72 Electron/41.0.1');
     expect(headers['X-Client-Name']).toBe('raccoon-work');
     expect(headers['X-Client-Platform']).toBe('desktop-windows');
-    expect(headers['X-Client-Version']).toBe('1.3.6');
+    expect(headers['X-Client-Version']).toBe('1.3.9');
 
     const encrypted = encryptRaccoonPhone('13800138000');
     // Official Raccoon client encodes IV(16) + AES-128-CFB ciphertext(11) as base64 (27 bytes -> 36 base64 chars)
@@ -49,7 +49,7 @@ describe('Task 6 / M2: Raccoon, Trae, and ModelScope CN/Intl Pods', () => {
       },
       true
     );
-    expect(headers['User-Agent']).toBe('Trae/3.6.38');
+    expect(headers['User-Agent']).toBe('Trae/3.6.46');
     expect(headers['Authorization']).toBe('Cloud-IDE-JWT trae-jwt-abc');
     expect(headers['X-Cloudide-Token']).toBe('trae-jwt-abc');
     expect(headers['X-Ide-Token']).toBe('trae-jwt-abc');

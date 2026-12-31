@@ -320,26 +320,19 @@ export async function refreshWorkBuddyCredentials(transport, account, edition) {
         body: {},
         timeoutMs: 30_000,
     });
-    if (edition === 'cn') {
-        const json = res.data && typeof res.data === 'object' ? res.data : {};
-        const reason = [json.error, json.error_description, json.error?.message, json.message, json.msg, json.code, json.error?.code]
-            .filter(v => typeof v === 'string').join(' ');
-        if ([json.code, json.error?.code].some(v => String(v) === '12153') ||
-            /\binvalid_grant\b|refresh token (?:has been )?revoked|offline user session not found/i.test(reason)) {
-            throw Object.assign(new Error('WorkBuddy 国内版：refresh token revoked，需通过官方登录重新授权'), { code: 'WB_SESSION_REVOKED' });
-        }
-        if (res.status < 200 || res.status >= 300 || json.error || Number(json.code ?? 0) !== 0 ||
-            !String((json.data ?? json).accessToken || (json.data ?? json).access_token || '').trim()) {
-            throw Object.assign(new Error(`WorkBuddy 国内版续期未确认（HTTP ${res.status}），已保留原凭据`), { code: 'WB_REFRESH_UNCONFIRMED' });
-        }
+    const json = res.data && typeof res.data === 'object' ? res.data : {};
+    const reason = [json.error, json.error_description, json.error?.message, json.message, json.msg, json.code, json.error?.code]
+        .filter(v => typeof v === 'string').join(' ');
+    const label = edition === 'intl' ? 'WorkBuddy 国际版' : 'WorkBuddy 国内版';
+    if ([json.code, json.error?.code].some(v => String(v) === '12153') ||
+        /\binvalid_grant\b|refresh token (?:has been )?revoked|offline user session not found/i.test(reason)) {
+        throw Object.assign(new Error(`${label}：refresh token revoked，需通过官方登录重新授权`), { code: 'WB_SESSION_REVOKED' });
     }
-    if (res.status < 200 || res.status >= 300 || (res.data?.code !== undefined && Number(res.data.code) !== 0)) {
-        return null;
-    }
-    const d = res.data?.data ?? res.data ?? {};
+    const d = json.data ?? json;
     const nextToken = String(d.accessToken || d.access_token || '').trim();
-    if (!nextToken)
-        return null;
+    if (res.status < 200 || res.status >= 300 || json.error || Number(json.code ?? 0) !== 0 || !nextToken) {
+        throw Object.assign(new Error(`${label}续期未确认（HTTP ${res.status}），已保留原凭据`), { code: 'WB_REFRESH_UNCONFIRMED' });
+    }
     const nextRefresh = String(d.refreshToken || d.refresh_token || '').trim() || refreshToken;
     const rawExpAt = parseWorkBuddyTime(d.expiresAt ?? d.expires_at);
     const expInSec = Number(d.expiresIn ?? d.expires_in ?? 0);
@@ -354,6 +347,7 @@ export async function refreshWorkBuddyCredentials(transport, account, edition) {
             ...account.credentials,
             accessToken: nextToken,
             refreshToken: nextRefresh,
+            refreshedAt: Date.now(),
             ...(edition === 'cn' ? { expiresAt: expiresAt ?? null, expires_at: null } : expiresAt ? { expiresAt } : {}),
             ...(refreshExpiresAt ? { refreshExpiresAt } : {}),
         },

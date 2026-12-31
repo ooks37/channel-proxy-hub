@@ -1,10 +1,10 @@
-import { quotaLines, quotaWindow } from './cph-quota-windows.js?v=1.33.0';
-import { AddRoute } from './cph-add-route.js?v=1.33.0';
-import { healthPanel } from './cph-update-health.js?v=1.33.0';
-import { createVisibility } from './cph-visibility.js?v=1.33.0';
+import { quotaLines, quotaWindow } from './cph-quota-windows.js?v=1.34.0';
+import { AddRoute } from './cph-add-route.js?v=1.34.0';
+import { healthPanel } from './cph-update-health.js?v=1.34.0';
+import { createVisibility } from './cph-visibility.js?v=1.34.0';
 /* Auto-compiled via @vue/compiler-sfc 3.5.46 */
-import { create_CreditTokenRatioTab } from './cph-ratio-calc.js?v=1.33.0';
-export { create_GlobalRouterView } from './cph-router-pro.js?v=1.33.0';
+import { create_CreditTokenRatioTab } from './cph-ratio-calc.js?v=1.34.0';
+export { create_GlobalRouterView } from './cph-router-pro.js?v=1.34.0';
 // ── Shared UX helpers (single source for version / units / danger confirms / skeleton / pager) ──
 function checkinOutcome(res) {
   return `本次成功 ${res.totalSucceeded || 0} · 今日已完成 ${res.skippedAlreadyDone || 0} · 无活动或不适用 ${res.totalSkipped || 0} · 暂缓 ${res.totalDeferred || 0} · 失败 ${res.totalFailed || 0}`;
@@ -2743,7 +2743,7 @@ function __render__(_ctx, _cache, $props, $setup, $data, $options) {
                             })
                                     }, _toDisplayString($setup.brand(ch.channelId).icon), 5),
                                     _createElementVNode("strong", _hoisted_52, _toDisplayString(ch.name), 1),
-                                    _createElementVNode("span", { class: _normalizeClass(["pill", ch.supportsAutoRefresh ? "green" : (["custom-api", "opencode", "modelscope-cn", "modelscope-intl", "stepcode"].includes(ch.channelId)) ? "blue" : "amber"]), style: {"font-size":"10px","padding":"0 5px"}, title: ch.supportsAutoRefresh ? `支持后台自动续期（已备续期凭据 ${ch.renewableAccountCount || 0}/${ch.accountCount || 0} 个账号）` : (["custom-api", "opencode", "modelscope-cn", "modelscope-intl", "stepcode"].includes(ch.channelId)) ? "长期固定 API Key / 匿名引擎，无需续期" : "不支持自动续期（Cookie/Session 过期后需手动重新登录）" }, _toDisplayString(ch.supportsAutoRefresh ? (ch.accountCount > 0 ? `⟳ 可自动续期 (${ch.renewableAccountCount || 0}/${ch.accountCount})` : "⟳ 可自动续期") : (["custom-api", "opencode", "modelscope-cn", "modelscope-intl", "stepcode"].includes(ch.channelId)) ? "长期Key·免续期" : "不可续期·过期重登"), 11, ["title"])
+                                    _createElementVNode("span", { class: _normalizeClass(["pill", ch.supportsAutoRefresh ? "green" : (["custom-api", "modelscope-cn"].includes(ch.channelId)) ? "blue" : "amber"]), style: {"font-size":"10px","padding":"0 5px"}, title: ch.supportsAutoRefresh ? `支持后台自动续期（已备续期凭据 ${ch.renewableAccountCount || 0}/${ch.accountCount || 0} 个账号）` : (["custom-api", "modelscope-cn"].includes(ch.channelId)) ? "长期固定 API Key，无需续期" : "不支持自动续期（Cookie/Session 过期后需手动重新登录）" }, _toDisplayString(ch.supportsAutoRefresh ? (ch.accountCount > 0 ? `⟳ 可自动续期 (${ch.renewableAccountCount || 0}/${ch.accountCount})` : "⟳ 可自动续期") : (["custom-api", "modelscope-cn"].includes(ch.channelId)) ? "长期Key·免续期" : "不可续期·过期重登"), 11, ["title"])
                                   ], 8, _hoisted_51)
                                 ]),
                                 _createElementVNode("td", _hoisted_53, [
@@ -13274,7 +13274,7 @@ export function create_SettingsDisguiseWatchPanel() {
                       h('input', { class: 'input', value: newUps.value.name, placeholder: '备注名', onInput: (ev) => { newUps.value.name = ev.target.value; } }),
                       h('input', { class: 'input mono', value: newUps.value.baseUrl, placeholder: '上游地址 https://master.example.com', onInput: (ev) => { newUps.value.baseUrl = ev.target.value; } }),
                       h('input', { class: 'input mono', type: 'password', value: newUps.value.apiKey, placeholder: '对方的外接 Key (cph_ps_...)', onInput: (ev) => { newUps.value.apiKey = ev.target.value; } }),
-                      h('input', { class: 'input mono', value: newUps.value.clientFilter, placeholder: '* 或 bohrium,qoder', onInput: (ev) => { newUps.value.clientFilter = ev.target.value; } }),
+                      h('input', { class: 'input mono', value: newUps.value.clientFilter, placeholder: '* 或 workbuddyCn,raccoon,zcode', onInput: (ev) => { newUps.value.clientFilter = ev.target.value; } }),
                       h('button', { type: 'button', class: 'btn primary sm', disabled: psBusy.value === 'add-ups', onClick: addUpstreamSource }, psBusy.value === 'add-ups' ? '接入中...' : '接入并同步'),
                     ]),
                     (psStatus.value?.upstreams || []).length > 0
@@ -13475,7 +13475,7 @@ export function create_SettingsDisguiseWatchPanel() {
                           h('div', { style: { display: 'grid', 'grid-template-columns': 'repeat(auto-fit, minmax(min(100%, 170px), 1fr))', gap: '8px' } }, [
                             h('div', { class: 'field', style: { 'margin-bottom': '0' } }, [
                               h('label', null, '客户端标识 key'),
-                              h('input', { class: 'input mono', value: clientForm.value.key, placeholder: '例如: bohrium / myClient', onInput: (ev) => { clientForm.value.key = ev.target.value; } }),
+                              h('input', { class: 'input mono', value: clientForm.value.key, placeholder: '例如: workbuddyCn / myClient', onInput: (ev) => { clientForm.value.key = ev.target.value; } }),
                             ]),
                             h('div', { class: 'field', style: { 'margin-bottom': '0' } }, [
                               h('label', null, '显示名称'),
@@ -13483,7 +13483,7 @@ export function create_SettingsDisguiseWatchPanel() {
                             ]),
                             h('div', { class: 'field', style: { 'margin-bottom': '0' } }, [
                               h('label', null, '绑定通道 channelId'),
-                              h('input', { class: 'input mono', value: clientForm.value.channelId, placeholder: '如 bohrium / trae / *', onInput: (ev) => { clientForm.value.channelId = ev.target.value; } }),
+                              h('input', { class: 'input mono', value: clientForm.value.channelId, placeholder: '如 workbuddy-cn / trae / *', onInput: (ev) => { clientForm.value.channelId = ev.target.value; } }),
                             ]),
                             h('div', { class: 'field', style: { 'margin-bottom': '0' } }, [
                               h('label', null, '当前协议/客户端版本'),

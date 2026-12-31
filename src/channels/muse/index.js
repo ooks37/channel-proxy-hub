@@ -631,15 +631,17 @@ export function createMuseChannel(transport) {
             }
             const baseUrl = normalizeMuseBaseUrl(creds.baseUrl || creds.endpoint);
             const minted = await mintMuseApiKey((o) => transport.requestJson(account, o), accessToken, originOf(baseUrl));
-            return {
+            const nextCreds = {
                 ...creds,
                 apiKey: minted.apiKey,
                 baseUrl: minted.baseUrl || baseUrl,
                 ...(minted.email ? { email: minted.email } : {}),
                 ...(minted.fullName ? { fullName: minted.fullName } : {}),
                 ...(minted.tierName ? { tierName: minted.tierName } : {}),
+                refreshedAt: Date.now(),
                 lastRefreshAt: Date.now(),
             };
+            return { credentials: nextCreds };
         },
 
         async syncModels(account) {
@@ -713,17 +715,21 @@ export function createMuseChannel(transport) {
             if (accessToken) {
                 const minted = await mintMuseApiKey((o) => transport.requestJson(account, o), accessToken, originOf(baseUrl));
                 const q = quotaUpdateFromMuseMint(minted);
+                const updatedCredentials = {
+                    ...creds,
+                    apiKey: minted.apiKey,
+                    baseUrl: minted.baseUrl || baseUrl,
+                    ...(minted.email ? { email: minted.email } : {}),
+                    ...(minted.fullName ? { fullName: minted.fullName } : {}),
+                    ...(minted.tierName ? { tierName: minted.tierName } : {}),
+                    refreshedAt: Date.now(),
+                };
                 return {
                     success: true,
                     ok: true,
                     message: q.message,
                     quotaUpdate: q.quotaUpdate,
-                    credentialPatch: {
-                        apiKey: minted.apiKey,
-                        baseUrl: minted.baseUrl || baseUrl,
-                        ...(minted.email ? { email: minted.email } : {}),
-                        ...(minted.tierName ? { tierName: minted.tierName } : {}),
-                    },
+                    updatedCredentials,
                     data: minted,
                 };
             }

@@ -32,7 +32,7 @@ const MAX_BINARY_STRINGS_BYTES = 600 * 1024 * 1024;
 const NOISE_HOST_RE = /(?:github\.com|githubusercontent\.com|npmjs\.org|npmmirror\.com|w3\.org|json-schema\.org|opensource\.org|mozilla\.org|example\.com|localhost|127\.0\.0\.1|schema\.org|typescriptlang\.org|nodejs\.org|spdx\.org|creativecommons\.org|wikipedia\.org|code\.visualstudio\.com|aka\.ms|nuget\.org)/i;
 const DOCS_URL_RE = /\/(?:docs|documentation|help|blog|wiki|changelog|license|privacy|terms)\//i;
 const VSCODE_BUILTIN_GRAMMAR_EXT_RE = /(?:^|\/)extensions\/(?:bat|clojure|coffeescript|configuration-editing|cpp|csharp|css|css-language-features|dart|debug-auto-launch|debug-server-ready|diff|docker|emmet|extension-editing|fsharp|git|git-base|github|github-authentication|go|groovy|grunt|gulp|handlebars|hlsl|html|html-language-features|ini|ipynb|jade|jake|java|javascript|json|json-language-features|julia|latex|less|log|lua|make|markdown|markdown-basics|markdown-language-features|markdown-math|media-preview|merge-conflict|microsoft-authentication|npm|objective-c|perl|php|php-language-features|powershell|pug|python|r|razor|references-view|restructuredtext|ruby|rust|scss|search-result|shaderlab|shellscript|simple-browser|sql|swift|terminal-suggest|theme-[^/]+|tunnel-forwarding|typescript|typescript-basics|typescript-language-features|vb|xml|yaml)\//i;
-const BRAND_EXTENSION_RE = /(?:^|\/)extensions\/[^/]*(?:kiro|amazonq|codewhisperer|trae|marscode|solo|workbuddy|codebuddy|autoclaw|qoder|cosy|copilot|cline|droid|raccoon|zcode|loomy|opendesign)[^/]*\//i;
+const BRAND_EXTENSION_RE = /(?:^|\/)extensions\/[^/]*(?:trae|marscode|solo|workbuddy|codebuddy|qoder|cosy|raccoon|zcode|phanthy|muse)[^/]*\//i;
 const FORBIDDEN_HEADERS = new Set([
     'authorization', 'proxy-authorization', 'x-api-key', 'api-key', 'x-goog-api-key',
     'x-auth-token', 'x-access-token', 'x-session-token', 'x-protocol-sync-key',
@@ -44,8 +44,6 @@ const FORBIDDEN_PREFIXES = ['proxy-', 'x-forwarded-', 'x-real-', 'forwarded', 'v
 const CHANNEL_SHARED_DIRS = Object.freeze({
     'workbuddy-cn': ['workbuddy-shared'],
     'workbuddy-intl': ['workbuddy-shared'],
-    'autoclaw-cn': ['autoclaw-shared'],
-    'autoclaw-intl': ['autoclaw-shared'],
     'qoder-cn': ['qoder-shared'],
     'qoder-intl': ['qoder-shared'],
     'zcode-cn': ['zcode-shared'],
@@ -53,11 +51,6 @@ const CHANNEL_SHARED_DIRS = Object.freeze({
     'doubao': ['doubao-shared'],
     'doubao-work': ['doubao-shared'],
     'modelscope-cn': ['modelscope-shared'],
-    'modelscope-intl': ['modelscope-shared'],
-    'minimax-code-cn': ['minimax-shared'],
-    'minimax-code-intl': ['minimax-shared'],
-    'gemini': ['gemini-web-shared'],
-    'antigravity': ['cloudcode-shared'],
 });
 
 function isSafeOverrideHeader(name) {
@@ -221,19 +214,19 @@ function scanTextContent(text, out, fileLabel) {
                     addUnique(out.headers, `${hName}: ${hVal}`, 45);
                 }
             }
-            const miniUaRe = /((?:WorkBuddy|AutoClaw|Trae|Loomy|Qoder|opencode|codex_cli_rs|GeminiCLI|kimi-code-cli|CodeArtsAgent|ZCode|GitHubCopilotChat|Cline|factory-cli|opencode-opendesign-auth|muse-build)\/[A-Za-z0-9._${}-]{1,64}|KiroIDE-[A-Za-z0-9._${}-]{2,64})/g;
+            const miniUaRe = /((?:WorkBuddy|Trae|Qoder|codex_cli_rs|ZCode|muse-build)\/[A-Za-z0-9._${}-]{1,64})/g;
             let mu;
             let uCount = 0;
             while ((mu = miniUaRe.exec(line)) !== null && uCount < 25) {
                 uCount++;
                 addUnique(out.userAgents, mu[1], 30);
             }
-            const miniPathRe = /["'`](\/(?:autoclaw-proxy|userapi|agent-assetmgr|v1|v2|api\/agent|backend-api|qsvr|portal\/activity|activity\/growth|copilot_internal|generateAssistantResponse)\/[A-Za-z0-9._~\/{}$:-]{2,100})["'`]/g;
+            const miniPathRe = /["'`](\/(?:userapi|agent-assetmgr|v1|v2|api\/v1\/(?:marketing|gift|activity|activities|rewards?|points?|credits?|quota|checkin|welfare|campaign|captcha|releases|user|coding|plan)|api\/web\/(?:points|auth|llm|activity)|v2\/billing\/meter|billing\/meter|api\/agent|backend-api|qsvr|portal\/activity|activity\/growth)\/[A-Za-z0-9._~\/{}$:?-]{1,120})["'`]/g;
             let mp;
             let pCount = 0;
-            while ((mp = miniPathRe.exec(line)) !== null && pCount < 30) {
+            while ((mp = miniPathRe.exec(line)) !== null && pCount < 40) {
                 pCount++;
-                addUnique(out.endpoints, mp[1].slice(0, 140), 35);
+                addUnique(out.endpoints, mp[1].slice(0, 140), 50);
             }
             const miniUrlRe = /https:\/\/[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}(?:\/[A-Za-z0-9._~:\/?#@!$&'()*+,;=%-]{1,120})?/g;
             let muUrl;
@@ -241,16 +234,16 @@ function scanTextContent(text, out, fileLabel) {
             while ((muUrl = miniUrlRe.exec(line)) !== null && urlCount < 25) {
                 const u = muUrl[0].replace(/[),.;'"`\\]+$/, '');
                 if (NOISE_HOST_RE.test(u) || DOCS_URL_RE.test(u)) continue;
-                if (/(?:api|v1|v2|backend|chat|completions|responses|models|cloudcode|generativelanguage|openai|anthropic|z\.ai|workbuddy|qoder|opencode|aminer|xiaohuanxiong|phanthy|modelscope|doubao|kiro|trae|loomy|kimi|stepfun|githubcopilot|cline\.bot|factory\.ai|open-design\.ai|meta\.ai|amazonaws\.com)/i.test(u)) {
+                if (/(?:api|v1|v2|backend|chat|completions|responses|models|marketing|gift|activity|billing|rewards?|points?|openai|anthropic|z\.ai|workbuddy|qoder|xiaohuanxiong|phanthy|modelscope|doubao|trae|meta\.ai|muse\.ai|amazonaws\.com)/i.test(u)) {
                     urlCount++;
-                    addUnique(out.endpoints, u.slice(0, 180), 35);
+                    addUnique(out.endpoints, u.slice(0, 180), 50);
                 }
             }
             continue;
         }
 
         // 1. User-Agent patterns (explicit User-Agent keys + direct known client UA tokens on any line)
-        const directUaRe = /((?:WorkBuddy|AutoClaw|Trae|Loomy|Qoder|opencode|codex_cli_rs|GeminiCLI|kimi-code-cli|CodeArtsAgent|ZCode|GitHubCopilotChat|Cline|factory-cli|opencode-opendesign-auth|muse-build)\/[A-Za-z0-9._${}-]{1,64}|KiroIDE-[A-Za-z0-9._${}-]{2,64})/g;
+        const directUaRe = /((?:WorkBuddy|Trae|Qoder|codex_cli_rs|ZCode|muse-build)\/[A-Za-z0-9._${}-]{1,64})/g;
         let du;
         while ((du = directUaRe.exec(line)) !== null) {
             addUnique(out.userAgents, du[1], 30);
@@ -260,7 +253,7 @@ function scanTextContent(text, out, fileLabel) {
             let hit;
             while ((hit = m.exec(line)) !== null) {
                 const v = hit[1];
-                if (/\/[0-9${]|mozilla|chrome|electron|codex|opencode|gemini|qoder|workbuddy|autoclaw|raccoon|phanthy|zcode|modelscope|kiro|trae|loomy|kimi|stepcode|copilot|cline|factory|opendesign|muse/i.test(v)) {
+                if (/\/[0-9${]|mozilla|chrome|electron|codex|qoder|workbuddy|raccoon|phanthy|zcode|modelscope|trae|doubao|muse/i.test(v)) {
                     addUnique(out.userAgents, v, 30);
                 }
             }
@@ -269,8 +262,8 @@ function scanTextContent(text, out, fileLabel) {
             }
         }
 
-        // 2. Custom headers (X-*, Cosy-*, Editor-*, Copilot-*, originator, openai-beta, anthropic-version/beta, client-version, etc.)
-        const headerRe = /['"`]((?:x|X)-[A-Za-z0-9-]{2,48}|Cosy-[A-Za-z0-9-]{2,32}|Editor-(?:Plugin-)?Version|Copilot-Integration-Id|originator|openai-(?:beta|organization|project)|anthropic-(?:version|beta)|client-version|app-version|plugin-version|ide-version|sec-ch-ua(?:-[a-z-]+)?)['"`]\s*(?:[:=]\s*(['"`][^'"`\r\n]{1,140}['"`]|[A-Za-z0-9_$.()+\- ]{1,80}))?/g;
+        // 2. Custom headers (X-*, Cosy-*, originator, openai-beta, anthropic-version/beta, client-version, etc.)
+        const headerRe = /['"`]((?:x|X)-[A-Za-z0-9-]{2,48}|Cosy-[A-Za-z0-9-]{2,32}|originator|openai-(?:beta|organization|project)|anthropic-(?:version|beta)|client-version|app-version|plugin-version|ide-version|sec-ch-ua(?:-[a-z-]+)?)['"`]\s*(?:[:=]\s*(['"`][^'"`\r\n]{1,140}['"`]|[A-Za-z0-9_$.()+\- ]{1,80}))?/g;
         let hm;
         while ((hm = headerRe.exec(line)) !== null) {
             const hName = hm[1];
@@ -284,15 +277,20 @@ function scanTextContent(text, out, fileLabel) {
             }
         }
 
-        // 3. API endpoints
+        // 3. API endpoints (absolute URLs + relative activity/marketing/billing/gift paths)
+        const relPathRe = /['"`](\/(?:api\/v1\/(?:marketing|gift|activity|activities|rewards?|points?|credits?|quota|checkin|welfare|campaign|captcha|user|coding|plan)|api\/web\/(?:points|auth|llm|activity)|v2\/billing\/meter|billing\/meter|portal\/activity|activity\/growth)\/[A-Za-z0-9._~\/{}$:?-]{1,120})['"`]/g;
+        let rp;
+        while ((rp = relPathRe.exec(line)) !== null) {
+            addUnique(out.endpoints, rp[1].slice(0, 140), 50);
+        }
         if (line.includes('https://')) {
             const urlRe = /https:\/\/[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}(?:\/[A-Za-z0-9._~:\/?#[\]@!$&'()*+,;=%-]*)?/g;
             let um;
             while ((um = urlRe.exec(line)) !== null) {
                 const u = um[0].replace(/[),.;'"`]+$/, '');
                 if (NOISE_HOST_RE.test(u) || DOCS_URL_RE.test(u)) continue;
-                if (/api|v1|v2|backend|chat|completions|responses|models|cloudcode|generativelanguage|openai|anthropic|z\.ai|workbuddy|qoder|opencode|aminer|xiaohuanxiong|phanthy|modelscope|doubao|kiro|trae|loomy|kimi|stepfun|githubcopilot|cline\.bot|factory\.ai|open-design\.ai|meta\.ai|amazonaws\.com/i.test(u)) {
-                    addUnique(out.endpoints, u.slice(0, 180), 35);
+                if (/api|v1|v2|backend|chat|completions|responses|models|marketing|gift|activity|billing|rewards?|points?|openai|anthropic|z\.ai|workbuddy|qoder|xiaohuanxiong|phanthy|modelscope|doubao|trae|meta\.ai|muse\.ai|amazonaws\.com/i.test(u)) {
+                    addUnique(out.endpoints, u.slice(0, 180), 50);
                 }
             }
         }
@@ -308,7 +306,7 @@ async function scanBinaryStrings(binPath, out, fileLabel) {
     try {
         const st = fs.statSync(binPath);
         if (st.size === 0 || st.size > MAX_BINARY_STRINGS_BYTES) return;
-        const pattern = '(codex_cli_rs/[0-9a-zA-Z._-]+|opencode/[0-9a-zA-Z._-]+|GeminiCLI/[0-9a-zA-Z._/-]+|WorkBuddy/[0-9a-zA-Z._-]+|Qoder/[0-9a-zA-Z._-]+|AutoClaw/[0-9a-zA-Z._-]+|KiroIDE-[0-9a-zA-Z._-]+|Trae/[0-9a-zA-Z._-]+|Loomy/[0-9a-zA-Z._-]+|kimi-code-cli/[0-9a-zA-Z._-]+|muse-build/[0-9a-zA-Z._-]+|Chrome/[0-9]+\\.[0-9]+\\.[0-9]+\\.[0-9]+|Electron/[0-9]+\\.[0-9]+\\.[0-9]+|Bun/[0-9]+\\.[0-9]+\\.[0-9]+|runtime/bun/[0-9]+\\.[0-9]+\\.[0-9]+|ai-sdk/provider-utils/[0-9]+\\.[0-9]+\\.[0-9]+|CLI/[0-9]+\\.[0-9]+\\.[0-9]+|Cosy-[A-Za-z0-9-]{2,32}|x-(codex|goog|client|app|stainless|qoder|opencode|workbuddy|request|loomy|msh|ide|oai|openai|step|tbh|meta-ai|api-version)[a-z0-9-]{0,36}|openai-beta|anthropic-version|anthropic-beta|originator|User-Agent[:= ]+[A-Za-z0-9_./+$;:() -]{4,80}|https://[a-z0-9.-]+\\.[a-z]{2,}/[A-Za-z0-9._~:/?#@!$&()*+,;=%-]{1,100})';
+        const pattern = '(codex_cli_rs/[0-9a-zA-Z._-]+|WorkBuddy/[0-9a-zA-Z._-]+|Qoder/[0-9a-zA-Z._-]+|Trae/[0-9a-zA-Z._-]+|ZCode/[0-9a-zA-Z._-]+|muse-build/[0-9a-zA-Z._-]+|Chrome/[0-9]+\\.[0-9]+\\.[0-9]+\\.[0-9]+|Electron/[0-9]+\\.[0-9]+\\.[0-9]+|CLI/[0-9]+\\.[0-9]+\\.[0-9]+|Cosy-[A-Za-z0-9-]{2,32}|x-(codex|client|app|stainless|qoder|workbuddy|request|platform|release-channel|ide|oai|openai|meta-ai|api-version)[a-z0-9-]{0,36}|openai-beta|anthropic-version|anthropic-beta|originator|User-Agent[:= ]+[A-Za-z0-9_./+$;:() -]{4,80}|https://[a-z0-9.-]+\\.[a-z]{2,}/[A-Za-z0-9._~:/?#@!$&()*+,;=%-]{1,100})';
         const { stdout: raw } = await execFileAsync(
             'bash',
             [
@@ -323,16 +321,16 @@ async function scanBinaryStrings(binPath, out, fileLabel) {
         for (const rawLine of raw.split(/\r?\n/)) {
             const line = rawLine.trim();
             if (!line || line.length > 260) continue;
-            if (/^(?:Chrome|Electron|Bun|runtime\/bun|ai-sdk\/provider-utils|CLI)\/[0-9]/i.test(line)) {
+            if (/^(?:Chrome|Electron|CLI)\/[0-9]/i.test(line)) {
                 addUnique(out.runtimeVersions, line.slice(0, 120), 30);
             }
             else if (/^https:\/\//i.test(line)) {
                 const u = line.split(/[\s'"`<>)]/)[0];
-                if (u && !NOISE_HOST_RE.test(u) && /api|v1|v2|backend|chat|completions|responses|models|cloudcode|generativelanguage|openai|anthropic|opencode|qoder|workbuddy|autoclaw|z\.ai|kiro|trae|loomy|kimi|meta\.ai|inference/i.test(u)) {
-                    addUnique(out.endpoints, u.slice(0, 180), 35);
+                if (u && !NOISE_HOST_RE.test(u) && /api|v1|v2|backend|chat|completions|responses|models|marketing|gift|activity|billing|openai|anthropic|qoder|workbuddy|z\.ai|trae|xiaohuanxiong|phanthy|doubao|meta\.ai|muse\.ai|inference/i.test(u)) {
+                    addUnique(out.endpoints, u.slice(0, 180), 50);
                 }
             }
-            else if (/(?:codex_cli_rs|opencode\/|GeminiCLI\/|WorkBuddy\/|Qoder\/|AutoClaw\/|KiroIDE-|Trae\/|Loomy\/|kimi-code-cli\/|muse-build\/|User-Agent)/i.test(line)) {
+            else if (/(?:codex_cli_rs|WorkBuddy\/|Qoder\/|Trae\/|ZCode\/|muse-build\/|User-Agent)/i.test(line)) {
                 addUnique(out.userAgents, line.slice(0, 160), 30);
                 addUnique(out.snippets, `${fileLabel}(bin): ${line.slice(0, 180)}`, 20);
             }
@@ -943,15 +941,15 @@ export function collectExistingDisguise({ rootDir, key, protocolSyncManager } = 
             if (!fs.existsSync(chDir)) continue;
             const jsFiles = fs.readdirSync(chDir).filter((f) => f.endsWith('.js')).slice(0, 10);
             for (const f of jsFiles) {
-                if (sourceSnippets.length >= 45) break;
+                if (sourceSnippets.length >= 65) break;
                 try {
                     const txt = fs.readFileSync(path.join(chDir, f), 'utf8');
                     const lines = txt.split(/\r?\n/);
                     for (let i = 0; i < lines.length; i++) {
-                        if (sourceSnippets.length >= 45) break;
+                        if (sourceSnippets.length >= 65) break;
                         const ln = lines[i].trim();
                         if (!ln || ln.startsWith('//') || ln.length > 260) continue;
-                        if (/User-Agent|user-agent|getDynamicClientVersion|CLIENT_VERSION|originator|Cosy-[A-Za-z-]+|X-[A-Za-z0-9-]+|x-[a-z0-9-]+|anthropic-version|openai-beta|BASE_URL|API_URL|Electron\/|Chrome\/|runtime\/bun/i.test(ln)) {
+                        if (/User-Agent|user-agent|getDynamicClientVersion|CLIENT_VERSION|originator|Cosy-[A-Za-z-]+|X-[A-Za-z0-9-]+|x-[a-z0-9-]+|anthropic-version|openai-beta|BASE_URL|API_URL|Electron\/|Chrome\/|\/api\/v1\/(?:marketing|gift|activity|activities|rewards?|quota|checkin|captcha)|\/v2\/billing\/meter|\/billing\/meter|\/api\/web\/points/i.test(ln)) {
                             sourceSnippets.push(`${dirName}/${f}:${i + 1}: ${ln.slice(0, 200)}`);
                         }
                     }
@@ -1080,7 +1078,7 @@ export async function analyzeAndPlanDisguiseUpgrade({
         '3. Use `{{version}}` placeholder in User-Agent or header values where the version string is interpolated (e.g. `codex_cli_rs/{{version}}` or `opencode/{{version}}`).',
         '4. If the existing adapter already dynamically injects the version and the header/runtime schema is unchanged, leave recommendedOverride.userAgent as "" and headers as {} (version bump only). If the new release changed the User-Agent template, Chrome/Electron/Bun/CLI/VSCode runtime version, added/updated/removed a non-auth client header, renamed a same-origin API path, or added a required non-secret query param / scalar JSON body default, populate recommendedOverride.userAgent / headers / removeHeaders / runtimeVersions (keys: chrome, electron, bun, cli, vscode, version_code) / pathRewrites ([{"from":"/old","to":"/new"}]) / queryParams / bodyDefaults.',
         '5. ONLY put fields that ACTUALLY CHANGED into `changes`. Do NOT include unchanged checklist rows (if User-Agent, Header, Runtime, Endpoint, or Schema did not change, OMIT them from `changes`!).',
-        '6. Installer/updater CDN download domains (e.g. cdn-*.releases, latest.yml) and third-party multi-provider lists are NOT breaking API endpoint changes. Only emit `field: "Endpoint"` with `"impact": "breaking"` when the channel\'s own inference/auth/activity API host or path actually changed or broke compatibility. When a same-origin API path changed cleanly, provide exact `pathRewrites` in `recommendedOverride` so it can be canary-verified and auto-rolled-back if needed.',
+        '6. Installer/updater CDN download domains (e.g. cdn-*.releases, latest.yml) and third-party multi-provider lists are NOT breaking API endpoint changes. Only emit `field: "Endpoint"` with `"impact": "breaking"` when the channel\'s own inference, auth, billing/quota, or activity/marketing/gift-claim API host, path, or required header (e.g. X-Platform, /api/v1/marketing/*, /v2/billing/meter/*) actually changed or broke compatibility. When a same-origin API path changed cleanly, provide exact `pathRewrites` in `recommendedOverride` so it can be canary-verified and auto-rolled-back if needed.',
         'Report protocol kernel/framing, encryption/signature and authentication changes as Protocol, Crypto and Auth respectively, never as path-only migrations. Do not include credentials, keys or signing details. For path-only changes use literal paths in before and after.',
         '7. Pay attention to `historicalExperience` if provided: avoid repeating overrides that previously caused rollbacks.',
         '8. Output ONLY one valid JSON object (no markdown prose outside JSON), with Simplified Chinese text in summary/reason/notes:',
@@ -1105,7 +1103,7 @@ export async function analyzeAndPlanDisguiseUpgrade({
             runtimeVersions: extracted.runtimeVersions.slice(0, 20),
             userAgents: extracted.userAgents.slice(0, 20),
             headers: extracted.headers.slice(0, 30),
-            endpoints: extracted.endpoints.slice(0, 20),
+            endpoints: extracted.endpoints.slice(0, 35),
             snippets: extracted.snippets.slice(0, 16),
             extractError: extracted.extractError || null,
         },

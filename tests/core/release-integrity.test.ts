@@ -88,16 +88,16 @@ function releases() {
 }
 it('restores an older release independently after restart without exposing its restore point', () => {
   const { deploy, create, ps } = releases();
-  ps.upsertClientProtocol({ key: 'raccoon', version: '1.3.7', notes: 'old' });
+  ps.upsertClientProtocol({ key: 'raccoon', version: '1.3.10', notes: 'old' });
   deploy('raccoon', '1.3.99');
   deploy('qoder', '1.2.99');
   const pw = create();
   expect(pw.getStatus().state.releases[1]).not.toHaveProperty('restorePoint');
   expect(pw.rollbackCanary('raccoon', '1.3.99').rolledBack).toBe(true);
-  expect(getDynamicClientVersion('raccoon')).toBe('1.3.7');
+  expect(getDynamicClientVersion('raccoon')).toBe('1.3.10');
   expect(getDynamicClientVersion('qoder')).toBe('1.2.99');
   expect(create().rollbackCanary('qoder', '1.2.99').rolledBack).toBe(true);
-  expect(getDynamicClientVersion('raccoon')).toBe('1.3.7');
+  expect(getDynamicClientVersion('raccoon')).toBe('1.3.10');
   expect(create().rollbackCanary('qoder', '1.2.99').rolledBack).toBe(false);
 });
 it('refuses stale restores after same-version manual changes', () => {

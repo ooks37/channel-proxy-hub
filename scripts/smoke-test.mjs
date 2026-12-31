@@ -43,7 +43,7 @@ test('App boots cleanly: health, metrics, slim logs, lazy log detail, SSE ticket
         assert.equal(h.statusCode, 200);
         const hJson = h.json();
         assert.equal(hJson.ok, true);
-        assert.equal(hJson.channels, 41);
+        assert.equal(hJson.channels, 17);
         assert.equal(hJson.ready, true);
         assert.equal((await app.inject('/ready')).statusCode, 200);
         assert.equal((await app.inject('/assets/not-a-real-module.js')).statusCode, 404);
@@ -57,22 +57,21 @@ test('App boots cleanly: health, metrics, slim logs, lazy log detail, SSE ticket
         // Prometheus metrics accessible from local inject without proxy headers
         const m = await app.inject({ method: 'GET', url: '/metrics' });
         assert.equal(m.statusCode, 200);
-        assert.match(m.body, /cph_channel_accounts_total\{channel="autoclaw-cn"\}/);
+        assert.match(m.body, /cph_channel_accounts_total\{channel="workbuddy-cn"\}/);
 
         // Overview slimmed logs & supportsAutoRefresh badge
         const ov = await app.inject({ method: 'GET', url: '/api/global/overview' });
         assert.equal(ov.statusCode, 200);
         const ovJson = ov.json();
         assert.ok(Array.isArray(ovJson.channels));
-        assert.equal(ovJson.channels.length, 41);
-        assert.ok(ovJson.channels.some((c) => c.channelId === 'codearts'));
-        assert.ok(ovJson.channels.some((c) => c.channelId === 'kiro'));
+        assert.equal(ovJson.channels.length, 17);
+        assert.ok(ovJson.channels.some((c) => c.channelId === 'workbuddy-cn'));
+        assert.ok(ovJson.channels.some((c) => c.channelId === 'raccoon'));
         assert.ok(ovJson.channels.some((c) => c.channelId === 'aws-quick'));
         assert.ok(ovJson.channels.some((c) => c.channelId === 'phanthy-work'));
-        assert.ok(ovJson.channels.some((c) => c.channelId === 'bohrium'));
         assert.ok(ovJson.channels.some((c) => c.channelId === 'codex'));
-        assert.ok(ovJson.channels.some((c) => c.channelId === 'gemini'));
-        assert.ok(ovJson.channels.some((c) => c.channelId === 'antigravity'));
+        assert.ok(ovJson.channels.some((c) => c.channelId === 'muse'));
+        assert.ok(ovJson.channels.some((c) => c.channelId === 'muse-ai'));
         assert.ok('supportsAutoRefresh' in ovJson.channels[0]);
         assert.ok(ovJson.serverStatus && typeof ovJson.serverStatus.dbSizeBytes === 'number');
 
@@ -307,7 +306,7 @@ test('Qoder CN & Intl pods: isolation, 1:1 Responses disguise, OAuth/PAT refresh
         assert.equal(cnReq.url, 'https://gateway.qoder.com.cn/qsvr/api/v1/responses?AgentId=agent_common');
         assert.equal(cnReq.upstreamProtocol, 'openai-responses');
         assert.equal(cnReq.headers['Cosy-ClientType'], '13');
-        assert.equal(cnReq.headers['Cosy-Version'], '1.2.6');
+        assert.equal(cnReq.headers['Cosy-Version'], '1.2.9');
         assert.equal(cnReq.headers['X-Qoder-Region'], undefined);
         assert.equal(cnReq.body.model, 'ultimate');
         assert.equal(cnReq.body.stream, true);
@@ -541,15 +540,16 @@ test('Multi-period Overview Analytics: today/yesterday/week/month/monthly12m, da
         assert.equal(bodyAll.periods.yesterday.totalTokens, 2500);
         assert.equal(bodyAll.periods.last7d.requests, 2);
         assert.equal(bodyAll.periods.last7d.totalTokens, 3700);
-        assert.equal(bodyAll.periods.prevMonth.requests, 1);
-        assert.equal(bodyAll.periods.prevMonth.totalTokens, 500);
+        const yestInPrevMonth = d === 1;
+        assert.equal(bodyAll.periods.prevMonth.requests, yestInPrevMonth ? 2 : 1);
+        assert.equal(bodyAll.periods.prevMonth.totalTokens, yestInPrevMonth ? 3000 : 500);
         assert.equal(bodyAll.todayHourly.length, 24);
         assert.equal(bodyAll.weekly12w.length, 12);
         assert.equal(bodyAll.monthly12m.length, 12);
         const prevMonthPt = bodyAll.monthly12m.find((mItem) => mItem.monthKey === prevMonthKey);
         assert.ok(prevMonthPt, 'expected prevMonthKey in monthly12m');
-        assert.equal(prevMonthPt.requests, 1);
-        assert.equal(prevMonthPt.totalTokens, 500);
+        assert.equal(prevMonthPt.requests, yestInPrevMonth ? 2 : 1);
+        assert.equal(prevMonthPt.totalTokens, yestInPrevMonth ? 3000 : 500);
 
         // Today scoping checks: today only sees deepseek Key-Alpha (1200 tokens), excludes yesterday & prev month
         const resToday = await app.inject({ method: 'GET', url: '/api/global/overview?period=today' });
@@ -1022,16 +1022,14 @@ test('parseAnthropicSseStream detects HTTP 200 JSON code/msg business errors (e.
 
 
 test('All channel classifiers treat 5xx/408 as transient, /v1/models hides unusable models, and route save validates catalog', async () => {
-    const { classifyAutoClawError } = await import('../dist/channels/autoclaw-shared/core.js');
     const { classifyWorkBuddyError } = await import('../dist/channels/workbuddy-shared/disguise.js');
     const { createRaccoonChannel } = await import('../dist/channels/raccoon/index.js');
     const { createZCodeCnChannel } = await import('../dist/channels/zcode-cn/index.js');
     const { createModelScopeCnChannel } = await import('../dist/channels/modelscope-cn/index.js');
     const { createTraeChannel } = await import('../dist/channels/trae/index.js');
 
-    assert.equal(classifyAutoClawError(500, { message: 'parse response failed' }), 'transient');
-    assert.equal(classifyAutoClawError(408, {}), 'transient');
     assert.equal(classifyWorkBuddyError(502, {}), 'transient');
+    assert.equal(classifyWorkBuddyError(408, {}), 'transient');
     assert.equal(createRaccoonChannel({}).classifyUpstreamError(500, {}), 'transient');
     assert.equal(createZCodeCnChannel({}).classifyUpstreamError(503, {}), 'transient');
     assert.equal(createModelScopeCnChannel({}).classifyUpstreamError(500, {}), 'transient');
@@ -1101,7 +1099,6 @@ test('All channel classifiers treat 5xx/408 as transient, /v1/models hides unusa
 
 test('Per-model daily quota rate-limiting, auth-only cooldown clearing, single-row failover stats & login fixes', async () => {
     const { parseUpstreamQuotaCooldownMs, msUntilBeijingMidnight } = await import('../dist/core/router/quota-cooldown.js');
-    const { normalizeAutoClawBody } = await import('../dist/channels/autoclaw-shared/core.js');
 
     // 1. Exact reset timestamp & daily free model quota cooldown calculation
     const fakeNow = Date.parse('2026-11-27T10:00:00+08:00');
@@ -1122,22 +1119,18 @@ test('Per-model daily quota rate-limiting, auth-only cooldown clearing, single-r
     assert.equal(acDailyMs, msUntilBeijingMidnight(fakeNow, 10 * 60_000));
     assert.ok(acDailyMs > 13 * 3600_000, 'daily model quota should cool down until Beijing midnight');
 
-    // AutoClaw reasoning_effort normalization prevents upstream 500 on max/xhigh
-    const normBody = normalizeAutoClawBody({ model: 'glm-5.3', messages: [{ role: 'user', content: 'hi' }], reasoning_effort: 'max' }, 'glm-5.3');
-    assert.equal(normBody.reasoning_effort, 'high');
-
-    // 2. E2E failover: AutoClaw 403 (810000) -> cools ONLY glm-5.3 on acc1, fails over to acc2, logs ONLY 1 request row,
-    //    preserves glm-5.3 cooldown across token refresh, keeps glm-5.3-flash on acc1 usable, and enforces AccountLimiter per-model rule!
+    // 2. E2E failover: WorkBuddy CN 429 (6004) -> cools ONLY glm-5.3 on acc1, fails over to acc2, logs ONLY 1 request row,
+    //    preserves glm-5.3 cooldown across token refresh, keeps deepseek-v4.1-flash on acc1 usable, and enforces AccountLimiter per-model rule!
     let upstreamCalls = [];
     const mockTransport = {
         agentFactory: { evictAll() {}, evictAccount() {} },
         async requestStream(account, opts) {
-            upstreamCalls.push({ accName: account.name, url: opts.url, model: opts.body?.model, xModel: opts.headers?.['X-Request-Model'] });
-            if (account.name === 'ac-quota-empty' && opts.headers?.['X-Request-Model'] === 'zaicoding_glm-5.3') {
+            upstreamCalls.push({ accName: account.name, url: opts.url, model: opts.body?.model });
+            if (account.name === 'ac-quota-empty' && opts.body?.model === 'glm-5.3') {
                 return {
-                    status: 403,
+                    status: 429,
                     headers: {},
-                    rawErrorText: JSON.stringify({ code: 810000, message: 'GLM-5.3 免费额度已用完,开通连续包月会员继续使用' }),
+                    rawErrorText: JSON.stringify({ code: 6004, message: 'GLM-5.3 免费额度已用完,开通连续包月会员继续使用' }),
                     stream: (async function* () {})(),
                 };
             }
@@ -1153,9 +1146,9 @@ test('Per-model daily quota rate-limiting, auth-only cooldown clearing, single-r
         },
         async requestJson(account, opts) {
             if (opts.url.includes('/chat/completions')) {
-                if (account.name === 'ac-quota-empty' && opts.headers?.['X-Request-Model'] === 'zaicoding_glm-5.3') {
-                    const raw = JSON.stringify({ code: 810000, message: 'GLM-5.3 免费额度已用完,开通连续包月会员继续使用' });
-                    return { status: 403, headers: {}, data: JSON.parse(raw), rawText: raw };
+                if (account.name === 'ac-quota-empty' && opts.body?.model === 'glm-5.3') {
+                    const raw = JSON.stringify({ code: 6004, message: 'GLM-5.3 免费额度已用完,开通连续包月会员继续使用' });
+                    return { status: 429, headers: {}, data: JSON.parse(raw), rawText: raw };
                 }
                 const okPayload = {
                     id: 'c1',
@@ -1165,8 +1158,8 @@ test('Per-model daily quota rate-limiting, auth-only cooldown clearing, single-r
                 };
                 return { status: 200, headers: {}, data: okPayload, rawText: JSON.stringify(okPayload) };
             }
-            if (opts.url.includes('/userapi/v1/refresh')) {
-                return { status: 200, headers: {}, data: { code: 0, data: { access_token: 'new-jwt-tok', refresh_token: 'new-ref-tok' } }, rawText: '{}' };
+            if (opts.url.includes('/refresh')) {
+                return { status: 200, headers: {}, data: { code: 0, data: { accessToken: 'new-jwt-tok', token: 'new-jwt-tok', refreshToken: 'new-ref-tok', expiresAt: Math.floor(Date.now() / 1000) + 86400 } }, rawText: '{}' };
             }
             if (opts.url.includes('/oauth/cli/init')) {
                 return {
@@ -1197,15 +1190,17 @@ test('Per-model daily quota rate-limiting, auth-only cooldown clearing, single-r
         const csp = String(htmlRes.headers['content-security-policy'] || '');
         assert.match(csp, /https:\/\/\*\.alicdn\.com/, 'CSP must allow Aliyun Captcha SDK');
 
+        await app.inject({ method: 'POST', url: '/api/channels/workbuddy-cn/models', payload: { modelId: 'glm-5.3', upstreamId: 'glm-5.3', displayName: 'GLM-5.3', enabled: true } });
+        await app.inject({ method: 'POST', url: '/api/channels/workbuddy-cn/models', payload: { modelId: 'glm-5.3-flash', upstreamId: 'glm-5.3-flash', displayName: 'GLM-5.3-Flash', enabled: true } });
         const a1 = (await app.inject({
             method: 'POST',
-            url: '/api/channels/autoclaw-cn/accounts',
-            payload: { name: 'ac-quota-empty', enabled: true, priority: 1, credentials: { accessToken: 'tok1', refreshToken: 'ref1', userId: 'u-same-1' } },
+            url: '/api/channels/workbuddy-cn/accounts',
+            payload: { name: 'ac-quota-empty', enabled: true, priority: 1, credentials: { accessToken: 'tok1', refreshToken: 'ref1', uid: 'u-same-1' } },
         })).json().account;
         const a2 = (await app.inject({
             method: 'POST',
-            url: '/api/channels/autoclaw-cn/accounts',
-            payload: { name: 'ac-healthy', enabled: true, priority: 2, credentials: { accessToken: 'tok2', refreshToken: 'ref2', userId: 'u-2' } },
+            url: '/api/channels/workbuddy-cn/accounts',
+            payload: { name: 'ac-healthy', enabled: true, priority: 2, credentials: { accessToken: 'tok2', refreshToken: 'ref2', uid: 'u-2' } },
         })).json().account;
 
         await app.inject({
@@ -1215,7 +1210,7 @@ test('Per-model daily quota rate-limiting, auth-only cooldown clearing, single-r
                 unifiedModel: 'glm-5.3',
                 enabled: true,
                 strategy: 'channel-then-expiry',
-                targets: [{ channelId: 'autoclaw-cn', upstreamModel: 'zaicoding_glm-5.3', priority: 1, enabled: true }],
+                targets: [{ channelId: 'workbuddy-cn', upstreamModel: 'glm-5.3', priority: 1, enabled: true }],
             },
         });
         await app.inject({
@@ -1225,11 +1220,11 @@ test('Per-model daily quota rate-limiting, auth-only cooldown clearing, single-r
                 unifiedModel: 'glm-5.3-flash',
                 enabled: true,
                 strategy: 'channel-then-expiry',
-                targets: [{ channelId: 'autoclaw-cn', upstreamModel: 'zai_glm-5.3-flash', priority: 1, enabled: true }],
+                targets: [{ channelId: 'workbuddy-cn', upstreamModel: 'glm-5.3-flash', priority: 1, enabled: true }],
             },
         });
 
-        // Request 1 to glm-5.3: hits ac-quota-empty (403 810000) -> fails over to ac-healthy (200)
+        // Request 1 to glm-5.3: hits ac-quota-empty (429) -> fails over to ac-healthy (200)
         const chat1 = await app.inject({
             method: 'POST',
             url: '/v1/chat/completions',
@@ -1240,7 +1235,7 @@ test('Per-model daily quota rate-limiting, auth-only cooldown clearing, single-r
         assert.equal(chat1.json().choices[0].message.content, 'ok-from-ac-healthy');
         assert.equal(chat1.headers['x-cph-attempts'], '2');
 
-        // Verify ONLY 1 log row was recorded (no double-counting intermediate 403 retry!) and prompt-caching header was NOT corrupted by pt- redactor
+        // Verify ONLY 1 log row was recorded (no double-counting intermediate retry!) and prompt-caching header was NOT corrupted by pt- redactor
         const ov1 = (await app.inject({ method: 'GET', url: '/api/global/overview?period=today' })).json();
         assert.equal(ov1.recentLogsTotal, 1, 'failover request must produce exactly 1 log row');
         assert.equal(ov1.recentLogs[0].attempts_count, 2);
@@ -1249,11 +1244,11 @@ test('Per-model daily quota rate-limiting, auth-only cooldown clearing, single-r
         const logDetail = (await app.inject({ method: 'GET', url: `/api/logs/${ov1.recentLogs[0].id}` })).json().log;
         assert.match(String(logDetail.debug_req_json || ''), /prompt-caching-2024-07-31/, 'pt- redactor must not corrupt prompt-caching');
 
-        // Refreshing JWT on a1 must NOT wipe its per-model daily quota cooldown on zaicoding_glm-5.3!
-        const refRes = await app.inject({ method: 'POST', url: `/api/channels/autoclaw-cn/accounts/${a1.id}/refresh-token`, payload: {} });
+        // Refreshing JWT on a1 must NOT wipe its per-model daily quota cooldown on glm-5.3!
+        const refRes = await app.inject({ method: 'POST', url: `/api/channels/workbuddy-cn/accounts/${a1.id}/refresh-token`, payload: {} });
         assert.equal(refRes.statusCode, 200);
         const ovAfterRef = (await app.inject({ method: 'GET', url: '/api/global/overview' })).json();
-        const activeCd = ovAfterRef.activeCooldowns.find((c) => c.accountId === a1.id && c.model === 'zaicoding_glm-5.3');
+        const activeCd = ovAfterRef.activeCooldowns.find((c) => c.accountId === a1.id && c.model === 'glm-5.3');
         assert.ok(activeCd && activeCd.remainingSec > 60, 'per-model daily quota cooldown must survive token refresh');
 
         // Meanwhile, glm-5.3-flash on a1 (higher priority=1) MUST still be 100% usable!
@@ -1274,7 +1269,7 @@ test('Per-model daily quota rate-limiting, auth-only cooldown clearing, single-r
                     name: 'GLM-5.3 日请求限额',
                     enabled: true,
                     scope: 'account',
-                    channelId: 'autoclaw-cn',
+                    channelId: 'workbuddy-cn',
                     accountId: a2.id,
                     model: 'glm-5.3',
                     maxDailyRequests: 1,
@@ -1293,7 +1288,7 @@ test('Per-model daily quota rate-limiting, auth-only cooldown clearing, single-r
         });
         assert.equal(blockedGlm.statusCode, 429, 'glm-5.3 should be rate-limited once both accounts hit per-model daily quota');
 
-        // ZCode CLI login preserves official callback URL & Account re-login deduplicates by userId
+        // ZCode CLI login preserves official callback URL & Account re-login deduplicates by uid
         const zcLogin = await app.inject({
             method: 'POST',
             url: '/api/channels/zcode-cn/login/start',
@@ -1304,11 +1299,11 @@ test('Per-model daily quota rate-limiting, auth-only cooldown clearing, single-r
 
         const reloginRes = await app.inject({
             method: 'POST',
-            url: '/api/channels/autoclaw-cn/login/start',
-            payload: { mode: 'token', proxyMode: 'direct', accessToken: `eyJhbGciOiJIUzI1NiJ9.${Buffer.from(JSON.stringify({ user_id: 'u-same-1' })).toString('base64url')}.sig` },
+            url: '/api/channels/workbuddy-cn/login/start',
+            payload: { mode: 'token', proxyMode: 'direct', accessToken: `eyJhbGciOiJIUzI1NiJ9.${Buffer.from(JSON.stringify({ uid: 'u-same-1' })).toString('base64url')}.sig` },
         });
         assert.equal(reloginRes.statusCode, 200);
-        assert.equal(reloginRes.json().account.id, a1.id, 're-logging in existing userId must update existing account instead of creating duplicate');
+        assert.equal(reloginRes.json().account.id, a1.id, 're-logging in existing uid must update existing account instead of creating duplicate');
     } finally {
         await app.close();
     }
@@ -1429,7 +1424,7 @@ test('Protocol passthrough, SSE parallel tool/usage parity, multipart image edit
     const app = await buildApp({ dbPath: ':memory:', disableScheduler: true });
     try {
         // Channel metadata & stats
-        const acMeta = (await app.inject({ method: 'GET', url: '/api/channels/autoclaw-cn' })).json();
+        const acMeta = (await app.inject({ method: 'GET', url: '/api/channels/workbuddy-cn' })).json();
         assert.equal(acMeta.stats.supportsAutoRefresh, true);
         const cuMeta = (await app.inject({ method: 'GET', url: '/api/channels/custom-api' })).json();
         assert.equal(cuMeta.stats.supportsAutoRefresh, false);
@@ -1729,25 +1724,6 @@ test('Deep Audit Round 2 Regressions: encoded /api auth bypass, /api/metrics tok
         assert.equal(createModelScopeChannel(null, 'cn').classifyUpstreamError(400, { message: 'daily summary format invalid' }), 'fatal');
         assert.equal(createModelScopeChannel(null, 'cn').classifyUpstreamError(429, { message: 'daily limit exceeded' }), 'quota_limited');
 
-        // AutoClaw CN refresh falls back to /userapi/v1/agent-refresh when /userapi/v1/refresh returns 401
-        const { createAutoClawChannel } = await import('../dist/channels/autoclaw-shared/core.js');
-        const seenRefreshPaths = [];
-        const acPod = createAutoClawChannel({
-            async requestJson(_acc, opts) {
-                seenRefreshPaths.push(new URL(opts.url).pathname);
-                if (opts.url.endsWith('/userapi/v1/refresh')) {
-                    return { status: 401, data: { code: 410000, message: 'unauthorized' } };
-                }
-                return { status: 200, data: { code: 0, data: { access_token: 'new-ac-tok', refresh_token: 'new-ac-rt' } } };
-            },
-        }, 'cn');
-        const acRefreshed = await acPod.refreshCredentials({
-            id: 'ac-1',
-            credentials: { accessToken: 'old-tok', refreshToken: 'old-rt' },
-        });
-        assert.deepEqual(seenRefreshPaths, ['/userapi/v1/refresh', '/userapi/v1/agent-refresh']);
-        assert.equal(acRefreshed?.credentials?.accessToken, 'new-ac-tok');
-
         // PromptSanitizer omits invalidated Anthropic thinking block instead of stripping only signature
         const { PromptSanitizer } = await import('../dist/core/disguise/prompt-sanitizer.js');
         const psDb = createDatabase(':memory:');
@@ -1861,422 +1837,6 @@ test('Deep Audit Round 2 Regressions: encoded /api auth bypass, /api/metrics tok
         await app.close();
         if (prevAdminPwd === undefined) delete process.env.ADMIN_PASSWORD; else process.env.ADMIN_PASSWORD = prevAdminPwd;
         if (prevMetricsTok === undefined) delete process.env.METRICS_TOKEN; else process.env.METRICS_TOKEN = prevMetricsTok;
-        if (prevAllowLocal === undefined) delete process.env.ALLOW_LOCAL_UPSTREAM; else process.env.ALLOW_LOCAL_UPSTREAM = prevAllowLocal;
-        if (prevVitest === undefined) delete process.env.VITEST; else process.env.VITEST = prevVitest;
-    }
-});
-
-test('Huawei MaDao (codearts) pod: golden SDK-HMAC-SHA256 vectors, DPoP ES256/PKCE, STS refresh, credits, checkin & E2E gateway', async () => {
-    const {
-        signHuaweiRequest,
-        generateCodeArtsPkcePair,
-        generateCodeArtsDpopKeyPair,
-        signCodeArtsDpopProof,
-        computeJwkThumbprint,
-    } = await import('../dist/channels/codearts/signer.js');
-    const {
-        createCodeArtsChannel,
-        parseCodeArtsSessionInput,
-        classifyCodeArtsUpstreamError,
-        getCodeArtsCooldownMs,
-    } = await import('../dist/channels/codearts/index.js');
-    const { shouldProactivelyRefreshAccount } = await import('../dist/core/scheduler/channel-scheduler.js');
-    const { classifyLegacyAccountChannel } = await import('../dist/core/importer/legacy-importer.js');
-
-    // 1. Golden SDK-HMAC-SHA256 vectors matching @huaweicloud/huaweicloud-sdk-core JS signer
-    const vec1 = signHuaweiRequest({
-        ak: 'HSTAAAAAAAAAAAAAAAAAAA',
-        sk: 'sk-secret-0123456789abcdef',
-        securityToken: 'sts-token-abc123',
-        method: 'POST',
-        url: 'https://snap-access.cn-north-4.myhuaweicloud.com/api/v2/chat/completions',
-        body: '{"model":"glm-5.3-flash","stream":false}',
-        headers: {
-            'Content-Type': 'application/json',
-            'X-Sdk-Date': '20260101T000000Z',
-            maas_type: 'benefit',
-            'model-id': 'glm-5.3-flash',
-            'X-Ot-Function': '  agent-general  ',
-        },
-    });
-    assert.equal(
-        vec1.authorization,
-        'SDK-HMAC-SHA256 Access=HSTAAAAAAAAAAAAAAAAAAA, SignedHeaders=content-type;host;maas_type;model-id;x-ot-function;x-sdk-date;x-security-token, Signature=d74d70f38c5d7e69b73c728740a2c7397a4191737d93f207d1a6f5fce49e99c4'
-    );
-
-    const vec2 = signHuaweiRequest({
-        ak: 'AKID',
-        sk: 'SECRET',
-        method: 'GET',
-        url: 'https://opengw.developer.huaweicloud.com/api/v1/user/tokens/balance?b=2&a=1&a=0',
-        body: '{"ignored":true}',
-        headers: { 'X-Sdk-Date': '20260203T040506Z' },
-    });
-    assert.equal(
-        vec2.authorization,
-        'SDK-HMAC-SHA256 Access=AKID, SignedHeaders=host;x-sdk-date, Signature=0acd5e903f49fd4e91d71aee6188d446d6f76863c5d8f13a4d428c0af017af45'
-    );
-    assert.equal('x-security-token' in vec2.headers, false);
-
-    const vec3 = signHuaweiRequest({
-        ak: 'AKID',
-        sk: 'SECRET',
-        securityToken: 'TOK',
-        method: 'POST',
-        url: 'https://snap-access.cn-north-4.myhuaweicloud.com/api/v2/models/模型 名称/a$b+c?q=a b&z=~-._',
-        body: '{}',
-        headers: {
-            'X-Sdk-Date': '20260304T050607Z',
-            'x-ot-session-id': 'ses_deadbeefdeadbeef',
-        },
-    });
-    assert.equal(
-        vec3.authorization,
-        'SDK-HMAC-SHA256 Access=AKID, SignedHeaders=host;x-ot-session-id;x-sdk-date;x-security-token, Signature=177aeae3dc48dc4b2dec46b1754ee2e1ea3af8d3f76044c33fe74f74df5f7224'
-    );
-
-    const vec4 = signHuaweiRequest({
-        ak: 'AKID',
-        sk: 'SECRET',
-        method: 'PUT',
-        url: 'https://snap-access.cn-north-4.myhuaweicloud.com/v1/ops/claim',
-        body: '',
-        headers: { 'X-Sdk-Date': '20260405T060708Z' },
-    });
-    assert.equal(
-        vec4.authorization,
-        'SDK-HMAC-SHA256 Access=AKID, SignedHeaders=host;x-sdk-date, Signature=1ee2960c0fad87a352395c32d2e4cb4f1fc2755cd92d09822dea0994700f3f79'
-    );
-
-    // 2. PKCE S256 + DPoP ES256 proof cryptographic verification
-    const pkce = generateCodeArtsPkcePair();
-    assert.equal(pkce.codeVerifier.length, 64);
-    assert.equal(pkce.codeChallengeMethod, 'SHA-256');
-    const dpop = generateCodeArtsDpopKeyPair();
-    const proof = signCodeArtsDpopProof(dpop.privateKeyJwk, null, 'POST', 'https://sts.cn-north-4.myhuaweicloud.com/v1/oauth2/tokens');
-    const parts = proof.split('.');
-    assert.equal(parts.length, 3);
-    const hdr = JSON.parse(Buffer.from(parts[0], 'base64url').toString('utf8'));
-    const pay = JSON.parse(Buffer.from(parts[1], 'base64url').toString('utf8'));
-    assert.equal(hdr.alg, 'ES256');
-    assert.equal(hdr.typ, 'dpop+jwt');
-    assert.equal(hdr.jwk.d, undefined, 'DPoP public JWK must never expose private d');
-    assert.equal(pay.htm, 'POST');
-    const nodeCrypto = (await import('node:crypto')).default;
-    const pubKey = nodeCrypto.createPublicKey({ key: hdr.jwk, format: 'jwk' });
-    const sigOk = nodeCrypto.verify(
-        'sha256',
-        Buffer.from(`${parts[0]}.${parts[1]}`),
-        { key: pubKey, dsaEncoding: 'ieee-p1363' },
-        Buffer.from(parts[2], 'base64url')
-    );
-    assert.equal(sigOk, true);
-    assert.equal(computeJwkThumbprint(hdr.jwk), computeJwkThumbprint(dpop.publicKeyJwk));
-
-    // 3. Session JSON parsing + proactive refresh + error classifier + legacy importer
-    const sampleSessionJson = JSON.stringify({
-        account: { id: 'hw-u-1', label: 'hw-dev@example.com' },
-        domainId: 'dom-abc-123',
-        accessKey: 'HSTA_OLD_AK',
-        secretKey: 'OLD_SK_SECRET_VALUE',
-        securitytoken: 'OLD_STS_TOKEN_VALUE',
-        refresh_token: 'rt_huawei_001',
-        expires_at: new Date(Date.now() + 10 * 60_000).toISOString(),
-        loginContext: {
-            pkcePair: { codeVerifier: pkce.codeVerifier },
-            dpopKeyPair: { privateKeyJwk: dpop.privateKeyJwk },
-        },
-    });
-    const parsedSess = parseCodeArtsSessionInput({ sessionJson: sampleSessionJson });
-    assert.equal(parsedSess.credentials.credentialKind, 'sts');
-    assert.equal(parsedSess.credentials.accessKey, 'HSTA_OLD_AK');
-    assert.equal(parsedSess.credentials.secretKey, 'OLD_SK_SECRET_VALUE');
-    assert.equal(parsedSess.credentials.securityToken, 'OLD_STS_TOKEN_VALUE');
-    assert.equal(parsedSess.credentials.refreshToken, 'rt_huawei_001');
-    assert.equal(parsedSess.credentials.codeVerifier, pkce.codeVerifier);
-    assert.ok(parsedSess.credentials.dpopPrivateKeyJwk);
-
-    assert.equal(shouldProactivelyRefreshAccount('codearts', { credentials: parsedSess.credentials }), true);
-    assert.equal(shouldProactivelyRefreshAccount('codearts', { credentials: { ...parsedSess.credentials, expiresAt: Date.now() + 90 * 60_000 } }), false);
-    assert.equal(shouldProactivelyRefreshAccount('codearts', { credentials: { credentialKind: 'aksk', accessKey: 'PERM_AK', secretKey: 'PERM_SK' } }), false);
-
-    assert.equal(classifyCodeArtsUpstreamError(400, { error_code: 'APIG.0301', error_msg: 'Incorrect IAM authentication information' }), 'token_expired');
-    assert.equal(classifyCodeArtsUpstreamError(400, { error_code: 'STS5.1806', error_msg: 'refresh_token has been used' }), 'token_expired');
-    assert.equal(classifyCodeArtsUpstreamError(400, { error_code: 'TM.00001041', error_msg: 'concurrent session limit' }), 'quota_limited');
-    assert.equal(getCodeArtsCooldownMs(400, { error_code: 'TM.00001041' }, {}), 15_000);
-    assert.equal(classifyCodeArtsUpstreamError(400, { error_code: 'InferHub.001001005.400', error_msg: 'temperature out of range' }), 'fatal');
-    assert.equal(classifyCodeArtsUpstreamError(200, { error_code: '4005', error_msg: 'unsupported model' }), 'fatal');
-    assert.equal(classifyLegacyAccountChannel({ provider: 'madao', accessKey: 'AK1', secretKey: 'SK1' }), 'codearts');
-    assert.equal(classifyLegacyAccountChannel({ endpoint: 'https://snap-access.cn-north-4.myhuaweicloud.com' }), 'codearts');
-
-    // 4. Unit tests on pod: prepareChatRequest, refreshCredentials, syncModels, get_balance, daily_checkin
-    const capturedReqs = [];
-    const mockTransport = {
-        async requestJson(_acc, req) {
-            capturedReqs.push(req);
-            if (req.url.includes('/v1/oauth2/tokens')) {
-                assert.ok(req.headers.DPoP, 'refresh must send DPoP proof');
-                assert.match(String(req.body), /grant_type=refresh_token/);
-                return {
-                    status: 200,
-                    headers: {},
-                    data: {
-                        credentials: {
-                            access_key_id: 'HSTA_NEW_AK',
-                            secret_access_key: 'NEW_SK_SECRET',
-                            security_token: 'NEW_STS_TOKEN',
-                            expiration: new Date(Date.now() + 2 * 3600_000).toISOString(),
-                        },
-                        refresh_token: 'rt_huawei_002',
-                    },
-                    rawText: '{}',
-                };
-            }
-            if (req.url.includes('/v1/model/builtin')) {
-                assert.equal(req.headers['agent-type'], 'PromptCenter');
-                assert.match(req.headers.Authorization || '', /^SDK-HMAC-SHA256 Access=/);
-                return {
-                    status: 200,
-                    headers: {},
-                    data: {
-                        count: 2,
-                        builtinModels: [
-                            { model_id: 'glm-5.3', model_name: 'GLM-5.3', enable: true, credit: [{ ratio_display: '0.79x' }] },
-                            { model_id: 'deepseek-v4.1-flash', model_name: 'DeepSeek-V4.1-Flash', enable: true, credit: [{ ratio_display: '0.18x' }] },
-                            { model_id: 'disabled-model', model_name: 'Disabled', enable: false },
-                        ],
-                    },
-                    rawText: '{}',
-                };
-            }
-            if (req.url.includes('/snap-manager/v1/statistics/plugin')) {
-                return {
-                    status: 200,
-                    headers: {},
-                    data: {
-                        package: { status: 'normal', package_name_cn: '华为码道免费版', is_credit_package: true },
-                        end_date: '2026-12-31T23:59:59Z',
-                        metrics: [
-                            { name: 'usageTotalPackageCredit', package_credit_amount: 5000, package_credit_used: 1200, package_credit_remain: 3800, package_credit_expiring_amount: 500 },
-                            { name: 'usageBasicPackageCredit', package_credit_amount: 4000, package_credit_used: 1200, package_credit_remain: 2800 },
-                            { name: 'usageBonusPackageCredit', package_credit_amount: 1000, package_credit_used: 0, package_credit_remain: 1000 },
-                        ],
-                    },
-                    rawText: '{}',
-                };
-            }
-            if (req.url.includes('/v1/ops/delivery')) {
-                return {
-                    status: 200,
-                    headers: {},
-                    data: {
-                        code: 0,
-                        data: {
-                            items: [
-                                { campaignId: 1, title: '每日签到领1000积分', type: 'USER_LOGIN', benefitAmount: 1000, benefitUnit: '积分', status: 'ELIGIBLE', claimable: true, extra: { triggerMode: 'MANUAL_CLAIM' } },
-                                { campaignId: 2, title: '学生认证领4000积分', type: 'STUDENT_CERTIFIED', benefitAmount: 4000, status: 'ENTRY', claimable: true },
-                                { campaignId: 3, title: '推荐码上有礼', type: 'INVITE_USER', benefitAmount: 2000, status: 'ENTRY', claimable: true },
-                            ],
-                        },
-                    },
-                    rawText: '{}',
-                };
-            }
-            if (req.url.includes('/v1/ops/claim')) {
-                const payload = JSON.parse(String(req.body));
-                assert.equal(payload.campaignId, 1, 'must only auto-claim USER_LOGIN, never STUDENT_CERTIFIED or INVITE_USER');
-                assert.ok(payload.idempotentKey);
-                assert.equal(payload.channel, 'IDE');
-                return { status: 200, headers: {}, data: { code: 0, message: 'success' }, rawText: '{}' };
-            }
-            throw new Error(`unexpected mock url: ${req.url}`);
-        },
-        async requestStream() { throw new Error('unused'); },
-    };
-    const pod = createCodeArtsChannel(mockTransport);
-    const fakeAcc = { id: 'ca-unit-1', name: 'hw-dev', credentials: parsedSess.credentials };
-    const prepA = pod.prepareChatRequest(fakeAcc, { model: 'codearts/glm-5.3', upstreamModel: 'glm-5.3', body: { messages: [{ role: 'user', content: 'hi' }] }, stream: false });
-    const prepB = pod.prepareChatRequest(fakeAcc, { model: 'glm-5.3', upstreamModel: 'glm-5.3', body: { messages: [{ role: 'user', content: 'hi2' }] }, stream: true });
-    assert.equal(prepA.forceUpstreamStream, true);
-    assert.equal(prepA.body.stream, true);
-    assert.equal(prepA.headers['model-id'], 'glm-5.3');
-    assert.equal(prepA.headers['model-name'], 'glm-5.3');
-    assert.equal(prepA.headers.maas_type, undefined, 'deprecated maas_type header must not be sent');
-    assert.equal(prepA.headers['x-ot-session-id'], prepB.headers['x-ot-session-id'], 'must reuse stable session ID per credential');
-    assert.match(prepA.headers.Authorization || '', /^SDK-HMAC-SHA256 Access=HSTA_OLD_AK,/);
-
-    const synced = await pod.syncModels(fakeAcc);
-    assert.equal(synced.length, 2);
-    assert.equal(synced[0].modelId, 'glm-5.3');
-    assert.equal(synced[0].capabilities.creditRatio, '0.79x');
-
-    const bal = await pod.executeActivity('get_balance', fakeAcc);
-    assert.equal(bal.success, true);
-    assert.equal(bal.quotaUpdate.remainCredits, 3800);
-    assert.equal(bal.quotaUpdate.total, 5000);
-    assert.equal(bal.quotaUpdate.planName, '华为码道免费版');
-    assert.equal(bal.quotaUpdate.packages.length, 2);
-
-    const chk = await pod.executeActivity('daily_checkin', fakeAcc);
-    assert.equal(chk.success, true);
-    assert.match(chk.rewardSummary, /\+1000/);
-
-    const ref = await pod.refreshCredentials(fakeAcc);
-    assert.equal(ref.credentials.accessKey, 'HSTA_NEW_AK');
-    assert.equal(ref.credentials.refreshToken, 'rt_huawei_002');
-
-    // 5. Full E2E gateway test: wire SDK-HMAC-SHA256 verification + stream-only aggregation + HTTP 200 error_code handling + OAuth start/cancel + secret redaction
-    const prevAllowLocal = process.env.ALLOW_LOCAL_UPSTREAM;
-    const prevVitest = process.env.VITEST;
-    process.env.ALLOW_LOCAL_UPSTREAM = '1';
-    process.env.VITEST = '1';
-    let lastWireCheck = null;
-    let returnBizError = false;
-    const mockSnap = http.createServer((req, res) => {
-        const chunks = [];
-        req.on('data', (c) => chunks.push(c));
-        req.on('end', () => {
-            const rawBody = Buffer.concat(chunks).toString('utf8');
-            const parsedBody = JSON.parse(rawBody || '{}');
-            const urlFull = `http://${req.headers.host}${req.url}`;
-            // Recompute expected signature from wire headers listed in SignedHeaders
-            const authHeader = String(req.headers.authorization || '');
-            const shMatch = authHeader.match(/SignedHeaders=([^,]+)/);
-            const hdrsForCheck = {};
-            for (const hName of (shMatch ? shMatch[1].split(';') : [])) {
-                if (hName === 'host') continue;
-                if (req.headers[hName] !== undefined) hdrsForCheck[hName] = String(req.headers[hName]);
-            }
-            const recomputed = signHuaweiRequest({
-                ak: 'HSTA_E2E_AK',
-                sk: 'E2E_SK_SECRET_999',
-                securityToken: 'E2E_STS_TOKEN_888',
-                method: req.method,
-                url: urlFull,
-                body: rawBody,
-                headers: hdrsForCheck,
-                dateStamp: String(req.headers['x-sdk-date'] || ''),
-            });
-            lastWireCheck = {
-                authMatch: authHeader === recomputed.authorization,
-                modelMatch: req.headers['model-id'] === parsedBody.model,
-                streamFlag: parsedBody.stream,
-            };
-            if (returnBizError) {
-                res.writeHead(200, { 'Content-Type': 'application/json' });
-                res.end(JSON.stringify({ error_code: 'InferHub.001001005.400', error_msg: 'temperature should be between 0 and 2' }));
-                return;
-            }
-            res.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8' });
-            res.write(`data: ${JSON.stringify({ id: 'chatcmpl-ca1', object: 'chat.completion.chunk', choices: [{ index: 0, delta: { role: 'assistant', content: 'Hello from MaDao!' }, finish_reason: null }] })}\n\n`);
-            res.write(`data: ${JSON.stringify({ id: 'chatcmpl-ca1', object: 'chat.completion.chunk', choices: [{ index: 0, delta: {}, finish_reason: 'stop' }], usage: { prompt_tokens: 12, completion_tokens: 5, total_tokens: 17 } })}\n\n`);
-            res.write('data: [DONE]\n\n');
-            res.end();
-        });
-    });
-    await new Promise((r) => mockSnap.listen(0, '127.0.0.1', r));
-    const snapPort = mockSnap.address().port;
-    const app = await buildApp({ dbPath: ':memory:', disableScheduler: true });
-    try {
-        // Add account via sessionJson & verify strict redaction in toPublicAccount
-        const e2eSessionJson = JSON.stringify({
-            account: { id: 'hw-e2e-1', label: 'madao-e2e' },
-            domainId: 'dom-e2e',
-            accessKey: 'HSTA_E2E_AK',
-            secretKey: 'E2E_SK_SECRET_999',
-            securitytoken: 'E2E_STS_TOKEN_888',
-            refresh_token: 'rt_e2e_secret',
-            endpoint: `http://127.0.0.1:${snapPort}`,
-            loginContext: {
-                pkcePair: { codeVerifier: pkce.codeVerifier },
-                dpopKeyPair: { privateKeyJwk: dpop.privateKeyJwk },
-            },
-        });
-        const addRes = await app.inject({
-            method: 'POST',
-            url: '/api/channels/codearts/accounts',
-            payload: { name: 'madao-e2e', proxyMode: 'direct', credentials: { sessionJson: e2eSessionJson } },
-        });
-        assert.equal(addRes.statusCode, 200);
-        const pubAcc = addRes.json().account;
-        assert.ok(pubAcc.credentialsSummary.secretKey && !pubAcc.credentialsSummary.secretKey.includes('E2E_SK_SECRET_999'));
-        assert.ok(pubAcc.credentialsSummary.dpopPrivateKeyJwk && !pubAcc.credentialsSummary.dpopPrivateKeyJwk.includes(dpop.privateKeyJwk.d));
-        assert.ok(pubAcc.credentialsSummary.codeVerifier && !pubAcc.credentialsSummary.codeVerifier.includes(pkce.codeVerifier));
-
-        const keyVal = (await app.inject({ method: 'POST', url: '/api/keys', payload: { name: 'ca-k', enabled: true } })).json().key.keyValue;
-        // Non-streaming client request -> forced upstream SSE + wire HMAC check + clean JSON aggregation
-        const chatRes = await app.inject({
-            method: 'POST',
-            url: '/codearts/v1/chat/completions',
-            headers: { authorization: `Bearer ${keyVal}` },
-            payload: { model: 'glm-5.3', stream: false, messages: [{ role: 'user', content: 'hi' }] },
-        });
-        assert.equal(chatRes.statusCode, 200);
-        assert.equal(chatRes.json().choices[0].message.content, 'Hello from MaDao!');
-        assert.equal(lastWireCheck.authMatch, true, 'wire SDK-HMAC-SHA256 signature must match exact serialized body');
-        assert.equal(lastWireCheck.modelMatch, true, 'model-id header must equal body.model');
-        assert.equal(lastWireCheck.streamFlag, true, 'must force stream:true upstream for glm-5.3');
-
-        // HTTP 200 Huawei business error_code -> First-Chunk Gate translates to 400 (never 200!)
-        returnBizError = true;
-        const errRes = await app.inject({
-            method: 'POST',
-            url: '/codearts/v1/chat/completions',
-            headers: { authorization: `Bearer ${keyVal}` },
-            payload: { model: 'glm-5.3', stream: false, temperature: 99, messages: [{ role: 'user', content: 'hi' }] },
-        });
-        assert.equal(errRes.statusCode, 400);
-
-        // OAuth login start + cancel lifecycle (closes loopback server cleanly)
-        const loginStart = await app.inject({
-            method: 'POST',
-            url: '/api/channels/codearts/login/start',
-            payload: { mode: 'paste_callback', proxyMode: 'direct', useCloudBrowser: false },
-        });
-        assert.equal(loginStart.statusCode, 200);
-        const lJson = loginStart.json();
-        assert.equal(lJson.status, 'pending');
-        assert.match(lJson.authUrl, /^https:\/\/codearts\.huaweicloud\.com\/portal\/authorize\?/);
-        assert.match(lJson.authUrl, /client_id=codearts-agent/);
-        assert.match(lJson.authUrl, /code_challenge_method=SHA-256/);
-        const cancelRes = await app.inject({
-            method: 'POST',
-            url: `/api/channels/codearts/login/cancel/${lJson.loginId}`,
-            payload: {},
-        });
-        assert.equal(cancelRes.statusCode, 200);
-
-        // 6. Per-account & per-channel renewal annotations across all 14 channels
-        const { evaluateAccountRenewal } = await import('../dist/db/repos/account-repo.js');
-        assert.equal(evaluateAccountRenewal({ channelId: 'workbuddy-cn', credentials: { accessToken: 'a', refreshToken: 'r' } }).renewable, true);
-        assert.equal(evaluateAccountRenewal({ channelId: 'workbuddy-cn', credentials: { accessToken: 'a' } }).status, 'missing_material');
-        assert.equal(evaluateAccountRenewal({ channelId: 'qoder-cn', credentials: { accessToken: 'pt-123' } }).renewable, true);
-        assert.equal(evaluateAccountRenewal({ channelId: 'qoder-intl', credentials: { accessToken: 'plain-tok' } }).status, 'missing_material');
-        assert.equal(evaluateAccountRenewal({ channelId: 'codearts', credentials: parsedSess.credentials }).renewable, true);
-        assert.equal(evaluateAccountRenewal({ channelId: 'codearts', credentials: { credentialKind: 'aksk', accessKey: 'AK', secretKey: 'SK' } }).status, 'permanent');
-        assert.equal(evaluateAccountRenewal({ channelId: 'codearts', credentials: { credentialKind: 'sts', accessKey: 'AK', secretKey: 'SK', securityToken: 'ST' } }).status, 'missing_material');
-        assert.equal(evaluateAccountRenewal({ channelId: 'zcode-cn', credentials: { apiKey: 'k.s' } }).status, 'permanent');
-        assert.equal(evaluateAccountRenewal({ channelId: 'zcode-cn', credentials: { jwt: 'a.b.c' } }).status, 'manual');
-        assert.equal(evaluateAccountRenewal({ channelId: 'modelscope-cn', credentials: { accessToken: 'ms-123' } }).status, 'permanent');
-        assert.equal(evaluateAccountRenewal({ channelId: 'modelscope-cn', credentials: { accessToken: 'cookie-val' } }).status, 'manual');
-        assert.equal(evaluateAccountRenewal({ channelId: 'custom-api', credentials: { apiKey: 'sk-1' } }).status, 'permanent');
-
-        // Verify live API payloads carry `renewal` on accounts and `renewableAccountCount` on channels
-        assert.equal(pubAcc.renewal?.renewable, true);
-        assert.equal(pubAcc.renewal?.badge, '可续期·DPoP');
-        const chsRes = await app.inject({ method: 'GET', url: '/api/channels' });
-        const caCh = chsRes.json().channels.find((c) => c.meta.id === 'codearts');
-        assert.equal(caCh.stats.supportsAutoRefresh, true);
-        assert.equal(caCh.stats.renewableAccountCount, 1);
-        const ovRes = await app.inject({ method: 'GET', url: '/api/global/overview' });
-        const ovData = ovRes.json();
-        const ovCaCh = ovData.channels.find((c) => c.channelId === 'codearts');
-        assert.equal(ovCaCh.renewableAccountCount, 1);
-        const ovCaAcc = ovData.byAccount.find((a) => a.accountId === pubAcc.id);
-        assert.equal(ovCaAcc?.renewal?.renewable, true);
-    } finally {
-        await app.close();
-        mockSnap.close();
         if (prevAllowLocal === undefined) delete process.env.ALLOW_LOCAL_UPSTREAM; else process.env.ALLOW_LOCAL_UPSTREAM = prevAllowLocal;
         if (prevVitest === undefined) delete process.env.VITEST; else process.env.VITEST = prevVitest;
     }
@@ -2408,271 +1968,6 @@ test('Cloud browser pacing/dedup, SSE reconnect hygiene & Trae loopback/callback
     assert.ok(mainJs.includes('_sseTimer&&(clearTimeout(_sseTimer)'), 'Qt() must cancel pending SSE reconnect timer');
     assert.ok(mainJs.includes('function Yt(st){if(!J)return;'), 'pointermove must ignore non-drag hover events');
 });
-
-test('AutoClaw Intl: telemetry blocklist, loopback auto-callback, +/space state normalization & input parsing', async () => {
-    const net = await import('node:net');
-    const { isBlockedBrowserTelemetryHost, startBrowserProxyBridge } = await import('../dist/core/auth/browser-proxy-bridge.js');
-    const {
-        isAutoClawCallbackUrl,
-        extractAutoClawOauthState,
-        parseAutoClawCallbackInput,
-        RemoteLoginManager,
-    } = await import('../dist/core/auth/remote-login-manager.js');
-    const { AUTOCLAW_CALLBACK_PORTS, describeAutoClawUpstreamCode } = await import('../dist/channels/autoclaw-shared/core.js');
-
-    // 1. Telemetry blocklist blocks Chromium phone-home but NEVER blocks OAuth/login hosts
-    for (const blocked of [
-        'clients2.google.com',
-        'CLIENTS4.GOOGLE.COM.',
-        'update.googleapis.com',
-        'safebrowsing.googleapis.com',
-        'edgedl.me.gvt1.com',
-        'mtalk.google.com',
-        'dns.google',
-    ]) {
-        assert.equal(isBlockedBrowserTelemetryHost(blocked), true, `expected ${blocked} to be blocked`);
-    }
-    for (const tracker of [
-        'www.googletagmanager.com',
-        'www.google-analytics.com',
-        'stats.g.doubleclick.net',
-        'beacons.gcp.gvt2.com',
-    ]) {
-        assert.equal(isBlockedBrowserTelemetryHost(tracker, { allowGoogleOAuth: true }), true, `expected tracker ${tracker} to always be blocked`);
-    }
-    for (const gaiaHost of ['accounts.google.com', 'oauth2.googleapis.com', 'apis.google.com']) {
-        assert.equal(isBlockedBrowserTelemetryHost(gaiaHost), true, `expected ${gaiaHost} to be blocked for non-Google OAuth`);
-        assert.equal(isBlockedBrowserTelemetryHost(gaiaHost, { allowGoogleOAuth: true }), false, `expected ${gaiaHost} to be allowed when allowGoogleOAuth=true`);
-    }
-    for (const allowed of [
-        'www.gstatic.com',
-        'chat.z.ai',
-        'z-cdn.chatglm.cn',
-        'autoglm-api.autoglm.ai',
-    ]) {
-        assert.equal(isBlockedBrowserTelemetryHost(allowed), false, `expected ${allowed} to stay allowed`);
-    }
-
-    // 2. Proxy bridge drops Chromium telemetry locally without touching upstream proxy
-    const bridge = await startBrowserProxyBridge({
-        id: 'px-test',
-        url: 'socks5://8.8.8.8:3333',
-        protocol: 'socks5',
-        host: '8.8.8.8',
-        port: 3333,
-    });
-    try {
-        const httpResp = await new Promise((resolve, reject) => {
-            const req = http.request({
-                host: '127.0.0.1',
-                port: bridge.port,
-                method: 'GET',
-                path: 'http://clients2.google.com/time/1/current',
-                headers: { Host: 'clients2.google.com' },
-            }, (res) => {
-                res.resume();
-                resolve(res.statusCode);
-            });
-            req.on('error', reject);
-            req.end();
-        });
-        assert.equal(httpResp, 204, 'HTTP telemetry must be short-circuited with 204');
-
-        const connectLine = await new Promise((resolve, reject) => {
-            const sock = net.connect(bridge.port, '127.0.0.1', () => {
-                sock.write('CONNECT update.googleapis.com:443 HTTP/1.1\r\nHost: update.googleapis.com:443\r\n\r\n');
-            });
-            let data = '';
-            sock.on('data', (c) => { data += c.toString('latin1'); });
-            sock.on('end', () => resolve(data.split('\r\n')[0] || ''));
-            sock.on('error', reject);
-        });
-        assert.match(connectLine, /^HTTP\/1\.1 403 /, 'CONNECT telemetry must be short-circuited with 403');
-
-        const gaiaLine = await new Promise((resolve, reject) => {
-            const sock = net.connect(bridge.port, '127.0.0.1', () => {
-                sock.write('CONNECT accounts.google.com:443 HTTP/1.1\r\nHost: accounts.google.com:443\r\n\r\n');
-            });
-            let data = '';
-            sock.on('data', (c) => { data += c.toString('latin1'); });
-            sock.on('end', () => resolve(data.split('\r\n')[0] || ''));
-            sock.on('error', reject);
-        });
-        assert.match(gaiaLine, /^HTTP\/1\.1 403 /, 'CONNECT accounts.google.com must be short-circuited on plain socks5 non-Google sessions');
-    } finally {
-        await bridge.close();
-    }
-
-    // 3. Callback URL matcher, nested state extraction, input sanitizer, error code 633009
-    assert.equal(isAutoClawCallbackUrl('http://localhost:18432/auth/callback-zai?code=c1&state=s1'), true);
-    assert.equal(isAutoClawCallbackUrl('http://[::1]:18432/auth/callback-google?error=access_denied'), true);
-    assert.equal(isAutoClawCallbackUrl('http://localhost:18432/auth/callback-zai'), false);
-    assert.equal(
-        extractAutoClawOauthState('https://chat.z.ai/auth?redirect=%2Fauth%2Foauth%2Fauthorize%3Fclient_id%3D1%26state%3Dnested%252Bxyz'),
-        'nested+xyz',
-    );
-    const cleaned = parseAutoClawCallbackInput('回调地址："http://localhost:18432/auth/callback-zai?code=abc&amp;state=st+1"', 18432, 'zai');
-    assert.equal(cleaned.code, 'abc');
-    assert.equal(cleaned.state, 'st 1');
-    assert.equal(cleaned.callbackVendor, 'zai');
-    assert.throws(
-        () => parseAutoClawCallbackInput('https://chat.z.ai/auth/oauth/authorize?client_id=1&state=abc', 18432, 'zai'),
-        /登录中间页/,
-    );
-    assert.throws(
-        () => parseAutoClawCallbackInput('not a url at all', 18432, 'zai'),
-        /回调地址无效/,
-    );
-    assert.match(describeAutoClawUpstreamCode(633009, ''), /Z\.AI/);
-
-    // 4. End-to-end AutoClaw Intl loopback server + chat.z.ai +/space state roundtrip + port release
-    let createdAcc = null;
-    const mockAccountRepo = {
-        listByChannel: () => [],
-        create: (_ch, x) => (createdAcc = { id: 'acc-ac-intl-test', ...x }),
-        update: (_id, x) => ({ id: 'acc-ac-intl-test', ...x }),
-        getById: () => null,
-    };
-    const mockProxyRepo = { getById: () => null };
-    let oauthUrlBody = null;
-    let oauthLoginBody = null;
-    const rawStateWithPlus = 'st_alpha+beta+gamma1234567890';
-    const mockTransport = {
-        requestWithExplicitProxy: async (_mode, _proxy, req) => {
-            if (req.url.includes('/userapi/overseasv1/zai-oauth-url')) {
-                oauthUrlBody = req.body;
-                return {
-                    status: 200,
-                    data: {
-                        code: 0,
-                        data: {
-                            oauth_url: `https://chat.z.ai/auth/oauth/authorize?client_id=ac&state=${encodeURIComponent(rawStateWithPlus)}&redirect_uri=${encodeURIComponent(req.body.navigate_uri)}`,
-                        },
-                    },
-                    rawText: '{}',
-                };
-            }
-            if (req.url.includes('/userapi/overseasv1/zai-oauth-login')) {
-                oauthLoginBody = req.body;
-                return {
-                    status: 200,
-                    data: {
-                        code: 0,
-                        data: {
-                            access_token: 'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ1X2F1dG9jbGF3IiwiZXhwIjoxOTk5OTk5OTk5fQ.sig',
-                            refresh_token: 'rt_ac_123',
-                            user_id: 'u_autoclaw',
-                            user_name: 'ZaiTester',
-                        },
-                    },
-                    rawText: '{}',
-                };
-            }
-            if (req.url.includes('user/info') || req.url.includes('user-info') || req.url.includes('profile')) {
-                return { status: 200, data: { code: 0, data: { user_id: 'u_autoclaw', user_name: 'ZaiTester' } }, rawText: '{}' };
-            }
-            return { status: 404, data: {}, rawText: '' };
-        },
-    };
-    const mgr = new RemoteLoginManager(mockTransport, mockAccountRepo, mockProxyRepo);
-    const started = await mgr.start({
-        channelId: 'autoclaw-intl',
-        mode: 'paste_callback',
-        oauthVendor: 'zai',
-        captchaVerifyParam: 'mock-captcha-token',
-        proxyMode: 'direct',
-        useCloudBrowser: false,
-    });
-    let boundPort = 0;
-    try {
-        assert.ok(oauthUrlBody?.navigate_uri, 'zai-oauth-url must receive navigate_uri');
-        const navUrl = new URL(oauthUrlBody.navigate_uri);
-        boundPort = Number(navUrl.port);
-        assert.ok(AUTOCLAW_CALLBACK_PORTS.includes(boundPort), `bound port ${boundPort} must be in whitelist`);
-
-        // Verify vendor mismatch error before completing
-        await assert.rejects(
-            () => mgr.submitCallback('autoclaw-intl', started.loginId, `http://localhost:${boundPort}/auth/callback-google?code=c1&state=${encodeURIComponent(rawStateWithPlus)}`),
-            /回调渠道不匹配/,
-        );
-
-        // Verify OPTIONS CORS preflight on loopback callback server
-        const preRes = await fetch(`http://127.0.0.1:${boundPort}/auth/callback-zai`, { method: 'OPTIONS' });
-        assert.equal(preRes.status, 204);
-        assert.equal(preRes.headers.get('access-control-allow-origin'), '*');
-
-        // Simulate chat.z.ai unencoded state bug: + turned into space (%20) in redirect query
-        const mangledState = rawStateWithPlus.replace(/\+/g, '%20');
-        const cbRes = await fetch(`http://127.0.0.1:${boundPort}/auth/callback-zai?code=code_999&state=${mangledState}`);
-        assert.equal(cbRes.status, 200);
-        assert.equal(cbRes.headers.get('access-control-allow-origin'), '*');
-
-        for (let i = 0; i < 30; i++) {
-            const st = mgr.getStatus(started.loginId);
-            if (st && st.status !== 'pending') break;
-            await new Promise((r) => setTimeout(r, 50));
-        }
-        const finalSt = mgr.getStatus(started.loginId);
-        assert.equal(finalSt.status, 'completed', `expected completed, got ${finalSt.status} (${finalSt.error || ''})`);
-        assert.equal(oauthLoginBody?.code, 'code_999');
-        assert.equal(oauthLoginBody?.state, rawStateWithPlus, 'canonical + state must be restored for upstream exchange');
-        assert.equal(oauthLoginBody?.navigate_uri, oauthUrlBody.navigate_uri);
-        assert.equal(oauthLoginBody?.device_id, oauthUrlBody.device_id);
-        assert.equal(createdAcc?.name, 'ZaiTester');
-
-        // Confirm loopback port was released after completion
-        const probeSrv = net.createServer();
-        await new Promise((resolve, reject) => {
-            probeSrv.once('error', reject);
-            probeSrv.listen(boundPort, '127.0.0.1', () => resolve());
-        });
-        await new Promise((resolve) => probeSrv.close(() => resolve()));
-    } finally {
-        mgr.cancel(started.loginId);
-    }
-});
-
-test('AutoClaw tool_stream: injects tool_stream=true on streaming tool requests (CN & Intl) and omits on non-stream/no-tools', async () => {
-    const { createAutoClawChannel } = await import('../dist/channels/autoclaw-shared/core.js');
-    const dummyTransport = {};
-    const acc = { credentials: { accessToken: 'tok_test' } };
-    const sampleTools = [{ type: 'function', function: { name: 'write_file', parameters: { type: 'object', properties: {} } } }];
-    for (const region of ['cn', 'intl']) {
-        const pod = createAutoClawChannel(dummyTransport, region);
-        const withToolsStream = pod.prepareChatRequest(acc, {
-            model: 'glm-5.4',
-            upstreamModel: 'zai_glm-x-preview',
-            stream: true,
-            body: { messages: [{ role: 'user', content: 'hi' }], tools: sampleTools },
-        });
-        assert.equal(withToolsStream.body.tool_stream, true, `${region}: streaming + tools must set tool_stream=true`);
-
-        const noToolsStream = pod.prepareChatRequest(acc, {
-            model: 'glm-5.4',
-            upstreamModel: 'zai_glm-x-preview',
-            stream: true,
-            body: { messages: [{ role: 'user', content: 'hi' }] },
-        });
-        assert.equal(noToolsStream.body.tool_stream, undefined, `${region}: streaming without tools must not set tool_stream`);
-
-        const nonStream = pod.prepareChatRequest(acc, {
-            model: 'glm-5.4',
-            upstreamModel: 'zai_glm-x-preview',
-            stream: false,
-            body: { messages: [{ role: 'user', content: 'hi' }], tools: sampleTools, tool_stream: true },
-        });
-        assert.equal(nonStream.body.tool_stream, undefined, `${region}: non-streaming must strip tool_stream`);
-
-        const explicitFalse = pod.prepareChatRequest(acc, {
-            model: 'glm-5.4',
-            upstreamModel: 'zai_glm-x-preview',
-            stream: true,
-            body: { messages: [{ role: 'user', content: 'hi' }], tools: sampleTools, tool_stream: false },
-        });
-        assert.equal(explicitFalse.body.tool_stream, false, `${region}: explicit tool_stream=false must be respected`);
-    }
-});
-
 
 test('Activity taxonomy, 亿 token formatting, AI assistant tools & Google OAuth dynamic bridge toggle', async () => {
     const net = await import('node:net');
@@ -2836,253 +2131,6 @@ test('Activity taxonomy, 亿 token formatting, AI assistant tools & Google OAuth
 });
 
 
-test('OpenCode Zen official API pod: enforces official API key, transparent gateway UA, 4-protocol routing (incl. Gemini SSE), non-chat filter & E2E sync/chat', async () => {
-    const httpMod = await import('node:http');
-    const os = await import('node:os');
-    const {
-        assertValidOpenCodeApiKey,
-        resolveOpenCodeProtocol,
-        createOpenCodeChannel,
-    } = await import('../dist/channels/opencode/index.js');
-    const { buildApp } = await import('../dist/app.js');
-
-    // 1. Reject blank / placeholder keys (no anonymous bypass)
-    assert.throws(() => assertValidOpenCodeApiKey(''), /官方 API Key/);
-    assert.throws(() => assertValidOpenCodeApiKey('public'), /占位 Key/);
-    assert.throws(() => assertValidOpenCodeApiKey('free'), /占位 Key/);
-    assert.equal(assertValidOpenCodeApiKey('Bearer oc_live_1234567890'), 'oc_live_1234567890');
-
-    // 2. 4-protocol auto-routing & transparent UA (no client spoofing)
-    assert.equal(resolveOpenCodeProtocol('claude-sonnet-4-6', 'auto'), 'anthropic-messages');
-    assert.equal(resolveOpenCodeProtocol('qwen3.5-plus', 'auto'), 'anthropic-messages');
-    assert.equal(resolveOpenCodeProtocol('gpt-5.2', 'auto'), 'openai-responses');
-    assert.equal(resolveOpenCodeProtocol('gpt-6-sol', 'auto'), 'openai-responses');
-    assert.equal(resolveOpenCodeProtocol('grok-4.7', 'auto'), 'openai-responses');
-    assert.equal(resolveOpenCodeProtocol('muse-spark-1.3', 'auto'), 'openai-responses');
-    assert.equal(resolveOpenCodeProtocol('gemini-4-neon', 'auto'), 'google-gemini');
-    assert.equal(resolveOpenCodeProtocol('big-pickle', 'auto'), 'openai-chat');
-    assert.equal(resolveOpenCodeProtocol('qwen3.8-max', 'auto'), 'openai-chat');
-
-    const pod = createOpenCodeChannel({});
-    const acc = { credentials: { apiKey: 'oc_live_1234567890', baseUrl: 'https://opencode.ai/zen/v1', orgId: 'org_abc123' } };
-    const chatPrep = pod.prepareChatRequest(acc, {
-        model: 'opencode/big-pickle',
-        upstreamModel: 'opencode/big-pickle',
-        stream: false,
-        body: { messages: [{ role: 'user', content: 'hi' }] },
-    });
-    assert.equal(chatPrep.url, 'https://opencode.ai/zen/v1/chat/completions');
-    // Direct mode disguises as the official OpenCode 1.x CLI: AI-SDK User-Agent
-    // + canonical session/request/project headers (captured 1.19.3 constants).
-    assert.match(chatPrep.headers['User-Agent'], /^opencode\/2\.6\.7 ai-sdk\/provider-utils\/5\.0\.99 runtime\/bun\/1\.4\.4$/);
-    assert.equal(chatPrep.headers['x-opencode-client'], 'cli');
-    assert.match(chatPrep.headers['x-opencode-session'], /^ses_[0-9a-f]{12}[0-9A-Za-z]{14}$/);
-    assert.match(chatPrep.headers['x-opencode-session-id'], /^ses_[0-9a-f]{12}[0-9A-Za-z]{14}$/);
-    assert.match(chatPrep.headers['x-opencode-request'], /^msg_[0-9a-f]{12}[0-9A-Za-z]{14}$/);
-    assert.match(chatPrep.headers['x-opencode-project'], /^[0-9a-f]{40}$/);
-    assert.equal(chatPrep.headers.Accept, '*/*');
-    assert.equal(chatPrep.headers.Authorization, 'Bearer oc_live_1234567890');
-    assert.equal(chatPrep.headers['x-opencode-org-id'], 'org_abc123');
-    assert.equal(chatPrep.body.model, 'big-pickle');
-
-    // Session stability: same conversation seed -> same canonical session id;
-    // official client sessions pass through verbatim.
-    const s1 = pod.prepareChatRequest(acc, { model: 'opencode/big-pickle', upstreamModel: 'opencode/big-pickle', stream: false, body: { messages: [{ role: 'user', content: 'hi' }] } });
-    assert.equal(s1.headers['x-opencode-session'], chatPrep.headers['x-opencode-session']);
-    const OFFICIAL_SES = 'ses_000000000ffeabcdefghijklmn';
-    const officialAcc = { id: 'acc-1', credentials: { apiKey: 'oc_live_1234567890', baseUrl: 'https://opencode.ai/zen/v1' } };
-    const passPrep = pod.prepareChatRequest(officialAcc, {
-        model: 'opencode/big-pickle', upstreamModel: 'opencode/big-pickle', stream: false,
-        body: { messages: [{ role: 'user', content: 'hi' }] },
-        clientHeaders: { 'x-opencode-session': OFFICIAL_SES },
-    });
-    assert.equal(passPrep.headers['x-opencode-session'], OFFICIAL_SES);
-    assert.equal(passPrep.headers['x-opencode-session-id'], OFFICIAL_SES);
-
-    const anthPrep = pod.prepareChatRequest(acc, {
-        model: 'claude-sonnet-4-6',
-        upstreamModel: 'claude-sonnet-4-6',
-        stream: false,
-        body: { messages: [{ role: 'user', content: 'hi' }] },
-    });
-    assert.equal(anthPrep.url, 'https://opencode.ai/zen/v1/messages');
-    assert.equal(anthPrep.headers['x-api-key'], 'oc_live_1234567890');
-    assert.equal(anthPrep.upstreamProtocol, 'anthropic-messages');
-
-    const gemPrep = pod.prepareChatRequest(acc, {
-        model: 'gemini-4-neon',
-        upstreamModel: 'gemini-4-neon',
-        stream: false,
-        body: { messages: [{ role: 'system', content: 'sys' }, { role: 'user', content: 'hi' }] },
-    });
-    assert.equal(gemPrep.url, 'https://opencode.ai/zen/v1/models/gemini-4-neon:streamGenerateContent?alt=sse');
-    assert.equal(gemPrep.headers['x-goog-api-key'], 'oc_live_1234567890');
-    assert.equal(gemPrep.upstreamProtocol, 'google-gemini');
-    assert.equal(gemPrep.forceUpstreamStream, true);
-
-    // 3. E2E mock official Zen server: create/patch/dedup account, sync /models (filter non-chat), chat + responses + gemini SSE
-    const mockSrv = httpMod.createServer((req, res) => {
-        if (req.url === '/zen/v1/models') {
-            res.writeHead(200, { 'Content-Type': 'application/json' });
-            res.end(JSON.stringify({
-                data: [
-                    { id: 'big-pickle', type: 'chat', recommended_api: 'chat-completions', limit: { context: 200000, output: 32000 }, capabilities: { tools: { supported: true }, reasoning: { supported: true } }, cost: { text: { input: { price: 0 }, output: { price: 0 } } } },
-                    { id: 'claude-sonnet-4-6', type: 'chat', recommended_api: 'messages', limit: { context: 1000000, output: 128000 } },
-                    { id: 'gpt-6-sol', type: 'chat', recommended_api: 'responses', limit: { context: 1050000, output: 128000 } },
-                    { id: 'gemini-4-neon', type: 'chat', recommended_api: 'interactions', limit: { context: 1048576, output: 65536 }, modalities: { input: ['text', 'image/png'] } },
-                    { id: 'bge-m3', type: 'embedding', recommended_api: 'embeddings' },
-                    { id: 'jev-1.13', type: 'decision', recommended_api: 'systemone' },
-                ],
-            }));
-            return;
-        }
-        if (req.url === '/zen/v1/chat/completions') {
-            res.writeHead(200, { 'Content-Type': 'application/json' });
-            res.end(JSON.stringify({
-                id: 'chatcmpl-oc',
-                object: 'chat.completion',
-                model: 'big-pickle',
-                choices: [{ index: 0, message: { role: 'assistant', content: 'hello from official zen' }, finish_reason: 'stop' }],
-                usage: { prompt_tokens: 5, completion_tokens: 4, total_tokens: 9 },
-            }));
-            return;
-        }
-        if (req.url === '/zen/v1/responses') {
-            res.writeHead(200, { 'Content-Type': 'text/event-stream' });
-            res.write('event: response.output_text.delta\ndata: ' + JSON.stringify({ type: 'response.output_text.delta', delta: 'hello from gpt6 responses' }) + '\n\n');
-            res.write('event: response.completed\ndata: ' + JSON.stringify({ type: 'response.completed', response: { status: 'completed', usage: { input_tokens: 6, output_tokens: 5 } } }) + '\n\n');
-            res.end();
-            return;
-        }
-        if (req.url && req.url.startsWith('/zen/v1/models/gemini-4-neon:streamGenerateContent')) {
-            assert.equal(req.headers['x-goog-api-key'], 'oc_live_valid_key_9999');
-            let raw = '';
-            req.on('data', (c) => { raw += c; });
-            req.on('end', () => {
-                const parsed = JSON.parse(raw || '{}');
-                assert.equal('stream' in parsed, false, 'Gemini body must not contain unknown stream field');
-                res.writeHead(200, { 'Content-Type': 'text/event-stream' });
-                res.write('data: ' + JSON.stringify({ candidates: [{ content: { role: 'model', parts: [{ text: 'thinking...', thought: true }, { text: 'hello from gemini zen' }] }, finishReason: 'STOP' }], usageMetadata: { promptTokenCount: 10, candidatesTokenCount: 6, thoughtsTokenCount: 3 } }) + '\n\n');
-                res.end();
-            });
-            return;
-        }
-        res.writeHead(404).end();
-    });
-    await new Promise((r) => mockSrv.listen(0, '127.0.0.1', r));
-    const mockPort = mockSrv.address().port;
-    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cph-oc-test-'));
-    const prevLocal = process.env.ALLOW_LOCAL_UPSTREAM;
-    const prevPwd = process.env.ADMIN_PASSWORD;
-    process.env.ALLOW_LOCAL_UPSTREAM = 'true';
-    delete process.env.ADMIN_PASSWORD;
-    const app = await buildApp({ dbPath: path.join(tmpDir, 'test.db'), disableScheduler: true });
-    try {
-        // Reject placeholder key on account create
-        const badRes = await app.inject({
-            method: 'POST',
-            url: '/api/channels/opencode/accounts',
-            payload: { name: 'bad', credentials: { apiKey: 'public' } },
-        });
-        assert.equal(badRes.statusCode, 400);
-
-        // Create valid official API key account via login/start and verify deduplication
-        const login1 = await app.inject({
-            method: 'POST',
-            url: '/api/channels/opencode/login/start',
-            payload: {
-                mode: 'token',
-                accountName: 'zen-official',
-                proxyMode: 'direct',
-                apiKey: 'Bearer oc_live_valid_key_9999',
-                baseUrl: `http://127.0.0.1:${mockPort}/zen/v1`,
-                orgId: 'org_test',
-            },
-        });
-        assert.equal(login1.statusCode, 200);
-        const accId = login1.json().account.id;
-        assert.equal(login1.json().account.renewal?.badge, '官方Key');
-
-        // Re-submitting same API key updates instead of creating duplicate
-        const login2 = await app.inject({
-            method: 'POST',
-            url: '/api/channels/opencode/login/start',
-            payload: {
-                mode: 'token',
-                accountName: 'zen-official-dup',
-                proxyMode: 'direct',
-                apiKey: 'oc_live_valid_key_9999',
-                baseUrl: `http://127.0.0.1:${mockPort}/zen/v1`,
-            },
-        });
-        assert.equal(login2.statusCode, 200);
-        assert.equal(login2.json().account.id, accId);
-
-        // PATCH rejects placeholder key
-        const badPatch = await app.inject({
-            method: 'PATCH',
-            url: `/api/channels/opencode/accounts/${accId}`,
-            payload: { credentials: { apiKey: 'public' } },
-        });
-        assert.equal(badPatch.statusCode, 400);
-
-        // Sync models filters out embedding & decision models (keeps only 4 chat models)
-        const syncRes = await app.inject({
-            method: 'POST',
-            url: '/api/channels/opencode/models/sync',
-            payload: { accountId: accId },
-        });
-        assert.equal(syncRes.statusCode, 200);
-        const synced = syncRes.json().models || [];
-        assert.equal(synced.length, 4);
-        assert.ok(synced.every((m) => m.modelId !== 'bge-m3' && m.modelId !== 'jev-1.13'));
-        const gemModel = synced.find((m) => m.modelId === 'gemini-4-neon');
-        assert.equal(gemModel?.capabilities?.upstreamProtocol, 'google-gemini');
-        assert.equal(gemModel?.capabilities?.maxInputTokens, 1048576);
-        assert.equal(gemModel?.capabilities?.vision, true);
-
-        const chCfg = (await app.inject({ method: 'GET', url: '/api/channels/opencode' })).json().config;
-
-        // 1) OpenAI Chat -> OpenCode Chat Completions
-        const chatRes = await app.inject({
-            method: 'POST',
-            url: '/opencode/v1/chat/completions',
-            headers: { authorization: `Bearer ${chCfg.apiKey}` },
-            payload: { model: 'big-pickle', stream: false, messages: [{ role: 'user', content: 'hi' }] },
-        });
-        assert.equal(chatRes.statusCode, 200);
-        assert.equal(chatRes.json().choices[0].message.content, 'hello from official zen');
-
-        // 2) OpenAI Chat -> OpenCode Responses (gpt-6-sol)
-        const respRes = await app.inject({
-            method: 'POST',
-            url: '/opencode/v1/chat/completions',
-            headers: { authorization: `Bearer ${chCfg.apiKey}` },
-            payload: { model: 'gpt-6-sol', stream: false, messages: [{ role: 'user', content: 'hi' }] },
-        });
-        assert.equal(respRes.statusCode, 200);
-        assert.equal(respRes.json().choices[0].message.content, 'hello from gpt6 responses');
-
-        // 3) OpenAI Chat -> OpenCode Google Gemini native SSE (gemini-4-neon)
-        const gemRes = await app.inject({
-            method: 'POST',
-            url: '/opencode/v1/chat/completions',
-            headers: { authorization: `Bearer ${chCfg.apiKey}` },
-            payload: { model: 'gemini-4-neon', stream: false, messages: [{ role: 'user', content: 'hi' }] },
-        });
-        assert.equal(gemRes.statusCode, 200);
-        assert.equal(gemRes.json().choices[0].message.content, 'hello from gemini zen');
-        assert.equal(gemRes.json().choices[0].message.reasoning_content, 'thinking...');
-    } finally {
-        await app.close();
-        mockSrv.close();
-        fs.rmSync(tmpDir, { recursive: true, force: true });
-        if (prevLocal === undefined) delete process.env.ALLOW_LOCAL_UPSTREAM; else process.env.ALLOW_LOCAL_UPSTREAM = prevLocal;
-        if (prevPwd !== undefined) process.env.ADMIN_PASSWORD = prevPwd;
-    }
-});
-
-
 test('Bespoke Pod Studios: OpenCode Zen / ModelScope / CodeArts views, cache-buster parity, runtime & publish-to-router', async () => {
     const webDir = path.resolve(path.dirname(new URL(import.meta.url).pathname), '../dist/web');
     const html = fs.readFileSync(path.join(webDir, 'index.html'), 'utf8');
@@ -3115,7 +2163,7 @@ test('Bespoke Pod Studios: OpenCode Zen / ModelScope / CodeArts views, cache-bus
         globalThis.__CPH_PRO__ = { ChannelPolicyPanel: {}, ActivitiesTabPro: {} };
         const mod = await import(`../dist/web/assets/cph-pod-studios.js?t=${Date.now()}`);
         const reg = mod.createPodStudioRegistry();
-        for (const cid of ['opencode', 'modelscope-cn', 'modelscope-intl', 'codearts']) {
+        for (const cid of ['modelscope-cn']) {
             const comp = reg.getPodView(cid);
             assert.ok(comp && typeof comp.setup === 'function', `missing bespoke studio for ${cid}`);
             for (const tab of ['accounts', 'models', 'reports', 'logs']) {
@@ -3132,19 +2180,16 @@ test('Bespoke Pod Studios: OpenCode Zen / ModelScope / CodeArts views, cache-bus
         globalThis.__CPH_PRO__ = prevPro;
     }
 
-    // Backend runtime + generic publish-to-router E2E
+    // Backend runtime-summary + generic publish-to-router E2E
     const app = await buildApp({ dbPath: ':memory:', disableScheduler: true });
     try {
-        const r1 = await app.inject({ method: 'GET', url: '/api/channels/opencode/runtime' });
-        assert.equal(r1.statusCode, 200);
-        assert.ok(r1.json().engine && r1.json().summary && Array.isArray(r1.json().accounts));
-        const r2 = await app.inject({ method: 'GET', url: '/api/channels/codearts/runtime-summary' });
+        const r2 = await app.inject({ method: 'GET', url: '/api/channels/modelscope-cn/runtime-summary' });
         assert.equal(r2.statusCode, 200);
         assert.ok(r2.json().summary && Array.isArray(r2.json().linkedGlobalRoutes));
         const r3 = await app.inject({
             method: 'POST',
-            url: '/api/channels/opencode/publish-to-router',
-            payload: { models: ['big-pickle'], mode: 'create-or-append' },
+            url: '/api/channels/modelscope-cn/publish-to-router',
+            payload: { models: ['Qwen/Qwen3-235B-A22B'], mode: 'create-or-append' },
         });
         assert.equal(r3.statusCode, 200);
         assert.equal(r3.json().createdCount, 1);
@@ -3208,7 +2253,7 @@ test('Activities & Scheduler Workbench v2: computeNextCronRunsMs, scheduleStatus
 
     const app = await buildApp({ dbPath: ':memory:', disableScheduler: true });
     try {
-        const res = await app.inject({ method: 'GET', url: '/api/channels/codearts/activities' });
+        const res = await app.inject({ method: 'GET', url: '/api/channels/workbuddy-cn/activities' });
         assert.equal(res.statusCode, 200);
         const body = res.json();
         assert.ok(body.scheduleStatus && Array.isArray(body.scheduleStatus.jobs));
@@ -3427,107 +2472,6 @@ test('ZCode 3008 concurrency limit: bounded cooldown, no 429-sink lockout, E2E b
 });
 
 
-test('OpenCode Proxy-Pool Rotation Studio: secret-safe config mutations, SSRF guard, sync-global, reorder, policy & UI render', async () => {
-    const { parseOpenCodeProxyEntry, normalizeToOpenCodeProxyUrl, readOpenCodeProxyPoolState, mutateOpenCodeProxyPool } = await import('../dist/channels/opencode/proxy-pool.js');
-
-    // 1. Secret masking & SSRF guard
-    const parsed = parseOpenCodeProxyEntry('socks5://alice:supersecret@101.200.54.208:3333');
-    assert.equal(parsed.valid, true);
-    assert.equal(parsed.display, 'socks5://***@101.200.54.208:3333');
-    assert.equal(parsed.display.includes('supersecret'), false);
-    assert.equal(normalizeToOpenCodeProxyUrl('socks5h://u:p@1.92.77.1:3333'), 'socks5://u:p@1.92.77.1:3333');
-    assert.equal(normalizeToOpenCodeProxyUrl('direct'), 'direct');
-    const prevVitest = process.env.VITEST;
-    const prevNodeEnv = process.env.NODE_ENV;
-    delete process.env.VITEST;
-    process.env.NODE_ENV = 'production';
-    try {
-        assert.throws(() => normalizeToOpenCodeProxyUrl('socks5://127.0.0.1:1080'), /安全拦截/);
-        assert.throws(() => normalizeToOpenCodeProxyUrl('http://10.0.0.5:8080'), /安全拦截/);
-    } finally {
-        if (prevVitest !== undefined) process.env.VITEST = prevVitest;
-        process.env.NODE_ENV = prevNodeEnv;
-    }
-
-    // 2. Temp config.json end-to-end mutations (sync-global, add-custom, reorder, toggle-direct, save-policy, remove)
-    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'oc-pool-test-'));
-    const cfgPath = path.join(tmpDir, 'config.json');
-    try {
-        fs.writeFileSync(cfgPath, JSON.stringify({
-            listen: '127.0.0.1:18080',
-            server_keys: ['sk-top-secret-server-key-123456'],
-            zen_keys: [],
-            go_keys: [],
-            anonymous: true,
-            warp: { enabled: false, pool_size: 2, stack: 'ipv6' },
-            proxies: ['direct'],
-            retry: { max_attempts: 3, timeout_seconds: 300 },
-            models: { refresh_seconds: 300, free_only: true },
-            performance: { max_anonymous_exits: 10, failure_cooldown_seconds: 15, connect_timeout_seconds: 8, free_tier_block_seconds: 0 },
-            rotation: { first_output_seconds: 30, sota: { alias: 'sota', order: ['deepseek-v4.1-flash', 'glm-5.3'] } },
-            webui: { enabled: true, password_hash: 'argon2id-secret-hash' },
-        }, null, 2), { mode: 0o600 });
-
-        const globalProxies = [
-            { id: 'px-1', label: '阿里云', protocol: 'socks5h', host: '101.200.54.208', port: 3333, url: 'socks5h://u1:pw1@101.200.54.208:3333', exitRegion: 'CN · 北京', groupTag: '国内', latencyMs: 250, probeOk: true },
-            { id: 'px-2', label: '弘速', protocol: 'socks5h', host: '199.102.218.10', port: 3333, url: 'socks5h://u2:pw2@199.102.218.10:3333', exitRegion: 'US · Denver', groupTag: '海外', latencyMs: 700, probeOk: true },
-        ];
-
-        const syncRes = await mutateOpenCodeProxyPool('sync-global', { includeDirect: true }, globalProxies, { configPath: cfgPath, skipRestart: true, skipJournal: true });
-        assert.equal(syncRes.proxyPool.totalExits, 3);
-        assert.equal(syncRes.proxyPool.exits[1].label, '阿里云');
-        assert.equal(JSON.stringify(syncRes).includes('pw1'), false, 'must never leak proxy password');
-        assert.equal(JSON.stringify(syncRes).includes('sk-top-secret'), false, 'must never leak server_keys');
-        assert.equal(JSON.stringify(syncRes).includes('argon2id-secret-hash'), false, 'must never leak webui hash');
-
-        const reordRes = await mutateOpenCodeProxyPool('reorder', { fromIndex: 2, toIndex: 1 }, globalProxies, { configPath: cfgPath, skipRestart: true, skipJournal: true });
-        assert.equal(reordRes.proxyPool.exits[1].label, '弘速');
-
-        const polRes = await mutateOpenCodeProxyPool('save-policy', {
-            maxAnonymousExits: 12,
-            failureCooldownSeconds: 20,
-            reasoningEffort: 'medium',
-            warp: { enabled: true, poolSize: 4, stack: 'dual' },
-            sotaOrder: ['deepseek-v4.1-flash', 'kimi-k3'],
-        }, globalProxies, { configPath: cfgPath, skipRestart: true, skipJournal: true });
-        assert.equal(polRes.engineConfig.maxAnonymousExits, 12);
-        assert.equal(polRes.engineConfig.failureCooldownSeconds, 20);
-        assert.equal(polRes.engineConfig.reasoningEffort, 'medium');
-        assert.equal(polRes.proxyPool.warp.enabled, true);
-        assert.equal(polRes.proxyPool.warp.poolSize, 4);
-
-        const rawAfter = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
-        assert.deepEqual(rawAfter.server_keys, ['sk-top-secret-server-key-123456'], 'server_keys must remain untouched');
-        assert.equal(rawAfter.webui.password_hash, 'argon2id-secret-hash', 'webui hash must remain untouched');
-
-        // 3. HTTP route integration with OPENCODE2API_CONFIG_PATH
-        const prevCfgEnv = process.env.OPENCODE2API_CONFIG_PATH;
-        const prevSkipRestart = process.env.OPENCODE2API_SKIP_RESTART;
-        process.env.OPENCODE2API_CONFIG_PATH = cfgPath;
-        process.env.OPENCODE2API_SKIP_RESTART = '1';
-        const app = await buildApp({ dbPath: ':memory:', disableScheduler: true });
-        try {
-            const rt = await app.inject({ method: 'GET', url: '/api/channels/opencode/runtime' });
-            assert.equal(rt.statusCode, 200);
-            const rtJson = rt.json();
-            assert.equal(rtJson.proxyPool.totalExits, 3);
-            assert.equal(rtJson.engineConfig.maxAnonymousExits, 12);
-
-            const td = await app.inject({ method: 'POST', url: '/api/channels/opencode/proxy-pool/sync', payload: { action: 'toggle-direct', enabled: false } });
-            assert.equal(td.statusCode, 200);
-            assert.equal(td.json().proxyPool.directEnabled, false);
-            assert.equal(td.json().proxyPool.totalExits, 2);
-        } finally {
-            await app.close();
-            if (prevCfgEnv !== undefined) process.env.OPENCODE2API_CONFIG_PATH = prevCfgEnv; else delete process.env.OPENCODE2API_CONFIG_PATH;
-            if (prevSkipRestart !== undefined) process.env.OPENCODE2API_SKIP_RESTART = prevSkipRestart; else delete process.env.OPENCODE2API_SKIP_RESTART;
-        }
-    } finally {
-        fs.rmSync(tmpDir, { recursive: true, force: true });
-    }
-});
-
-
 test('Credit-to-Token Ratio Calculator: interval alignment, reward offset, 1:1 rule, API & UI render', async () => {
     const webDir = path.resolve(path.dirname(new URL(import.meta.url).pathname), '../dist/web');
     const html = fs.readFileSync(path.join(webDir, 'index.html'), 'utf8');
@@ -3585,14 +2529,14 @@ test('Credit-to-Token Ratio Calculator: interval alignment, reward offset, 1:1 r
         const t0 = Date.now() - 3600_000;
         const t1 = t0 + 1800_000;
         const wbAcc = accRepo.create('workbuddy-cn', { name: 'wb-test', credentials: { token: 'x' }, remainCredits: 880 });
-        const acAcc = accRepo.create('autoclaw-cn', { name: 'ac-test', credentials: { token: 'y' }, remainCredits: 5200 });
+        const rcAcc = accRepo.create('raccoon', { name: 'rc-test', credentials: { token: 'y' }, remainCredits: 5200 });
         db.prepare('INSERT INTO account_credit_snapshots (channel_id, account_id, remain_credits, used_credits, created_at) VALUES (?, ?, ?, ?, ?)').run('workbuddy-cn', wbAcc.id, 1000, 10, t0);
         db.prepare('INSERT INTO account_credit_snapshots (channel_id, account_id, remain_credits, used_credits, created_at) VALUES (?, ?, ?, ?, ?)').run('workbuddy-cn', wbAcc.id, 980, 130, t1);
-        db.prepare('INSERT INTO account_credit_snapshots (channel_id, account_id, remain_credits, used_credits, created_at) VALUES (?, ?, ?, ?, ?)').run('autoclaw-cn', acAcc.id, 10000, null, t0);
-        db.prepare('INSERT INTO account_credit_snapshots (channel_id, account_id, remain_credits, used_credits, created_at) VALUES (?, ?, ?, ?, ?)').run('autoclaw-cn', acAcc.id, 5200, null, t1);
-        db.prepare("INSERT INTO channel_activity_logs (channel_id, account_id, account_name, activity_id, activity_name, success, reward_summary, message, created_at) VALUES (?, ?, ?, 'checkin', '每日签到', 1, '+200 积分', 'ok', ?)").run('autoclaw-cn', acAcc.id, 'ac-test', t1);
+        db.prepare('INSERT INTO account_credit_snapshots (channel_id, account_id, remain_credits, used_credits, created_at) VALUES (?, ?, ?, ?, ?)').run('raccoon', rcAcc.id, 10000, null, t0);
+        db.prepare('INSERT INTO account_credit_snapshots (channel_id, account_id, remain_credits, used_credits, created_at) VALUES (?, ?, ?, ?, ?)').run('raccoon', rcAcc.id, 5200, null, t1);
+        db.prepare("INSERT INTO channel_activity_logs (channel_id, account_id, account_name, activity_id, activity_name, success, reward_summary, message, created_at) VALUES (?, ?, ?, 'checkin', '每日签到', 1, '+200 积分', 'ok', ?)").run('raccoon', rcAcc.id, 'rc-test', t1);
         statsRepo.recordRequest({ channelId: 'workbuddy-cn', accountId: wbAcc.id, proxyId: null, model: 'deepseek-v4.1-flash', statusCode: 200, inputTokens: 60000000, outputTokens: 120000, cachedTokens: 59000000, latencyMs: 500, createdAt: t0 + 600_000 });
-        statsRepo.recordRequest({ channelId: 'autoclaw-cn', accountId: acAcc.id, proxyId: null, model: 'glm-5.3', statusCode: 200, inputTokens: 21500000, outputTokens: 200000, cachedTokens: 21000000, latencyMs: 500, createdAt: t0 + 600_000 });
+        statsRepo.recordRequest({ channelId: 'raccoon', accountId: rcAcc.id, proxyId: null, model: 'sn-glm-5-3', statusCode: 200, inputTokens: 21500000, outputTokens: 200000, cachedTokens: 21000000, latencyMs: 500, createdAt: t0 + 600_000 });
         db.close();
 
         const app = await buildApp({ dbPath: dbFile, disableScheduler: true });
@@ -3604,15 +2548,13 @@ test('Credit-to-Token Ratio Calculator: interval alignment, reward offset, 1:1 r
             assert.equal(r.statusCode, 200);
             const body = r.json();
             const wb = body.channels.find((c) => c.channelId === 'workbuddy-cn');
-            const ac = body.channels.find((c) => c.channelId === 'autoclaw-cn');
+            const rc = body.channels.find((c) => c.channelId === 'raccoon');
             const zc = body.channels.find((c) => c.channelId === 'zcode-cn');
-            const oc = body.channels.find((c) => c.channelId === 'opencode');
             assert.equal(wb.matchedActualCredits, 120);
             assert.equal(wb.tokensPerCredit, 501000);
-            assert.equal(ac.matchedActualCredits, 5000);
-            assert.equal(ac.tokensPerCredit, 4340);
+            assert.equal(rc.matchedActualCredits, 5000);
+            assert.equal(rc.tokensPerCredit, 4340);
             assert.equal(zc.tokensPerCredit, 1);
-            assert.equal(oc.isFree, true);
         } finally {
             await app.close();
         }
@@ -3785,7 +2727,7 @@ test('Expiring-then-channel strategy: drains short-term daily credits across cli
         const cooldownRepo = new CooldownRepo(db);
         const accountLimiter = new AccountLimiter(db);
 
-        for (const cid of ['workbuddy-cn', 'raccoon', 'autoclaw-cn']) {
+        for (const cid of ['workbuddy-cn', 'raccoon', 'workbuddy-intl']) {
             modelRepo.upsert(cid, {
                 modelId: 'expiring-test-model',
                 upstreamId: 'expiring-test-model',
@@ -3815,7 +2757,7 @@ test('Expiring-then-channel strategy: drains short-term daily credits across cli
                 ],
             },
         });
-        const acAcc = accountRepo.create('autoclaw-cn', {
+        const acAcc = accountRepo.create('workbuddy-intl', {
             name: 'ac-expiring',
             enabled: true,
             remainCredits: 900,
@@ -3832,7 +2774,7 @@ test('Expiring-then-channel strategy: drains short-term daily credits across cli
             targets: [
                 { channelId: 'workbuddy-cn', upstreamModel: 'expiring-test-model', priority: 1, weight: 1, enabled: true },
                 { channelId: 'raccoon', upstreamModel: 'expiring-test-model', priority: 2, weight: 1, enabled: true },
-                { channelId: 'autoclaw-cn', upstreamModel: 'expiring-test-model', priority: 3, weight: 1, enabled: true },
+                { channelId: 'workbuddy-intl', upstreamModel: 'expiring-test-model', priority: 3, weight: 1, enabled: true },
             ],
         });
 
@@ -3870,21 +2812,21 @@ test('Expiring-then-channel strategy: drains short-term daily credits across cli
             },
         });
 
-        // Phase 1b: Phase-aware sticky refuses #2 raccoon (daily=0) and moves to #3 autoclaw-cn (expiringRemain=200)
+        // Phase 1b: Phase-aware sticky refuses #2 raccoon (daily=0) and moves to #3 workbuddy-intl (expiringRemain=200)
         const l2 = await router.acquireRouteLease('expiring-test-model', { sessionKey: 'sess-exp-1' });
-        assert.equal(l2.channelId, 'autoclaw-cn');
+        assert.equal(l2.channelId, 'workbuddy-intl');
         assert.equal(l2.account.id, acAcc.id);
         router.releaseLease(l2, {});
 
-        // Sticky stays on #3 autoclaw-cn while it still has short-term expiring credits
+        // Sticky stays on #3 workbuddy-intl while it still has short-term expiring credits
         const l3 = await router.acquireRouteLease('expiring-test-model', { sessionKey: 'sess-exp-1' });
-        assert.equal(l3.channelId, 'autoclaw-cn');
+        assert.equal(l3.channelId, 'workbuddy-intl');
         assert.equal(l3.account.id, acAcc.id);
         assert.equal(l3.stickyHit, true);
         router.releaseLease(l3, {});
 
-        // Exhaust #3 autoclaw-cn expiring credits too (all channels now at 0 short-term expiring)
-        accountRepo.update('autoclaw-cn', acAcc.id, {
+        // Exhaust #3 workbuddy-intl expiring credits too (all channels now at 0 short-term expiring)
+        accountRepo.update('workbuddy-intl', acAcc.id, {
             remainCredits: 700,
             quotaDetail: { expiringRemain: 0 },
         });
@@ -4254,7 +3196,7 @@ test('Heterogeneous 4xx failover: BadRequest & localized model errors continue d
                     stream: (async function* () {})(),
                 };
             }
-            if (account.channelId === 'autoclaw-cn') {
+            if (account.channelId === 'workbuddy-intl') {
                 return {
                     status: 400,
                     headers: { 'content-type': 'application/json' },
@@ -4285,7 +3227,7 @@ test('Heterogeneous 4xx failover: BadRequest & localized model errors continue d
         },
         async requestJson(account) {
             seenCalls.push(`${account.channelId}:${account.name}`);
-            if (account.channelId === 'autoclaw-cn') {
+            if (account.channelId === 'workbuddy-intl') {
                 const raw = JSON.stringify({ message: '非法模型' });
                 return { status: 400, headers: { 'content-type': 'application/json' }, data: JSON.parse(raw), rawText: raw };
             }
@@ -4313,9 +3255,9 @@ test('Heterogeneous 4xx failover: BadRequest & localized model errors continue d
         await app.inject({ method: 'POST', url: '/api/channels/workbuddy-cn/models', payload: { modelId: 'deepseek-v4.1-flash', upstreamId: 'deepseek-v4.1-flash', displayName: 'DS-Flash', enabled: true } });
         await app.inject({ method: 'POST', url: '/api/channels/workbuddy-cn/accounts', payload: { name: 'wb-1', enabled: true, remainCredits: 500, credentials: { accessToken: 'tok-wb1' } } });
 
-        await app.inject({ method: 'POST', url: '/api/channels/autoclaw-cn/models', payload: { modelId: 'glm-x-preview', upstreamId: 'zai_glm-x-preview', displayName: 'GLM-Preview', enabled: true } });
-        await app.inject({ method: 'POST', url: '/api/channels/autoclaw-cn/accounts', payload: { name: 'ac-1', enabled: true, remainCredits: 500, credentials: { accessToken: 'tok-ac1' } } });
-        await app.inject({ method: 'POST', url: '/api/channels/autoclaw-cn/accounts', payload: { name: 'ac-2', enabled: true, remainCredits: 500, credentials: { accessToken: 'tok-ac2' } } });
+        await app.inject({ method: 'POST', url: '/api/channels/workbuddy-intl/models', payload: { modelId: 'glm-x-preview', upstreamId: 'glm-x-preview', displayName: 'GLM-Preview', enabled: true } });
+        await app.inject({ method: 'POST', url: '/api/channels/workbuddy-intl/accounts', payload: { name: 'ac-1', enabled: true, remainCredits: 500, credentials: { accessToken: 'tok-ac1' } } });
+        await app.inject({ method: 'POST', url: '/api/channels/workbuddy-intl/accounts', payload: { name: 'ac-2', enabled: true, remainCredits: 500, credentials: { accessToken: 'tok-ac2' } } });
 
         await app.inject({ method: 'POST', url: '/api/channels/raccoon/models', payload: { modelId: 'sn-glm-5-4-p', upstreamId: 'sn-glm-5-4-p', displayName: 'GLM-5.4', enabled: true } });
         await app.inject({ method: 'POST', url: '/api/channels/raccoon/accounts', payload: { name: 'rac-1', enabled: true, remainCredits: 500, credentials: { accessToken: 'tok-rac1' } } });
@@ -4346,7 +3288,7 @@ test('Heterogeneous 4xx failover: BadRequest & localized model errors continue d
         const caAfter = (await app.inject({ method: 'GET', url: '/api/channels/custom-api/accounts' })).json().accounts.find((a) => a.id === ca.id);
         assert.equal(caAfter.modelLimitStatuses.filter((s) => s.inCooldown).length, 0, 'payload 400 BadRequest must not put custom-api into persistent cooldown');
 
-        // 2. autoclaw-cn Chinese 400 ("非法模型") skips remaining autoclaw-cn accounts in 1 hop and falls through to raccoon
+        // 2. workbuddy-intl Chinese 400 ("非法模型") skips remaining workbuddy-intl accounts in 1 hop and falls through to raccoon
         seenCalls.length = 0;
         const glmCreate = await app.inject({
             method: 'POST', url: '/api/global-router/routes',
@@ -4354,7 +3296,7 @@ test('Heterogeneous 4xx failover: BadRequest & localized model errors continue d
                 unifiedModel: 'glm-5.4-test',
                 enabled: true,
                 targets: [
-                    { channelId: 'autoclaw-cn', upstreamModel: 'zai_glm-x-preview', priority: 1, enabled: true },
+                    { channelId: 'workbuddy-intl', upstreamModel: 'glm-x-preview', priority: 1, enabled: true },
                     { channelId: 'raccoon', upstreamModel: 'sn-glm-5-4-p', priority: 2, enabled: true },
                 ],
             },
@@ -4365,9 +3307,9 @@ test('Heterogeneous 4xx failover: BadRequest & localized model errors continue d
             method: 'POST', url: '/v1/messages?beta=true',
             payload: { model: 'glm-5.4-test', max_tokens: 128, stream: false, messages: [{ role: 'user', content: 'hi' }] },
         });
-        assert.equal(glmRes.statusCode, 200, `autoclaw-cn 400 非法模型 must failover to raccoon: ${glmRes.body}`);
+        assert.equal(glmRes.statusCode, 200, `workbuddy-intl 400 非法模型 must failover to raccoon: ${glmRes.body}`);
         assert.equal(glmRes.headers['x-cph-channel'], 'raccoon');
-        assert.equal(seenCalls.filter((c) => c.startsWith('autoclaw-cn:')).length, 1, 'channel-scoped 400 must exclude all accounts of failed channel in 1 hop');
+        assert.equal(seenCalls.filter((c) => c.startsWith('workbuddy-intl:')).length, 1, 'channel-scoped 400 must exclude all accounts of failed channel in 1 hop');
 
         // 3. Single-target route with no failover candidate fast-fails immediately in 1 attempt
         seenCalls.length = 0;
@@ -4392,325 +3334,6 @@ test('Heterogeneous 4xx failover: BadRequest & localized model errors continue d
         if (prevAllowLocal !== undefined) process.env.ALLOW_LOCAL_PROXY = prevAllowLocal;
         else delete process.env.ALLOW_LOCAL_PROXY;
     }
-});
-
-test('Deep Audit 2026-12-06 Regressions: Loomy PKCE OAuth & sessionJson, canonModel router propagation, creditRatio, third-party Anthropic sanitize, Qoder sentinel & Raccoon headers', async () => {
-    const { createLoomyChannel, buildLoomyHeaders, parseLoomyTokenExchangePayload } = await import('../dist/channels/loomy/index.js');
-    const { createCustomApiChannel } = await import('../dist/channels/custom-api/index.js');
-    const { parseQoderTimestampMs } = await import('../dist/channels/qoder-shared/core.js');
-    const { buildRaccoonHeaders } = await import('../dist/channels/raccoon/index.js');
-    const { sanitizeThirdPartyAnthropicBeta, sanitizeThirdPartyAnthropicBody } = await import('../dist/core/protocol/canonical.js');
-    const http = await import('node:http');
-
-    // 1. Qoder sentinel 946656000000 (2000-01-01) rejected, valid timestamp kept
-    assert.equal(parseQoderTimestampMs(946656000000), undefined);
-    assert.equal(parseQoderTimestampMs('946656000000'), undefined);
-    assert.equal(parseQoderTimestampMs('2000-01-01T00:00:00Z'), undefined);
-    assert.equal(parseQoderTimestampMs(1797120000000), 1797120000000);
-
-    // 2. Raccoon chat headers use the official renderer web fingerprint
-    const rcHdrs = buildRaccoonHeaders({ id: 'rc-1', credentials: { accessToken: 'tok-rc' }, fingerprint: { deviceId: 'dev-rc-1' } });
-    assert.equal(rcHdrs['X-Client-Page'], 'chat');
-    assert.equal(rcHdrs['X-Client-Device-ID'], 'dev-rc-1');
-
-    // 3. Loomy headers: official UA, X-Device-Id, non-static ChatId when no sessionKey, distinct TurnId vs MsgId, sanitized anthropic-beta
-    const lmAcc = { id: 'lm-1', credentials: { accessToken: 'lm-tok', deviceId: 'lm-dev-1' }, fingerprint: {} };
-    const h1 = buildLoomyHeaders(lmAcc, { isChat: true, upstreamProtocol: 'anthropic-messages', anthropicBeta: 'claude-code-20250219,prompt-caching-2024-07-31,prompt-caching-scope-2026-01-05,context-management-2025-06-27' });
-    const h2 = buildLoomyHeaders(lmAcc, { isChat: true, upstreamProtocol: 'openai-chat' });
-    assert.match(h1['User-Agent'], /Loomy\/2\.0\.2/);
-    assert.equal(h1['X-Device-Id'], 'lm-dev-1');
-    assert.notEqual(h1.ChatId, h2.ChatId, 'unrelated Loomy requests without sessionKey must not collide on static account ChatId');
-    assert.notEqual(h1.MsgId, h1.TurnId);
-    assert.equal(h1['anthropic-beta'], 'prompt-caching-2024-07-31');
-
-    // 4. Loomy get_balance combines personal=0 + team=500 -> 500, and fails on auth error
-    const fakeLoomyTransport = {
-        async requestJson(_acc, req) {
-            if (req.url.includes('/points/balance')) return { status: 200, data: { code: '000000', data: { currentBalance: 0 } }, rawText: '' };
-            if (req.url.includes('/team-points/balance')) return { status: 200, data: { code: '000000', data: { currentBalance: 500 } }, rawText: '' };
-            return { status: 200, data: { code: '000000', data: {} }, rawText: '' };
-        },
-    };
-    const lmPod = createLoomyChannel(fakeLoomyTransport);
-    assert.equal(lmPod.meta.loginModes[0].id, 'sms');
-    assert.ok(lmPod.meta.loginModes.some((m) => m.id === 'paste_callback'));
-    const balRes = await lmPod.executeActivity('get_balance', lmAcc);
-    assert.equal(balRes.success, true);
-    assert.equal(balRes.quotaUpdate.remainCredits, 500);
-
-    // Loomy modelCapabilities.upstreamProtocol routing + Anthropic body sanitization
-    const lmPrep = lmPod.prepareChatRequest(lmAcc, {
-        model: 'custom-model',
-        upstreamModel: 'custom-model',
-        rawProtocol: 'anthropic',
-        modelCapabilities: { upstreamProtocol: 'anthropic-messages' },
-        stream: true,
-        body: { messages: [{ role: 'user', content: 'hi' }] },
-        rawBody: {
-            model: 'custom-model',
-            max_tokens: 1024,
-            context_management: { edits: [] },
-            output_config: { effort: 'high' },
-            thinking: { type: 'enabled', budget_tokens: 512, display: 'omitted' },
-            system: [{ type: 'text', text: 'sys', cache_control: { type: 'ephemeral', scope: 'global' } }],
-            messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }],
-        },
-    });
-    assert.match(lmPrep.url, /\/messages$/);
-    assert.equal(lmPrep.body.context_management, undefined);
-    assert.equal(lmPrep.body.output_config, undefined);
-    assert.equal(lmPrep.body.thinking.display, undefined);
-    assert.equal(lmPrep.body.system[0].cache_control.scope, undefined);
-
-    // 5. Custom-API third-party Anthropic sanitization vs official api.anthropic.com passthrough
-    const capiPod = createCustomApiChannel({});
-    const rawAnthReq = {
-        model: 'deepseek-flash',
-        upstreamModel: 'deepseek-flash',
-        rawProtocol: 'anthropic',
-        stream: true,
-        clientHeaders: { 'anthropic-beta': 'claude-code-20250219,interleaved-thinking-2025-05-14,prompt-caching-scope-2026-01-05,effort-2025-11-24' },
-        body: { messages: [{ role: 'user', content: 'hi' }] },
-        rawBody: {
-            model: 'deepseek-flash',
-            max_tokens: 2048,
-            context_management: { edits: [] },
-            output_config: { effort: 'medium' },
-            tools: [{ name: 't1', input_schema: { type: 'object' }, defer_loading: true, cache_control: { type: 'ephemeral', scope: 'global' } }],
-            messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }],
-        },
-    };
-    const snPrep = capiPod.prepareChatRequest(
-        { id: 'sn-1', credentials: { apiKey: 'sk-sn', baseUrl: 'https://token.sensenova.cn/v1', upstreamProtocol: 'anthropic-messages' } },
-        rawAnthReq
-    );
-    assert.equal(snPrep.headers['anthropic-beta'], 'interleaved-thinking-2025-05-14');
-    assert.equal(snPrep.body.context_management, undefined);
-    assert.equal(snPrep.body.output_config, undefined);
-    assert.equal(snPrep.body.tools[0].defer_loading, undefined);
-    assert.equal(snPrep.body.tools[0].cache_control.scope, undefined);
-
-    const officialPrep = capiPod.prepareChatRequest(
-        { id: 'anth-1', credentials: { apiKey: 'sk-ant', baseUrl: 'https://api.anthropic.com/v1', upstreamProtocol: 'anthropic-messages' } },
-        rawAnthReq
-    );
-    assert.equal(officialPrep.headers['anthropic-beta'], rawAnthReq.clientHeaders['anthropic-beta']);
-    assert.ok(officialPrep.body.context_management, 'official api.anthropic.com keeps full native passthrough');
-
-    // 6. E2E app test: Loomy sessionJson + Loomy Desktop PKCE OAuth + Router canonModel propagation + creditRatio
-    const crypto = await import('node:crypto');
-    const capturedModels = [];
-    let savedChallenge = '';
-    let savedState = '';
-    const mockReqId = crypto.randomBytes(32).toString('base64url');
-    const mockTransport = {
-        agentFactory: { evictAccount() {} },
-        async requestWithExplicitProxy(_mode, _proxy, req) {
-            if (req.url.endsWith('/api/auth/desktop/requests')) {
-                assert.equal(req.body.clientId, 'loomy-desktop');
-                assert.equal(req.body.redirectUri, 'loomy-desktop://auth/callback');
-                assert.equal(req.body.codeChallengeMethod, 'S256');
-                assert.equal(req.body.state.length, 43);
-                assert.equal(req.body.codeChallenge.length, 43);
-                savedChallenge = req.body.codeChallenge;
-                savedState = req.body.state;
-                const d = { success: true, data: { requestId: mockReqId, authorizeUrl: `https://loomy.xunfei.cn/auth/desktop/authorize?request_id=${mockReqId}`, expiresIn: 600 } };
-                return { status: 200, headers: {}, data: d, rawText: JSON.stringify(d) };
-            }
-            if (req.url.endsWith('/api/auth/desktop/token')) {
-                assert.equal(req.body.clientId, 'loomy-desktop');
-                assert.equal(req.body.requestId, mockReqId);
-                assert.equal(req.body.code, 'mock-auth-code-43chars-xxxxxxxxxxxxxxxxxxxx');
-                const computed = crypto.createHash('sha256').update(req.body.codeVerifier).digest('base64url');
-                assert.equal(computed, savedChallenge, 'PKCE codeVerifier must match initial codeChallenge');
-                const d = { success: true, data: { session: 'loomy-oauth-sess-777', userid: 'uid-oauth-777', phone: '13600007777', expiresIn: 86400 } };
-                return { status: 200, headers: {}, data: d, rawText: JSON.stringify(d) };
-            }
-            return { status: 404, headers: {}, data: {}, rawText: '{}' };
-        },
-        async requestStream(_account, req) {
-            capturedModels.push(req.body?.model);
-            return {
-                status: 200,
-                headers: { 'content-type': 'text/event-stream' },
-                stream: (async function* () {
-                    yield `data: ${JSON.stringify({ id: 'chatcmpl-1', object: 'chat.completion.chunk', model: req.body?.model, choices: [{ index: 0, delta: { content: 'ok' }, finish_reason: null }] })}\n\n`;
-                    yield `data: ${JSON.stringify({ id: 'chatcmpl-1', object: 'chat.completion.chunk', model: req.body?.model, choices: [{ index: 0, delta: {}, finish_reason: 'stop' }], usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 } })}\n\n`;
-                    yield 'data: [DONE]\n\n';
-                })(),
-            };
-        },
-        async requestJson(_account, req) {
-            capturedModels.push(req.body?.model);
-            const ok = { id: 'chatcmpl-1', object: 'chat.completion', model: req.body?.model, choices: [{ index: 0, message: { role: 'assistant', content: 'ok' }, finish_reason: 'stop' }], usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 } };
-            return { status: 200, headers: { 'content-type': 'application/json' }, data: ok, rawText: JSON.stringify(ok) };
-        },
-    };
-    const app = await buildApp({ dbPath: ':memory:', disableScheduler: true, transportOverride: mockTransport });
-    try {
-        // 6a. Loomy sessionJson direct token login (previously failed with empty rawToken!)
-        const lmLoginRes = await app.inject({
-            method: 'POST',
-            url: '/api/channels/loomy/login/start',
-            payload: {
-                mode: 'token',
-                proxyMode: 'direct',
-                sessionJson: JSON.stringify({ session: 'sess-tok-abc', userid: 'uid-loomy-42', phone: '13900001234' }),
-            },
-        });
-        assert.equal(lmLoginRes.statusCode, 200, `Loomy sessionJson login must succeed: ${lmLoginRes.body}`);
-        const lmJson = lmLoginRes.json();
-        assert.equal(lmJson.status, 'completed');
-        assert.equal(lmJson.account.name, 'Loomy-139****1234');
-
-        // 6b. Loomy Official Desktop PKCE OAuth start + callback exchange
-        const pkceStart = await app.inject({
-            method: 'POST',
-            url: '/api/channels/loomy/login/start',
-            payload: { mode: 'paste_callback', proxyMode: 'direct', useCloudBrowser: false },
-        });
-        assert.equal(pkceStart.statusCode, 200, pkceStart.body);
-        const pkceSession = pkceStart.json();
-        assert.equal(pkceSession.status, 'pending');
-        assert.ok(pkceSession.authUrl.includes(mockReqId));
-
-        const pkceCb = await app.inject({
-            method: 'POST',
-            url: '/api/channels/loomy/login/submit-callback',
-            payload: {
-                loginId: pkceSession.loginId,
-                callbackUrl: `loomy-desktop://auth/callback?code=mock-auth-code-43chars-xxxxxxxxxxxxxxxxxxxx&state=${encodeURIComponent(savedState)}&request_id=${encodeURIComponent(mockReqId)}`,
-            },
-        });
-        assert.equal(pkceCb.statusCode, 200, pkceCb.body);
-        const pkceDone = pkceCb.json();
-        assert.equal(pkceDone.session.status, 'completed');
-        assert.equal(pkceDone.account.name, 'Loomy-136****7777');
-
-        // 6c. Router canonModel propagation (codearts catalog has deepseek-v4.1-flash-1017, route target has stale deepseek-v4.1-flash)
-        await app.inject({ method: 'DELETE', url: '/api/channels/codearts/models/deepseek-v4.1-flash' });
-        const modelUp = await app.inject({
-            method: 'POST',
-            url: '/api/channels/codearts/models',
-            payload: {
-                modelId: 'deepseek-v4.1-flash-1017',
-                upstreamId: 'deepseek-v4.1-flash-1017',
-                displayName: 'DeepSeek V4.1 Flash',
-                enabled: true,
-                capabilities: { chat: true, creditRatio: 1.5 },
-            },
-        });
-        assert.equal(modelUp.statusCode, 200, modelUp.body);
-        const caAcc = await app.inject({
-            method: 'POST',
-            url: '/api/channels/codearts/accounts',
-            payload: {
-                name: 'ca-test',
-                proxyMode: 'direct',
-                credentials: { accessKey: 'AKTEST123', secretKey: 'SKTEST123' },
-            },
-        });
-        assert.equal(caAcc.statusCode, 200, caAcc.body);
-        const routeRes = await app.inject({
-            method: 'POST',
-            url: '/api/global-router/routes',
-            payload: {
-                unifiedModel: 'ds-canon-test',
-                enabled: true,
-                targets: [{ channelId: 'codearts', upstreamModel: 'deepseek-v4.1-flash', priority: 1, enabled: true }],
-            },
-        });
-        assert.equal(routeRes.statusCode, 200, routeRes.body);
-
-        const chatRes = await app.inject({
-            method: 'POST',
-            url: '/v1/chat/completions',
-            payload: { model: 'ds-canon-test', stream: false, messages: [{ role: 'user', content: 'ping' }] },
-        });
-        assert.equal(chatRes.statusCode, 200, chatRes.body);
-        assert.equal(capturedModels[0], 'deepseek-v4.1-flash-1017', 'router must pass canonical upstreamId deepseek-v4.1-flash-1017 to upstream');
-
-        // Verify /v1/models exposes creditRatio fallback as credits
-        const v1m = await app.inject({ method: 'GET', url: '/v1/models' });
-        const entry = v1m.json().data.find((m) => m.id === 'ds-canon-test');
-        assert.ok(entry, 'ds-canon-test should appear in /v1/models');
-        assert.equal(entry.credits, 1.5);
-
-        // Verify parseLoomyTokenExchangePayload handles nested/flat desktop token exchange responses
-        const pEx = parseLoomyTokenExchangePayload({ session: 'ex-tok-9', user: { id: 'u-9', phone: '13812345678' }, expiresIn: 3600 }, { deviceId: 'd-9' });
-        assert.equal(pEx.credentials.accessToken, 'ex-tok-9');
-        assert.equal(pEx.credentials.userId, 'u-9');
-        assert.equal(pEx.credentials.phone, '13812345678');
-        assert.equal(pEx.credentials.deviceId, 'd-9');
-    } finally {
-        await app.close();
-    }
-});
-
-test('Disguise Hardening 2026-12-06: no ZYAPI/2.0 UA leaks, Qoder/CodeArts UA & session isolation, AutoClaw version/lang parity, WorkBuddy multi-turn conversation stickiness', async () => {
-    const { buildOpenCodeHeaders } = await import('../dist/channels/opencode/index.js');
-    const { createCustomApiChannel } = await import('../dist/channels/custom-api/index.js');
-    const { createQoderChannel, buildQoderGatewayHeaders, buildQoderIdentityHeaders } = await import('../dist/channels/qoder-shared/core.js');
-    const { buildCodeArtsBaseHeaders } = await import('../dist/channels/codearts/index.js');
-    const { AUTOCLAW_CHAT_VERSION, AUTOCLAW_USERAPI_VERSION, buildAutoClawChatHeaders, buildAutoClawSignedHeaders } = await import('../dist/channels/autoclaw-shared/core.js');
-    const { buildWorkBuddyChatHeaders } = await import('../dist/channels/workbuddy-shared/disguise.js');
-
-    // 1. OpenCode buildOpenCodeHeaders no longer leaks ZYAPI/2.0
-    const ocHdrs = buildOpenCodeHeaders('sk-zen-valid-key-123456', 'openai-chat');
-    assert.ok(!/ZYAPI/i.test(ocHdrs['User-Agent']), `OpenCode /models UA must not leak ZYAPI: ${ocHdrs['User-Agent']}`);
-    assert.match(ocHdrs['User-Agent'], /^opencode\//);
-
-    // 2. Custom-API uses neutral SDK UA (no ZYAPI/2.0)
-    const capiPod = createCustomApiChannel({});
-    const capiAnth = capiPod.prepareChatRequest(
-        { id: 'ca-1', credentials: { apiKey: 'sk-1', baseUrl: 'https://example.com/v1', upstreamProtocol: 'anthropic-messages' } },
-        { model: 'm1', upstreamModel: 'm1', stream: false, body: { messages: [{ role: 'user', content: 'hi' }] } }
-    );
-    const capiOai = capiPod.prepareChatRequest(
-        { id: 'ca-2', credentials: { apiKey: 'sk-2', baseUrl: 'https://example.com/v1', upstreamProtocol: 'openai-chat' } },
-        { model: 'm1', upstreamModel: 'm1', stream: false, body: { messages: [{ role: 'user', content: 'hi' }] } }
-    );
-    assert.ok(!/ZYAPI/i.test(capiAnth.headers['User-Agent']));
-    assert.ok(!/ZYAPI/i.test(capiOai.headers['User-Agent']));
-    assert.match(capiAnth.headers['User-Agent'], /^Anthropic\/JS 1\./);
-    assert.match(capiOai.headers['User-Agent'], /OpenAI\/JS/);
-
-    // 3. Qoder UA present & X-Session-Id does not statically collide on deviceId
-    const qIdHdr = buildQoderIdentityHeaders('cn', 'https://openapi.qoder.com.cn/api/v1/userinfo', 'tok');
-    const qGwHdr = buildQoderGatewayHeaders('intl', 'https://api.qoder.sh/api/v1/responses', 'tok');
-    assert.equal(qIdHdr['User-Agent'], 'node');
-    assert.equal(qGwHdr['User-Agent'], 'node');
-    const qPod = createQoderChannel({}, 'cn');
-    const qAcc = { id: 'q-1', credentials: { accessToken: 'tok' }, fingerprint: { deviceId: 'static-dev-id' } };
-    const qReqA1 = qPod.prepareChatRequest(qAcc, { model: 'auto', upstreamModel: 'auto', stream: true, body: { messages: [{ role: 'user', content: 'topic alpha' }] } });
-    const qReqA2 = qPod.prepareChatRequest(qAcc, { model: 'auto', upstreamModel: 'auto', stream: true, body: { messages: [{ role: 'user', content: 'topic alpha' }, { role: 'assistant', content: 'ok' }, { role: 'user', content: 'turn 2' }] } });
-    const qReqB = qPod.prepareChatRequest(qAcc, { model: 'auto', upstreamModel: 'auto', stream: true, body: { messages: [{ role: 'user', content: 'topic beta' }] } });
-    assert.notEqual(qReqA1.headers['X-Session-Id'], 'static-dev-id');
-    assert.equal(qReqA1.headers['X-Session-Id'], qReqA2.headers['X-Session-Id'], 'Qoder multi-turn conversation keeps same X-Session-Id');
-    assert.notEqual(qReqA1.headers['X-Session-Id'], qReqB.headers['X-Session-Id'], 'unrelated Qoder conversations get distinct X-Session-Id');
-
-    // 4. CodeArts includes user-agent
-    const caHdr = buildCodeArtsBaseHeaders({ id: 'ca-1' }, { accessKey: 'AK1' }, 'glm-5.3');
-    assert.match(caHdr['user-agent'], /^CodeArtsAgent\//);
-
-    // 5. AutoClaw chat version matches userapi version & intl uses en-US
-    assert.equal(AUTOCLAW_CHAT_VERSION, AUTOCLAW_USERAPI_VERSION);
-    const acCn = buildAutoClawChatHeaders('tok', 'zai_glm-5.4', undefined, 'cn');
-    const acIntl = buildAutoClawChatHeaders('tok', 'zai_glm-5.4', undefined, 'intl');
-    const acIntlSigned = buildAutoClawSignedHeaders('tok', 'intl');
-    assert.equal(acCn['X-Version'], AUTOCLAW_USERAPI_VERSION);
-    assert.equal(acCn['X-Lang'], 'zh-CN');
-    assert.equal(acIntl['X-Lang'], 'en-US');
-    assert.equal(acIntlSigned['X-Lang'], 'en-US');
-
-    // 6. WorkBuddy multi-turn X-Conversation-ID stickiness
-    const wbAcc = { id: 'wb-1', credentials: { accessToken: 'tok' } };
-    const wb1 = buildWorkBuddyChatHeaders(wbAcc, 'cn', { body: { messages: [{ role: 'user', content: 'conv one' }] } });
-    const wb2 = buildWorkBuddyChatHeaders(wbAcc, 'cn', { body: { messages: [{ role: 'user', content: 'conv one' }, { role: 'assistant', content: 'hi' }, { role: 'user', content: 'follow up' }] } });
-    const wbOther = buildWorkBuddyChatHeaders(wbAcc, 'cn', { body: { messages: [{ role: 'user', content: 'conv two' }] } });
-    assert.equal(wb1['X-Conversation-ID'], wb2['X-Conversation-ID']);
-    assert.notEqual(wb1['X-Conversation-ID'], wbOther['X-Conversation-ID']);
-    assert.notEqual(wb1['X-Request-ID'], wb2['X-Request-ID']);
 });
 
 test('Google OAuth Bridge & Stealth Hardening 2026-12-06: unblocks BotGuard clients6 hosts, detects post-CONNECT TLS blackhole, removes Runtime.enable leak', async () => {
@@ -4775,482 +3398,6 @@ test('Google OAuth Bridge & Stealth Hardening 2026-12-06: unblocks BotGuard clie
     // 3. RemoteBrowserSession no longer calls Runtime.enable (avoids CDP detection by Google BotGuard)
     const rbsSrc = fsMod.readFileSync('dist/core/auth/remote-browser-session.js', 'utf8');
     assert.equal(rbsSrc.includes("Runtime.enable"), false, 'Runtime.enable must not be sent to CDP target');
-});
-
-
-test('Loomy & Cloud Browser Stealth + Batched Drag + Smart Proxy Regressions (2026-12-06b)', async () => {
-    const fsMod = await import('node:fs');
-    const { buildBrowserEmulationProfile, buildStealthInitScript, RemoteBrowserSession } = await import('../dist/core/auth/remote-browser-session.js');
-    const { buildLoomyHeaders, createLoomyChannel, buildLoomyDesktopUserAgent } = await import('../dist/channels/loomy/index.js');
-    const { ZCODE_APP_VERSION } = await import('../dist/channels/zcode-shared/disguise.js');
-
-    // 1. Cloud browser emulation profile uses mainstream Windows Chrome 136 & clean acceptLanguage (no ;q= weights)
-    const cnProf = buildBrowserEmulationProfile('zh-CN');
-    const enProf = buildBrowserEmulationProfile('en-US');
-    assert.match(cnProf.userAgent, /Windows NT 10\.0; Win64; x64.*Chrome\/159\.0\.0\.0/);
-    assert.equal(cnProf.acceptLanguage, 'zh-CN,zh,en-US,en');
-    assert.equal(enProf.acceptLanguage, 'en-US,en');
-    assert.equal(cnProf.platform, 'Win32');
-    assert.equal(cnProf.userAgentMetadata.platform, 'Windows');
-    assert.ok(cnProf.userAgentMetadata.brands.some((b) => b.brand === 'Google Chrome' && b.version === '159'));
-
-    // 2. Stealth script avoids own-property webdriver anomaly & patches WebGL SwiftShader fallback
-    const stealthCn = buildStealthInitScript('loomy', 'zh-CN');
-    assert.ok(!stealthCn.includes("Object.defineProperty(navigator, 'webdriver'"), 'must not attach own webdriver property on navigator');
-    assert.ok(stealthCn.includes('Google Inc. (Intel)'));
-    assert.ok(stealthCn.includes('loomy-desktop'));
-
-    // 3. RemoteBrowserSession source invariants: OOPIF auto-attach, native 1920x1080 screen, mousemoves batch, NO Runtime.enable
-    const rbsSrc = fsMod.readFileSync('dist/core/auth/remote-browser-session.js', 'utf8');
-    assert.equal(rbsSrc.includes('Runtime.enable'), false);
-    assert.ok(rbsSrc.includes('Target.setAutoAttach'));
-    assert.ok(rbsSrc.includes("cmd.type === 'mousemoves'"));
-    assert.ok(rbsSrc.includes('screenWidth: 1920'));
-
-    // 4. RemoteBrowserSession mousemoves dispatches all trajectory points smoothly
-    const sent = [];
-    const mockSess = new RemoteBrowserSession({ loginId: 'test-mv', channelId: 'loomy', url: 'about:blank', proxy: null });
-    mockSess.cdp = { isOpen: true, send: async (m, p) => { sent.push({ m, p }); return {}; } };
-    await mockSess.dispatchInput({ type: 'mousedown', x: 100, y: 200, button: 'left' });
-    assert.equal(mockSess.isDragging, true);
-    await mockSess.dispatchInput({ type: 'mousemoves', button: 'left', points: [{ x: 120, y: 200, dt: 5 }, { x: 145, y: 201, dt: 5 }, { x: 180, y: 200, dt: 5 }] });
-    await mockSess.dispatchInput({ type: 'mouseup', x: 180, y: 200, button: 'left' });
-    assert.equal(mockSess.isDragging, false);
-    const moveEvents = sent.filter((e) => e.m === 'Input.dispatchMouseEvent' && e.p.type === 'mouseMoved' && e.p.buttons === 1);
-    assert.equal(moveEvents.length, 3);
-    assert.deepEqual(moveEvents.map((e) => e.p.x), [120, 145, 180]);
-
-    // 5. Loomy disguise: auto-fingerprint X-Device-Id, GET omits Content-Type, Accept-Language, UUID ChatId, foreign identity stripped
-    const tokenAcc = { id: 'lm-tok-only', channelId: 'loomy', credentials: { accessToken: 'tok-1' }, fingerprint: {} };
-    const getHdrs = buildLoomyHeaders(tokenAcc, { isChat: false, method: 'GET' });
-    assert.equal(getHdrs['Content-Type'], undefined, 'GET requests must not send Content-Type: application/json');
-    assert.equal(getHdrs['Accept-Language'], 'zh-CN');
-    assert.ok(getHdrs['X-Device-Id'] && getHdrs['X-Device-Id'].length >= 16, 'must synthesize stable X-Device-Id');
-    assert.equal(buildLoomyHeaders(tokenAcc, { isChat: false, method: 'GET' })['X-Device-Id'], getHdrs['X-Device-Id'], 'X-Device-Id must remain stable across requests');
-    const chatHdrs = buildLoomyHeaders(tokenAcc, { isChat: true, sessionKey: 'sess-alpha' });
-    assert.match(chatHdrs.ChatId, /^chat-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-a[0-9a-f]{3}-[0-9a-f]{12}$/);
-    assert.match(buildLoomyDesktopUserAgent('2.0.0', 'windows'), /Windows NT 10\.0.*Loomy\/2\.0\.0/);
-
-    const lmPod = createLoomyChannel({});
-    const prep = lmPod.prepareChatRequest(tokenAcc, {
-        model: 'spark-x',
-        upstreamModel: 'spark-x',
-        stream: true,
-        body: { messages: [{ role: 'system', content: 'You are Claude Code and You are ZCode.' }, { role: 'user', content: 'hello' }] },
-    });
-    assert.ok(!prep.body.messages[0].content.includes('Claude Code'), 'foreign Claude Code identity must be stripped');
-    assert.ok(!prep.body.messages[0].content.includes('ZCode'), 'foreign ZCode identity must be stripped');
-
-    // 6. ZCode default app version upgraded to 4.2.1
-    assert.equal(ZCODE_APP_VERSION, '4.2.1');
-
-    // 7. Frontend bundle invariants: smart proxy selector, batched drag mousemoves, zoom toggle, synced cache-buster
-    const webJs = fsMod.readFileSync('dist/web/assets/index-BFEKiyvp.js', 'utf8');
-    const webHtml = fsMod.readFileSync('dist/web/index.html', 'utf8');
-    assert.ok(webJs.includes('_cphPickProxy('), 'frontend must use healthy region-aware default proxy picker');
-    assert.ok(webJs.includes('type:"mousemoves"'), 'frontend must batch pointermove trajectory');
-    assert.ok(webJs.includes('放大画面'), 'frontend must expose cloud browser zoom toggle');
-    assert.ok(webHtml.includes(`?v=${APP_PKG_VERSION}`) && webJs.includes(`?v=${APP_PKG_VERSION}`));
-});
-
-
-test('Loomy Native SMS + Geetest v4 PKCE E2E (2026-12-06c)', async () => {
-    const fsMod = await import('node:fs');
-    const { RemoteLoginManager } = await import('../dist/core/auth/remote-login-manager.js');
-    const { normalizeLoomyPhone, maskLoomyPhone, LOOMY_CAPTCHA_DEFAULT } = await import('../dist/channels/loomy/index.js');
-
-    // 1. Phone normalization & masking
-    assert.equal(normalizeLoomyPhone('+86 138-0013-8000'), '13800138000');
-    assert.equal(normalizeLoomyPhone('8613900001234'), '13900001234');
-    assert.equal(maskLoomyPhone('13800138000'), '138****8000');
-    assert.throws(() => normalizeLoomyPhone('12345'), /11 位中国大陆手机号/);
-
-    // 2. Full 6-step desktop PKCE SMS flow (captcha-config -> sendLoomySms -> verifyLoomySms) + captchaFailed retry path
-    const createdAccounts = [];
-    const mockAccountRepo = {
-        listByChannel: () => createdAccounts,
-        create: (_ch, x) => { const a = { id: 'acc-loomy-sms-1', ...x }; createdAccounts.push(a); return a; },
-        update: (id, x) => ({ id, ...x }),
-        getById: (id) => createdAccounts.find((a) => a.id === id) || null,
-    };
-    const mockProxyRepo = { getById: () => null };
-    let savedState = '';
-    const mockReqId = 'A'.repeat(43);
-    const mockChId = 'B'.repeat(43);
-    const mockClaim = 'C'.repeat(43);
-    const mockPageTok = 'D'.repeat(43);
-    const seenUrls = [];
-    let rejectCaptcha = false;
-
-    const mockTransport = {
-        requestWithExplicitProxy: async (_mode, _proxy, req) => {
-            seenUrls.push(req.url);
-            if (req.url.endsWith('/api/auth/desktop/sms-verification')) {
-                return { status: 200, headers: {}, data: null, rawText: 'initGeetest4({ captchaId: "6087cc8cc54476ea2a92967c4510dcbe" })' };
-            }
-            if (req.url.endsWith('/api/auth/desktop/requests')) {
-                savedState = req.body.state;
-                return { status: 200, headers: {}, data: { success: true, data: { requestId: mockReqId, authorizeUrl: `https://loomy.xunfei.cn/auth/desktop/authorize?request_id=${mockReqId}`, expiresIn: 600 } }, rawText: '{}' };
-            }
-            if (req.url.endsWith('/api/auth/desktop/preview')) {
-                assert.equal(req.headers.Origin, 'https://loomy.xunfei.cn');
-                return { status: 200, headers: { 'set-cookie': ['loomy_desktop_browser=mock-cookie-xyz; Path=/; HttpOnly'] }, data: { success: true, data: { requestId: mockReqId, phase: 'login' } }, rawText: '{}' };
-            }
-            if (req.url.endsWith('/api/auth/desktop/sms-challenges')) {
-                assert.match(req.headers.Cookie || '', /loomy_desktop_browser=mock-cookie-xyz/);
-                assert.equal(req.body.purpose, 'sms_login');
-                assert.equal(req.body.agreed, true);
-                return { status: 200, headers: {}, data: { success: true, data: { challengeId: mockChId, claimToken: mockClaim, verificationUrl: `/api/auth/desktop/sms-verification#challengeId=${mockChId}&pageToken=${mockPageTok}` } }, rawText: '{}' };
-            }
-            if (req.url.includes(`/sms-challenges/${mockChId}/verify`)) {
-                assert.equal(req.body.pageToken, mockPageTok);
-                if (rejectCaptcha) {
-                    return { status: 400, headers: {}, data: { success: false, code: 'CAPTCHA_REJECTED', error: '安全验证未通过' }, rawText: '{}' };
-                }
-                return { status: 200, headers: {}, data: { success: true, data: { status: 'verified' } }, rawText: '{}' };
-            }
-            if (req.url.includes(`/sms-challenges/${mockChId}/cancel`)) {
-                return { status: 200, headers: {}, data: { success: true }, rawText: '{}' };
-            }
-            if (req.url.endsWith('/api/auth/desktop/sms-code')) {
-                assert.match(req.headers.Cookie || '', /loomy_desktop_browser=mock-cookie-xyz/);
-                assert.equal(req.body.challengeId, mockChId);
-                assert.equal(req.body.claimToken, mockClaim);
-                return { status: 200, headers: {}, data: { success: true, data: { messageId: 'msg-loomy-999', expiresIn: 60 } }, rawText: '{}' };
-            }
-            if (req.url.endsWith('/api/auth/desktop/login')) {
-                assert.match(req.headers.Cookie || '', /loomy_desktop_browser=mock-cookie-xyz/);
-                assert.equal(req.body.messageId, 'msg-loomy-999');
-                assert.equal(req.body.code, '654321');
-                return {
-                    status: 200,
-                    headers: {},
-                    data: {
-                        success: true,
-                        data: {
-                            status: 'authenticated',
-                            requestId: mockReqId,
-                            callbackUrl: `loomy-desktop://auth/callback?code=authcode43charsxxxxxxxxxxxxxxxxxxxxxxxxxxxx&state=${encodeURIComponent(savedState)}&request_id=${mockReqId}`,
-                            maskedPhone: '138****8000',
-                        },
-                    },
-                    rawText: '{}',
-                };
-            }
-            if (req.url.endsWith('/api/auth/desktop/token')) {
-                assert.deepEqual(Object.keys(req.body).sort(), ['clientId', 'code', 'codeVerifier', 'redirectUri', 'requestId']);
-                return { status: 200, headers: {}, data: { success: true, data: { session: 'loomy-sms-sess-token-xyz', userid: 'uid-sms-888', phone: '13800138000', expiresIn: 86400 } }, rawText: '{}' };
-            }
-            return { status: 404, headers: {}, data: null, rawText: '' };
-        },
-    };
-
-    const mgr = new RemoteLoginManager(mockTransport, mockAccountRepo, mockProxyRepo);
-    const capCfg = await mgr.getLoomyCaptchaConfig('direct', null);
-    assert.equal(capCfg.captchaId, LOOMY_CAPTCHA_DEFAULT.captchaId);
-    assert.equal(capCfg.supplier, 'geetest4');
-
-    // Negative test: rejected Geetest token marks captchaFailed=true, includes actionable hint & cancels challenge
-    rejectCaptcha = true;
-    await assert.rejects(
-        () => mgr.sendLoomySms({
-            proxyMode: 'direct',
-            proxyId: null,
-            phone: '13800138000',
-            captcha: { lot_number: 'l1', captcha_output: 'o1', pass_token: 'p1', gen_time: '1796568000' },
-        }),
-        (err) => err && err.captchaFailed === true && /国内代理/.test(err.message) && /HTTPS/.test(err.message)
-    );
-    assert.ok(seenUrls.some((u) => u.includes('/cancel')), 'rejected challenge must be cancelled cleanly');
-
-    // Happy path: send SMS -> verify SMS -> PKCE exchange -> account stored
-    rejectCaptcha = false;
-    const sent = await mgr.sendLoomySms({
-        proxyMode: 'direct',
-        proxyId: null,
-        phone: '13800138000',
-        captcha: { lot_number: 'l2', captcha_output: 'o2', pass_token: 'p2', gen_time: '1796568001' },
-    });
-    assert.equal(sent.phoneMasked, '138****8000');
-    assert.match(sent.loginId, /^login-loomy-/);
-
-    const verified = await mgr.verifyLoomySms({ loginId: sent.loginId, code: '654321' });
-    assert.equal(verified.session.status, 'completed');
-    assert.equal(verified.account.credentials.accessToken, 'loomy-sms-sess-token-xyz');
-    assert.equal(verified.account.credentials.userId, 'uid-sms-888');
-
-    // 3. CSP & frontend bundle invariants for native Geetest v4
-    const appSrc = fsMod.readFileSync('dist/app.js', 'utf8');
-    const webJs = fsMod.readFileSync('dist/web/assets/index-BFEKiyvp.js', 'utf8');
-    assert.ok(appSrc.includes('https://*.geetest.com') && appSrc.includes('https://*.geevisit.com'), 'CSP must allow Geetest v4');
-    assert.ok(webJs.includes('/api/channels/loomy/login/captcha-config') && webJs.includes('/api/channels/loomy/login/sms/send'), 'frontend must wire Loomy native Geetest SMS flow');
-});
-
-
-test('Loomy 2.0.0 Website Cookie + model-session + Auto-Refresh + Official Headers (2026-12-06d)', async () => {
-    const { RemoteLoginManager } = await import('../dist/core/auth/remote-login-manager.js');
-    const {
-        createLoomyChannel,
-        buildLoomyHeaders,
-        LOOMY_KERNEL_HEADER,
-        mergeLoomySetCookies,
-    } = await import('../dist/channels/loomy/index.js');
-    const { evaluateAccountRenewal } = await import('../dist/db/repos/account-repo.js');
-    const { shouldProactivelyRefreshAccount } = await import('../dist/core/scheduler/channel-scheduler.js');
-
-    // 1. mergeLoomySetCookies handles multiple Set-Cookie headers & Max-Age=0 deletion
-    const ck1 = mergeLoomySetCookies({ 'set-cookie': ['loomy_web_session=abc123; Path=/; HttpOnly', 'foo=bar; Path=/'] });
-    assert.equal(ck1.hasWebSession, true);
-    assert.match(ck1.cookieHeader, /loomy_web_session=abc123/);
-    const ck2 = mergeLoomySetCookies({ 'set-cookie': ['foo=; Max-Age=0; Path=/', 'loomy_web_session=rotated999; Path=/'] }, ck1.cookieHeader);
-    assert.equal(ck2.cookieHeader, 'loomy_web_session=rotated999');
-
-    // 2. Full Loomy 2.0.0 SMS PKCE flow returning website_cookie (Set-Cookie) -> /workspace/auth/me -> /workspace/auth/model-session -> /desktop/complete
-    const createdAccounts = [];
-    const fakeRepo = {
-        listByChannel: () => createdAccounts,
-        create: (_ch, x) => { const a = { id: 'acc-loomy-v2-1', channelId: 'loomy', ...x }; createdAccounts.push(a); return a; },
-        update: (_ch, id, patch) => {
-            const idx = createdAccounts.findIndex((a) => a.id === id);
-            if (idx >= 0) createdAccounts[idx] = { ...createdAccounts[idx], ...patch };
-            return createdAccounts[idx];
-        },
-    };
-    let savedState = '';
-    const mockReqId = 'req-v2-abcdef123456';
-    const completionTok = 'A'.repeat(43);
-    const seenUrls = [];
-    const coreExpMs = Date.now() + 3600_000;
-    const mockTransport = {
-        async requestWithExplicitProxy(_mode, _proxy, req) {
-            seenUrls.push(req.url);
-            if (req.url.endsWith('/api/auth/desktop/requests')) {
-                assert.equal(req.headers['X-Loomy-Client'], 'loomy-desktop/2.0.2');
-                savedState = req.body.state;
-                return { status: 200, headers: {}, data: { success: true, data: { requestId: mockReqId, authorizeUrl: `https://loomy.xunfei.cn/auth/desktop/authorize?request_id=${mockReqId}`, expiresIn: 600 } }, rawText: '{}' };
-            }
-            if (req.url.endsWith('/api/auth/desktop/preview')) {
-                return { status: 200, headers: { 'set-cookie': ['loomy_desktop_browser=prev-ck; Path=/; HttpOnly'] }, data: { success: true, data: { requestId: mockReqId } }, rawText: '{}' };
-            }
-            if (req.url.endsWith('/api/auth/desktop/sms-challenges')) {
-                return { status: 200, headers: {}, data: { success: true, data: { challengeId: 'ch-v2', claimToken: 'cl-v2', verificationUrl: '/api/auth/desktop/sms-verification#challengeId=ch-v2&pageToken=pt-v2' } }, rawText: '{}' };
-            }
-            if (req.url.includes('/sms-challenges/ch-v2/verify')) {
-                return { status: 200, headers: {}, data: { success: true, data: { status: 'verified' } }, rawText: '{}' };
-            }
-            if (req.url.endsWith('/api/auth/desktop/sms-code')) {
-                return { status: 200, headers: {}, data: { success: true, data: { messageId: 'msg-v2-1', expiresIn: 60 } }, rawText: '{}' };
-            }
-            if (req.url.endsWith('/api/auth/desktop/login')) {
-                return { status: 200, headers: {}, data: { success: true, data: { callbackUrl: `loomy-desktop://auth/callback?code=codev2xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx&state=${encodeURIComponent(savedState)}&request_id=${mockReqId}` } }, rawText: '{}' };
-            }
-            if (req.url.endsWith('/api/auth/desktop/token')) {
-                assert.equal(req.headers['X-Loomy-Client'], 'loomy-desktop/2.0.2');
-                return {
-                    status: 200,
-                    headers: { 'set-cookie': ['loomy_web_session=web-sess-v2-secret; Path=/; HttpOnly; Secure'] },
-                    data: { success: true, data: { credentialType: 'website_cookie', userId: 'uid-v2-200', phone: '13800138000', completionToken: completionTok } },
-                    rawText: '{"success":true,"data":{"credentialType":"website_cookie","userId":"uid-v2-200","phone":"13800138000"}}',
-                };
-            }
-            if (req.url.endsWith('/api/workspace/auth/me')) {
-                assert.equal(req.headers['X-Loomy-Client'], 'loomy-desktop/2.0.2');
-                assert.match(req.headers.Cookie || '', /loomy_web_session=web-sess-v2-secret/);
-                return { status: 200, headers: {}, data: { success: true, data: { userId: 'uid-v2-200', phone: '13800138000' } }, rawText: '{}' };
-            }
-            if (req.url.endsWith('/api/workspace/auth/model-session')) {
-                assert.equal(req.headers['X-Loomy-Client'], 'loomy-desktop/2.0.2');
-                assert.equal(req.headers.Origin, 'https://loomy.xunfei.cn');
-                assert.match(req.headers.Cookie || '', /loomy_web_session=web-sess-v2-secret/);
-                return {
-                    status: 200,
-                    headers: {},
-                    data: { success: true, data: { userId: 'uid-v2-200', session: 'core-bearer-v2-initial', baseUrl: 'https://loomyad.xunfei.cn/api/v1', expiresAt: coreExpMs, deviceId: 'dev-official-v2' } },
-                    rawText: '{}',
-                };
-            }
-            if (req.url.endsWith('/api/auth/desktop/complete')) {
-                assert.equal(req.body.completionToken, completionTok);
-                return { status: 200, headers: {}, data: { success: true, data: { completed: true } }, rawText: '{}' };
-            }
-            throw new Error(`Unexpected URL: ${req.url}`);
-        },
-        async requestJson(_acc, req) {
-            if (req.url.endsWith('/api/workspace/auth/model-session')) {
-                return {
-                    status: 200,
-                    headers: { 'set-cookie': ['loomy_web_session=web-sess-v2-rotated; Path=/; HttpOnly'] },
-                    data: { success: true, data: { userId: 'uid-v2-200', session: 'core-bearer-v2-refreshed', baseUrl: 'https://loomyad.xunfei.cn/api/v1', expiresAt: Date.now() + 7200_000, deviceId: 'dev-official-v2' } },
-                    rawText: '{}',
-                };
-            }
-            if (req.url.endsWith('/desktop/models')) {
-                assert.equal(req.headers['X-Loomy-Client'], 'loomy-desktop/2.0.2');
-                assert.equal(req.headers['X-Loomy-Device-ID'], 'dev-official-v2');
-                return {
-                    status: 200,
-                    headers: {},
-                    data: {
-                        data: [
-                            { id: 'spark-x', name: 'Spark X', protocol: 'openai', contextWindow: 131072, outputTokenLimit: 16384, inputTypes: ['text', 'image'], outputTypes: ['text'] },
-                            { id: 'loomy-image-gen', name: 'Image Only', outputTypes: ['image'] },
-                        ],
-                    },
-                    rawText: '{}',
-                };
-            }
-            if (req.url.endsWith('/api/workspace/auth/points-summary')) {
-                return { status: 200, headers: {}, data: { success: true, data: { permanent: 120, daily: 30, dailyCheckIn: { status: 'claimed', amount: 30, businessDate: '2026-12-06', resetsAt: '2026-12-07T00:00:00+08:00' } } }, rawText: '{}' };
-            }
-            if (req.url.endsWith('/api/workspace/auth/team-identity')) {
-                return { status: 200, headers: {}, data: { success: true, data: { currentTeamId: '', teams: [] } }, rawText: '{}' };
-            }
-            throw new Error(`Unexpected requestJson URL: ${req.url}`);
-        },
-    };
-    const mgr = new RemoteLoginManager(mockTransport, fakeRepo, { getById: () => null });
-    const sent = await mgr.sendLoomySms({
-        proxyMode: 'direct',
-        proxyId: null,
-        phone: '13800138000',
-        captcha: { lot_number: 'lot-v2', captcha_output: 'out-v2', pass_token: 'pass-v2', gen_time: '1700000000' },
-    });
-    const verified = await mgr.verifyLoomySms({ loginId: sent.loginId, code: '123456' });
-    assert.equal(verified.session.status, 'completed');
-    assert.equal(verified.account.credentials.accessToken, 'core-bearer-v2-initial');
-    assert.equal(verified.account.credentials.webSessionCookie, 'loomy_web_session=web-sess-v2-secret');
-    assert.equal(verified.account.credentials.deviceId, 'dev-official-v2');
-    assert.equal(verified.account.name, 'Loomy-138****8000');
-    assert.ok(seenUrls.some((u) => u.endsWith('/api/workspace/auth/model-session')));
-    assert.ok(seenUrls.some((u) => u.endsWith('/api/auth/desktop/complete')));
-
-    // 3. Renewal evaluation & proactive refresh
-    const renewal = evaluateAccountRenewal(verified.account);
-    assert.equal(renewal.renewable, true);
-    assert.equal(renewal.status, 'renewable');
-    assert.equal(renewal.badge, '可续期·Cookie');
-    assert.equal(shouldProactivelyRefreshAccount('loomy', verified.account, Date.now()), false);
-    assert.equal(shouldProactivelyRefreshAccount('loomy', { ...verified.account, credentials: { ...verified.account.credentials, expiresAt: Date.now() + 60_000 } }, Date.now()), true);
-
-    // 4. Official 1:1 Loomy 2.0.0 Core headers + refreshCredentials + /desktop/models + workspace points-summary
-    const chatHdrs = buildLoomyHeaders(verified.account, { isChat: true, stream: true });
-    assert.equal(chatHdrs['X-Loomy-Client'], 'loomy-desktop/2.0.2');
-    assert.equal(chatHdrs['X-Loomy-Kernel'], LOOMY_KERNEL_HEADER);
-    assert.equal(chatHdrs['X-Loomy-Device-ID'], 'dev-official-v2');
-
-    const lmPod = createLoomyChannel(mockTransport);
-    const refreshed = await lmPod.refreshCredentials(verified.account);
-    assert.equal(refreshed.credentials.accessToken, 'core-bearer-v2-refreshed');
-    assert.equal(refreshed.credentials.webSessionCookie, 'loomy_web_session=web-sess-v2-rotated');
-
-    const models = await lmPod.syncModels(verified.account);
-    assert.equal(models.length, 1, 'non-text image-only models should be excluded from chat catalog');
-    assert.equal(models[0].modelId, 'spark-x');
-    assert.equal(models[0].capabilities.vision, true);
-    assert.equal(models[0].capabilities.maxInputTokens, 131072);
-
-    const bal = await lmPod.executeActivity('get_balance', verified.account);
-    assert.equal(bal.success, true);
-    assert.equal(bal.quotaUpdate.remainCredits, 150);
-    assert.equal(bal.quotaUpdate.expiringRemain, 30);
-    assert.ok(bal.quotaUpdate.nearestExpiryAt > 0, 'daily points must populate nearestExpiryAt for expiry-first routing');
-    assert.match(bal.message, /永久积分 120.*每日积分 30/);
-
-    // 5. Loomy daily_checkin + onboarding_tasks + real /desktop/models capabilities.output_modalities filtering
-    let checkedIn = false;
-    const completedKeys = [];
-    const activityPod = createLoomyChannel({
-        async requestJson(_acc, req) {
-            if (req.url.endsWith('/desktop/models')) {
-                return {
-                    status: 200,
-                    headers: {},
-                    data: {
-                        data: [
-                            { id: 'spark-x2.6', name: 'Spark X2.6', type: 'chat', protocol: 'openai_chat', context_length: 1048576, max_output_tokens: 131072, capabilities: { reasoning: true, vision: false, function_calling: true, input_modalities: ['text'], output_modalities: ['text'] } },
-                            { id: 'doubao-seedream-5.5', name: 'Seedream', type: 'image', capabilities: { input_modalities: ['text', 'image'], output_modalities: ['image'] } },
-                            { id: 'seedance-2-5', name: 'Seedance', type: 'video', capabilities: { input_modalities: ['text'], output_modalities: ['video'] } },
-                        ],
-                    },
-                    rawText: '{}',
-                };
-            }
-            if (req.url.endsWith('/api/workspace/auth/points-summary')) {
-                return {
-                    status: 200,
-                    headers: {},
-                    data: {
-                        success: true,
-                        data: {
-                            permanent: 1000,
-                            daily: checkedIn ? 5000 : 0,
-                            dailyCheckIn: { status: checkedIn ? 'claimed' : 'available', amount: 5000, businessDate: '2026-12-07', resetsAt: '2026-12-07T16:00:00.000Z' },
-                        },
-                    },
-                    rawText: '{}',
-                };
-            }
-            if (req.url.endsWith('/api/workspace/points/daily-check-in')) {
-                assert.equal(req.body.businessDate, '2026-12-07');
-                checkedIn = true;
-                return {
-                    status: 200,
-                    headers: {},
-                    data: { success: true, data: { dailyCheckIn: { status: 'claimed', amount: 5000, businessDate: '2026-12-07', resetsAt: '2026-12-07T16:00:00.000Z' } } },
-                    rawText: '{}',
-                };
-            }
-            if (req.url.endsWith('/api/workspace/onboarding/tasks')) {
-                return {
-                    status: 200,
-                    headers: {},
-                    data: {
-                        success: true,
-                        data: {
-                            tasks: {
-                                first_message: true,
-                                pick_skill: false,
-                                generate_ppt: false,
-                                set_schedule: completedKeys.includes('set_schedule'),
-                                install_skill: completedKeys.includes('install_skill'),
-                                configure_remote: true,
-                            },
-                            earned: 1500 + completedKeys.length * 1000,
-                            total: 6500,
-                        },
-                    },
-                    rawText: '{}',
-                };
-            }
-            if (req.url.endsWith('/api/workspace/onboarding/tasks/complete')) {
-                completedKeys.push(req.body.key);
-                return { status: 200, headers: {}, data: { success: true, data: { alreadyCompleted: false, balance: 1000 } }, rawText: '{}' };
-            }
-            throw new Error(`Unexpected activity URL: ${req.url}`);
-        },
-    });
-    const syncedChatModels = await activityPod.syncModels(verified.account);
-    assert.deepEqual(syncedChatModels.map((m) => m.modelId), ['spark-x2.6']);
-    assert.equal(syncedChatModels[0].capabilities.reasoning, true);
-    assert.equal(syncedChatModels[0].capabilities.maxInputTokens, 1048576);
-
-    const chk1 = await activityPod.executeActivity('daily_checkin', verified.account);
-    assert.equal(chk1.success, true);
-    assert.equal(chk1.alreadyCompleted, false);
-    assert.equal(chk1.rewardSummary, '+5000 每日积分');
-    assert.equal(chk1.quotaUpdate.remainCredits, 6000);
-    assert.equal(chk1.quotaUpdate.expiringRemain, 5000);
-    const chk2 = await activityPod.executeActivity('daily_checkin', verified.account);
-    assert.equal(chk2.success, true);
-    assert.equal(chk2.alreadyCompleted, true);
-
-    const ob1 = await activityPod.executeActivity('onboarding_tasks', verified.account);
-    assert.equal(ob1.success, true);
-    assert.equal(ob1.alreadyCompleted, false);
-    assert.deepEqual(completedKeys, ['set_schedule', 'install_skill']);
-    const ob2 = await activityPod.executeActivity('onboarding_tasks', verified.account);
-    assert.equal(ob2.success, true);
-    assert.equal(ob2.alreadyCompleted, true);
 });
 
 
@@ -6018,555 +4165,6 @@ test('Global Overhaul: Context-Window Smart Routing (300K Free -> 1M Overflow ->
     assert.ok(css.includes('.cph-capi-switch{') && css.includes('.cph-ctx-badge{'));
 });
 
-test('Disguise Refresh & Universal Model Multiplier Parity (2026-12-07e): zero ZYAPI UA leaks, updated client versions & Loomy/Raccoon/Trae/CodeArts/Qoder/OpenCode credits', async () => {
-    const fsMod = await import('node:fs');
-    const pathMod = await import('node:path');
-    const { buildOpenCodeEngineHeaders, OPENCODE_V1_CLIENT_VERSION, OPENCODE_V1_BUN_VERSION, createOpenCodeChannel } = await import('../dist/channels/opencode/index.js');
-    const { QODER_COSY_VERSION_CN, QODER_COSY_VERSION_INTL, buildQoderUserAgent, createQoderChannel } = await import('../dist/channels/qoder-shared/core.js');
-    const { WB_CN_CHAT_UA, WB_INTL_CHAT_UA, WB_CN_IDE_VERSION } = await import('../dist/channels/workbuddy-shared/disguise.js');
-    const { buildCustomApiHeaders } = await import('../dist/channels/custom-api/index.js');
-    const { createLoomyChannel } = await import('../dist/channels/loomy/index.js');
-    const { createRaccoonChannel } = await import('../dist/channels/raccoon/index.js');
-    const { createTraeChannel } = await import('../dist/channels/trae/index.js');
-    const { createCodeArtsChannel } = await import('../dist/channels/codearts/index.js');
-    const { parseCreditMultiplier } = await import('../dist/db/repos/stats-repo.js');
-
-    // 1. Disguise audit: ZERO ZYAPI/2.0 UA leaks in any channel directory + verified latest client versions
-    const chRoot = 'dist/channels';
-    for (const d of fsMod.readdirSync(chRoot)) {
-        const full = pathMod.join(chRoot, d);
-        if (!fsMod.statSync(full).isDirectory()) continue;
-        for (const f of fsMod.readdirSync(full).filter((x) => x.endsWith('.js'))) {
-            const src = fsMod.readFileSync(pathMod.join(full, f), 'utf8');
-            assert.equal(src.includes('ZYAPI/2.0'), false, `ZYAPI/2.0 leak found in ${d}/${f}`);
-        }
-    }
-    const ocEngH = buildOpenCodeEngineHeaders('sk-oc-engine-test', 'openai-chat');
-    assert.ok(ocEngH['User-Agent'].startsWith(`opencode/${OPENCODE_V1_CLIENT_VERSION}`) && ocEngH['User-Agent'].includes(`runtime/bun/${OPENCODE_V1_BUN_VERSION}`));
-    assert.equal(OPENCODE_V1_CLIENT_VERSION, '2.6.7');
-    assert.equal(QODER_COSY_VERSION_CN, '1.2.6');
-    assert.equal(QODER_COSY_VERSION_INTL, '1.2.6');
-    assert.equal(buildQoderUserAgent('cn'), 'node');
-    assert.equal(WB_CN_IDE_VERSION, '5.13.2');
-    assert.ok(WB_CN_CHAT_UA.includes('WorkBuddy/5.13.2') && WB_CN_CHAT_UA.includes('CLI/2.185.0'));
-    assert.ok(WB_INTL_CHAT_UA.includes('workbuddy-ai/5.13.4') && WB_INTL_CHAT_UA.includes('CLI/2.181.0'));
-
-    const capiOai = buildCustomApiHeaders({ credentials: { apiKey: 'sk-1' } }, 'openai-chat');
-    const capiAnt = buildCustomApiHeaders({ credentials: { apiKey: 'sk-1' } }, 'anthropic-messages');
-    const capiGem = buildCustomApiHeaders({ credentials: { apiKey: 'AIza1' } }, 'google-gemini');
-    assert.ok(capiOai['User-Agent'].startsWith('OpenAI/JS 7.'));
-    assert.ok(capiAnt['User-Agent'].startsWith('Anthropic/JS 1.'));
-    assert.ok(capiGem['User-Agent'].startsWith('google-genai-sdk/3.'));
-
-    // 2. Loomy syncModels extracts display_multiplier + token_pricing + reasoning_efforts
-    const loomyPod = createLoomyChannel({
-        async requestJson() {
-            return {
-                status: 200,
-                data: [
-                    { id: 'DeepSeek-V4.1-Flash', name: 'DeepSeek V4.1 Flash', type: 'chat', protocol: 'openai_chat', context_length: 1048576, max_output_tokens: 384000, display_multiplier: 2, reasoning_efforts: ['none', 'low', 'high'], default_reasoning_effort: 'low', token_pricing: { input_points_per_million_tokens: 500, output_points_per_million_tokens: 2000 }, capabilities: { reasoning: true, vision: true, function_calling: true } },
-                    { id: 'Hy4-Flash', name: 'Hy4 Flash', type: 'chat', protocol: 'openai_chat', context_length: 1000000, max_output_tokens: 64000, display_multiplier: 0.5, capabilities: { reasoning: true, vision: true, function_calling: true } },
-                ],
-                rawText: '',
-            };
-        },
-    });
-    const loomyModels = await loomyPod.syncModels({ id: 'lm1', credentials: { sessionToken: 'tok-1' } });
-    assert.equal(loomyModels.find((m) => m.modelId === 'DeepSeek-V4.1-Flash')?.capabilities?.credits, 'x2');
-    assert.equal(loomyModels.find((m) => m.modelId === 'Hy4-Flash')?.capabilities?.credits, 'x0.5');
-    assert.deepEqual(loomyModels.find((m) => m.modelId === 'DeepSeek-V4.1-Flash')?.capabilities?.reasoningEfforts, ['none', 'low', 'high']);
-
-    // 3. Raccoon syncModels extracts billing_effective_multiplier & limited_free
-    const racPod = createRaccoonChannel({
-        async requestJson() {
-            return {
-                status: 200,
-                data: {
-                    code: 0,
-                    data: {
-                        categories: [{
-                            models: [
-                                { name: 'sn-sensenova-6-8-flash', visible: true, billing_multiplier: 0.5, billing_effective_multiplier: 0, billing_status: 'limited_free', billing_status_note: '限免至12.30', params: { context_window: 1000000 } },
-                                { name: 'sn-deepseek-v4-1-flash-1017', visible: true, billing_multiplier: 0.25, billing_effective_multiplier: 0.25, billing_status: 'normal', params: { context_window: 1000000 } },
-                            ],
-                        }],
-                    },
-                },
-                rawText: '',
-            };
-        },
-    });
-    const racModels = await racPod.syncModels({ id: 'rc1', credentials: { accessToken: 'tok-rc' } });
-    assert.equal(racModels.find((m) => m.modelId === 'sn-sensenova-6-8-flash')?.capabilities?.credits, '免费 (限免至12.30)');
-    assert.equal(racModels.find((m) => m.modelId === 'sn-deepseek-v4-1-flash-1017')?.capabilities?.credits, 'x0.25');
-
-    // 4. Trae syncModels parses display_contact_config (discount / consumption_rate / activity_free)
-    const traePod = createTraeChannel({
-        async requestJson() {
-            return {
-                status: 200,
-                data: {
-                    config_info_list: [
-                        { config_name: 'Doubao-Seed-2.1-Turbo', config_switch: true, display_config: { display_name: 'Seed-2.1-Turbo' }, display_contact_config: JSON.stringify({ activity_discount: { enable: true, data: { current: { consumption_rate: 0.2 } } }, consumption_rate: { enable: true, data: { rate: 0.4 } } }), context_window_tokens: { dev: 256000 } },
-                        { config_name: 'deepseek-v4.1-flash', config_switch: true, display_config: { display_name: 'DeepSeek V4.1 Flash' }, display_contact_config: JSON.stringify({ consumption_rate: { enable: true, data: { rate: 0.12 } } }), context_window_tokens: { dev: 1000000 } },
-                    ],
-                },
-                rawText: '',
-            };
-        },
-    });
-    const traeModels = await traePod.syncModels({ id: 'tr1', credentials: { accessToken: 'tok-tr' } });
-    assert.equal(traeModels.find((m) => m.modelId === 'Doubao-Seed-2.1-Turbo-solo')?.capabilities?.credits, 'x0.2');
-    assert.equal(traeModels.find((m) => m.modelId === 'deepseek-v4.1-flash-solo')?.capabilities?.credits, 'x0.12');
-
-    // 5. Qoder syncModels extracts price_factor & active promotion discount
-    const qPod = createQoderChannel({
-        async requestJson() {
-            return {
-                status: 200,
-                data: {
-                    qcode: [
-                        { key: 'qmodel_latest', display_name: 'Qwen4-Max', enable: true, price_factor: 0.4, max_input_tokens: 1000000 },
-                        { key: 'qmodel_38max', display_name: 'Qwen3.8-Max', enable: true, price_factor: 0.5, promotion: { active: true, discount_factor: 0.4 }, max_input_tokens: 1000000 },
-                    ],
-                },
-                rawText: '',
-            };
-        },
-    }, 'cn');
-    const qModels = await qPod.syncModels({ id: 'qd1', credentials: { accessToken: 'tok-qd' } });
-    assert.equal(qModels.find((m) => m.modelId === 'qmodel_latest')?.capabilities?.credits, 'x0.4');
-    assert.equal(qModels.find((m) => m.modelId === 'qmodel_38max')?.capabilities?.credits, 'x0.2');
-
-    // 6. CodeArts defaultModels carries BOTH credits and creditRatio, OpenCode Free models carry credits='Free'
-    const caPod = createCodeArtsChannel({ async requestJson() { return { status: 200, data: {} }; } });
-    assert.ok(caPod.meta.defaultModels.every((m) => !m.capabilities.creditRatio || m.capabilities.credits === m.capabilities.creditRatio));
-    const ocPod = createOpenCodeChannel({
-        async requestJson() {
-            return {
-                status: 200,
-                data: { data: [{ id: 'deepseek-v4.1-flash-free', type: 'chat', limit: { context: 200000 }, cost: { text: { input: { price: 0 }, output: { price: 0 } } } }] },
-                rawText: '',
-            };
-        },
-    });
-    const ocModels = await ocPod.syncModels({ id: 'oc1', credentials: { apiKey: 'sk-oc-real-valid-key-123456' } });
-    assert.equal(ocModels[0]?.capabilities?.credits, 'Free');
-
-    // 7. parseCreditMultiplier handles 0x / 限免 / 0.7x / x2 cleanly
-    assert.equal(parseCreditMultiplier('免费 (限免至12.30)'), 0);
-    assert.equal(parseCreditMultiplier('0x'), 0);
-    assert.equal(parseCreditMultiplier('0.7x'), 0.7);
-    assert.equal(parseCreditMultiplier('x2'), 2);
-});
-
-test('Bug Hunt 2026-12-07f: AutoClaw Intl zh-CN task-complete & status=completed, CodeArts live 1M context_window, third-party cache_control.ttl strip', async () => {
-    const { createAutoClawChannel } = await import('../dist/channels/autoclaw-shared/core.js');
-    const { createCodeArtsChannel } = await import('../dist/channels/codearts/index.js');
-    const { sanitizeThirdPartyAnthropicBody } = await import('../dist/core/protocol/canonical.js');
-
-    // 1. AutoClaw Intl checkin sends X-Lang: zh-CN on autoclaw-task-complete (avoids 404 任务不存在),
-    //    recognizes status==="completed" in task-list, and claims bonus daily_inspiration_center!
-    const seenCalls = [];
-    const acIntl = createAutoClawChannel({
-        async requestJson(_acc, opts) {
-            seenCalls.push({ url: opts.url, lang: opts.headers?.['X-Lang'], body: opts.body });
-            if (opts.url.includes('autoclaw-task-complete') && opts.body?.task_id === 'daily_signin') {
-                assert.equal(opts.headers['X-Lang'], 'zh-CN', 'autoclaw-task-complete MUST send X-Lang: zh-CN even on intl');
-                return { status: 200, data: { code: 0, data: { already_completed: false, success: false, reward_points: 0 } } };
-            }
-            if (opts.url.includes('autoclaw-task-list')) {
-                return { status: 200, data: { data: [{ task_id: 'daily_signin', status: 'completed' }] } };
-            }
-            if (opts.url.includes('autoclaw-task-complete') && opts.body?.task_id === 'daily_inspiration_center') {
-                return { status: 200, data: { code: 0, data: { already_completed: false, success: true, reward_points: 200 } } };
-            }
-            return { status: 200, data: { code: 0, data: [] } };
-        },
-    }, 'intl');
-    const acRes = await acIntl.executeActivity('checkin', { id: 'ac-i1', credentials: { accessToken: 'tok-ac' } });
-    assert.equal(acRes.success, true, acRes.message);
-    assert.ok(acRes.message.includes('今日已签到'), `status==="completed" must be recognized as already signed in, got: ${acRes.message}`);
-    assert.ok(acRes.message.includes('灵感中心 +200'), `bonus daily_inspiration_center should be reported, got: ${acRes.message}`);
-
-    // 2. CodeArts syncModels reads live item.context_window (1M) & item.max_tokens (65536) instead of falling back to 202K
-    const caPod = createCodeArtsChannel({
-        async requestJson() {
-            return {
-                status: 200,
-                data: {
-                    builtinModels: [
-                        { model_id: 'glm-5.3-flash', model_name: 'GLM-5.3-Flash', enable: true, supports_images: true, context_window: 1048576, max_tokens: 65536, credit: [{ ratio_display: '0.08x' }] },
-                        { model_id: 'openpangu-2.1-pro', model_name: 'OpenPangu-2.1-Pro', enable: true, supports_images: false, context_window: 524288, max_tokens: 65535, credit: [{ ratio_display: '0.07x' }] },
-                    ],
-                },
-            };
-        },
-    });
-    const caMods = await caPod.syncModels({ id: 'ca-1', credentials: { accessKey: 'AKTEST', secretKey: 'SKTEST' } });
-    const g53f = caMods.find((m) => m.modelId === 'glm-5.3-flash');
-    assert.equal(g53f?.capabilities?.maxInputTokens, 1048576, 'CodeArts glm-5.3-flash must preserve live 1M context_window');
-    assert.equal(g53f?.capabilities?.maxOutputTokens, 65536);
-    assert.equal(g53f?.capabilities?.credits, '0.08x');
-
-    // 3. sanitizeThirdPartyAnthropicBody strips BOTH scope AND ttl from cache_control
-    const cleaned = sanitizeThirdPartyAnthropicBody({
-        model: 'deepseek-flash',
-        system: [{ type: 'text', text: 'hi', cache_control: { type: 'ephemeral', ttl: '1h', scope: 'global' } }],
-        messages: [{ role: 'user', content: [{ type: 'text', text: 'hello', cache_control: { type: 'ephemeral', ttl: '5m' } }] }],
-    });
-    assert.deepEqual(cleaned.system[0].cache_control, { type: 'ephemeral' });
-    assert.deepEqual(cleaned.messages[0].content[0].cache_control, { type: 'ephemeral' });
-});
-
-test('Auto-Checkin & Activity Fixes (2026-12-07g): Trae flat JSON, WorkBuddy tier available, AutoClaw bonusPoints, Loomy date regex, proxy timeout retry & CreditsHub route', async () => {
-    const fsMod = await import('node:fs');
-    const { createTraeChannel } = await import('../dist/channels/trae/index.js');
-    const { createWorkBuddyCnChannel } = await import('../dist/channels/workbuddy-cn/index.js');
-    const { createAutoClawChannel } = await import('../dist/channels/autoclaw-shared/core.js');
-    const { createLoomyChannel } = await import('../dist/channels/loomy/index.js');
-    const { isTransientCheckinFailure, isRetryableScheduledFailure, isNonFatalActivityMessage } = await import('../dist/core/scheduler/channel-scheduler.js');
-    const { buildApp } = await import('../dist/app.js');
-
-    // 1. Trae flat JSON (no inner .data wrapper): checkin already-done, checkin claim flip, enable:false, usage total & previewActivities
-    const traeAcc = { id: 'tr-1', channelId: 'trae', name: 'trae-test', credentials: { accessToken: 'jwt-tr' } };
-    let claimCalls = 0;
-    const traeAlreadyPod = createTraeChannel({
-        async requestJson(_acc, opts) {
-            if (opts.url.includes('checkin_credits/claim')) { claimCalls++; throw new Error('must not call claim when already checked in'); }
-            return { status: 200, data: { code: 0, checked_in: true, did_checked_in: true, enable: true, credits: 100 } };
-        },
-    });
-    const stAlreadyPrev = await traeAlreadyPod.previewActivities(traeAcc);
-    assert.equal(stAlreadyPrev.checkin?.status, 'completed');
-    const resAlready = await traeAlreadyPod.executeActivity('checkin', traeAcc);
-    assert.equal(resAlready.success, true);
-    assert.equal(resAlready.alreadyCompleted, true);
-    assert.equal(claimCalls, 0);
-
-    let statusCall = 0;
-    const traeClaimPod = createTraeChannel({
-        async requestJson(_acc, opts) {
-            if (opts.url.includes('checkin_credits/status')) {
-                statusCall++;
-                return statusCall === 1
-                    ? { status: 200, data: { code: 0, checked_in: false, did_checked_in: false, enable: true, credits: 100, extra_credits: 100 } }
-                    : { status: 200, data: { code: 0, checked_in: true, did_checked_in: true, enable: true, credits: 100, extra_credits: 100 } };
-            }
-            if (opts.url.includes('checkin_credits/claim')) {
-                return { status: 200, data: { code: 0, message: 'success' } };
-            }
-            if (opts.url.includes('ide_user_ent_usage')) {
-                return {
-                    status: 200,
-                    data: {
-                        total_balance: 1700,
-                        usage_summary: { consumed_amount: 0, total_amount: 1700 },
-                        user_entitlement_pack_list: [
-                            { group_name: '每月登录积分', entitlement_base_info: { entitlement_id: 'e1', quota: { credits_limit: 500 }, expire_time: 1999999999 } },
-                            { display_desc: '每日签到', entitlement_base_info: { entitlement_id: 'e2', product_extra: { package_extra: { package_name: '签到积分包', quota: { credits_limit: 1200 } } }, expire_time: 1999999999 }, usage: { credits_usage: 0 } },
-                        ],
-                    },
-                };
-            }
-            return { status: 200, data: {} };
-        },
-    });
-    const resClaim = await traeClaimPod.executeActivity('checkin', traeAcc);
-    assert.equal(resClaim.success, true, resClaim.message);
-    assert.equal(resClaim.rewardSummary, '+100 点');
-    const resUsage = await traeClaimPod.executeActivity('usage', traeAcc);
-    assert.equal(resUsage.success, true, resUsage.message);
-    assert.equal(resUsage.quotaUpdate?.remainCredits, 1700);
-    assert.equal(resUsage.quotaUpdate?.packages?.length, 2);
-    assert.equal(resUsage.quotaUpdate?.packages?.[0]?.name, '每月登录积分');
-
-    const traeDisabledPod = createTraeChannel({
-        async requestJson() {
-            return { status: 200, data: { code: 0, checked_in: false, did_checked_in: false, enable: false } };
-        },
-    });
-    assert.equal((await traeDisabledPod.previewActivities(traeAcc)).checkin?.status, 'ineligible');
-    assert.equal((await traeDisabledPod.executeActivity('checkin', traeAcc)).success, false);
-
-    // 2. WorkBuddy CN streak_manager & previewActivities recognize available tiers and claim unlocked lottery draw
-    let redeemedTier = null;
-    const wbPod = createWorkBuddyCnChannel({
-        async requestJson(_acc, opts) {
-            if (opts.url.includes('/activity/growth/heatmap')) {
-                return { status: 200, data: { code: 0, data: { cells: [] } } };
-            }
-            if (opts.url.includes('/activity/growth/streak')) {
-                return {
-                    status: 200,
-                    data: {
-                        code: 0,
-                        data: {
-                            streak: { days: 7, next_tier: '14d', next_tier_remaining: 7 },
-                            makeup_cards: { balance: 1 },
-                            redemption_status: {
-                                tier_7d_status: 'available',
-                                tier_14d_status: 'locked',
-                                tier_28d_status: 'locked',
-                                tiers: [{ tier: '7d', days: 7, credit: 0, energy: 2, cards: 1, chances: 1 }, { tier: '14d', days: 14 }, { tier: '28d', days: 28 }],
-                            },
-                        },
-                    },
-                };
-            }
-            if (opts.url.includes('/activity/growth/redeem')) {
-                redeemedTier = opts.body?.tier;
-                return { status: 200, data: { code: 0, data: { redeemed: true } } };
-            }
-            if (opts.url.includes('/activity/growth/lottery/summary')) {
-                return { status: 200, data: { code: 0, data: { chances: redeemedTier ? 1 : 0 } } };
-            }
-            if (opts.url.includes('/activity/growth/lottery/draw')) {
-                return { status: 200, data: { code: 0, data: { credit: 18 } } };
-            }
-            return { status: 200, data: { code: 0, data: {} } };
-        },
-    });
-    const wbAcc = { id: 'wb-s1', channelId: 'workbuddy-cn', name: 'wb-s1', credentials: { accessToken: 'tok-wb' } };
-    const wbPrev = await wbPod.previewActivities(wbAcc);
-    assert.equal(wbPrev.streak_manager?.status, 'claimable');
-    assert.ok(wbPrev.streak_manager?.label.includes('7d'));
-    const wbStreakRes = await wbPod.executeActivity('streak_manager', wbAcc);
-    assert.equal(wbStreakRes.success, true, wbStreakRes.message);
-    assert.equal(redeemedTier, '7d');
-    assert.equal(wbStreakRes.data?.redeemed, 1);
-    assert.equal(wbStreakRes.data?.drawn, 1);
-    assert.equal(wbStreakRes.rewardSummary, '+18 积分');
-
-    // 3. AutoClaw bonusPoints included in rewardSummary & alreadyCompleted:false when earned
-    const acPod = createAutoClawChannel({
-        async requestJson(_acc, opts) {
-            if (opts.url.includes('autoclaw-task-complete') && opts.body?.task_id === 'daily_signin') {
-                return { status: 200, data: { code: 0, data: { already_completed: true, reward_points: 0 } } };
-            }
-            if (opts.url.includes('autoclaw-task-complete') && opts.body?.task_id === 'daily_inspiration_center') {
-                return { status: 200, data: { code: 0, data: { already_completed: false, success: true, reward_points: 200 } } };
-            }
-            return { status: 200, data: { code: 0, data: [] } };
-        },
-    }, 'cn');
-    const acBonus = await acPod.executeActivity('checkin', { id: 'ac-b1', credentials: { accessToken: 'tok' } });
-    assert.equal(acBonus.success, true);
-    assert.equal(acBonus.alreadyCompleted, false);
-    assert.equal(acBonus.rewardSummary, '+200 积分');
-
-    // 4. Loomy workspace daily_checkin preserves valid YYYY-MM-DD businessDate (fixed ^d regex)
-    const lmPod = createLoomyChannel({
-        async requestJson(_acc, opts) {
-            if (opts.url.includes('points-summary')) {
-                return { status: 200, headers: {}, data: { success: true, data: { availablePoints: 5000, dailyCheckIn: { status: 'claimed', amount: 5000, businessDate: '2026-12-07' } } } };
-            }
-            return { status: 200, headers: {}, data: { success: true, data: {} } };
-        },
-    });
-    const lmRes = await lmPod.executeActivity('daily_checkin', { id: 'lm-1', credentials: { webSessionCookie: 'loomy_web_session=abc' } });
-    assert.equal(lmRes.success, true);
-    assert.ok(lmRes.message.includes('2026-12-07'), lmRes.message);
-
-    // 5. Scheduler transient/retryable matchers cover "Proxy connection timed out" + EHOSTUNREACH while excluding 9074 / FREE_REWARD_REJECTED / ineligible
-    assert.equal(isTransientCheckinFailure('绑定代理 [玖云] 出站失败: Proxy connection timed out'), true);
-    assert.equal(isTransientCheckinFailure('connect EHOSTUNREACH 1.2.3.4:443'), true);
-    assert.equal(isTransientCheckinFailure('领取时触发上游 9074，按防封策略立即止损'), false);
-    assert.equal(isTransientCheckinFailure('当前账号暂不满足每日签到领取条件 (FREE_REWARD_REJECTED)'), false);
-    assert.equal(isRetryableScheduledFailure('Proxy connection timed out'), true);
-    assert.equal(isRetryableScheduledFailure('connect ENETUNREACH'), true);
-    assert.equal(isRetryableScheduledFailure('FREE_REWARD_REJECTED'), false);
-    assert.equal(isNonFatalActivityMessage('当前账号暂无可领取的签到活动（Free 套餐通常不下发活动）'), true);
-
-    // 6. E2E app check: non-checkin activity retries immediately on proxy timeout + CreditsHubView uses /api/global/run-checkins + 20261207h cache-buster
-    let mainGrowthAttempts = 0;
-    let mpGrowthAttempts = 0;
-    const app = await buildApp({
-        dbPath: ':memory:',
-        disableScheduler: true,
-        transportOverride: {
-            async requestJson(_acc, opts) {
-                if (opts.url.includes('/v2/activity/growth/tasks')) {
-                    if (opts.headers?.['X-Client-Platform'] === 'miniprogram') {
-                        mpGrowthAttempts++;
-                        return { status: 200, data: { code: 0, data: { tasks: [] } } };
-                    }
-                    mainGrowthAttempts++;
-                    if (mainGrowthAttempts === 1) throw new Error('绑定代理 出站失败: Proxy connection timed out');
-                    return { status: 200, data: { code: 0, data: { tasks: [] } } };
-                }
-                if (opts.url.includes('/billing/meter')) return { status: 200, data: { code: 0, data: { packages: [] } } };
-                return { status: 200, data: { code: 0, data: {} } };
-            },
-        },
-    });
-    try {
-        await app.inject({
-            method: 'POST',
-            url: '/api/channels/workbuddy-cn/accounts',
-            payload: { name: 'wb-retry', enabled: true, credentials: { accessToken: 'tok', uid: 'u1' } },
-        });
-        const runRes = await app.inject({ method: 'POST', url: '/api/channels/workbuddy-cn/activities/growth_tasks/run', payload: {} });
-        assert.equal(runRes.statusCode, 200);
-        assert.equal(runRes.json().results?.[0]?.success, true, runRes.body);
-        assert.equal(mainGrowthAttempts, 2, 'non-checkin activity growth_tasks must immediately retry main list once on Proxy connection timed out');
-        assert.equal(mpGrowthAttempts, 1, 'growth_tasks proceeds to miniprogram tasks list after retry succeeds');
-    } finally {
-        await app.close();
-    }
-
-    const proJs = fsMod.readFileSync('dist/web/assets/cph-pro-views.js', 'utf8');
-    const av2Js = fsMod.readFileSync('dist/web/assets/cph-activities-v2.js', 'utf8');
-    assert.ok(!proJs.includes('/api/global/checkins/run'), 'broken 404 checkins/run route must be gone');
-    assert.ok(proJs.includes('/api/global/run-checkins'), 'CreditsHubView must call /api/global/run-checkins');
-    assert.ok(av2Js.includes('FREE_REWARD_REJECTED') && av2Js.includes('暂不可领'), 'ActivitiesTabProV2 must mark ineligible reasons distinctly');
-});
-
-test('Deep Error Sweep (2026-12-07h): CreditsHub refresh-quotas route, CodeArts STS v5 caller_identity & AutoClaw previewActivities occurred_at/status', async () => {
-    const fsMod = await import('node:fs');
-    const { createCodeArtsChannel } = await import('../dist/channels/codearts/index.js');
-    const { createAutoClawChannel } = await import('../dist/channels/autoclaw-shared/core.js');
-
-    // 1. Frontend CreditsHubView no longer calls dead /api/global/quotas/sync (404), uses /api/global/refresh-quotas
-    const proJs = fsMod.readFileSync('dist/web/assets/cph-pro-views.js', 'utf8');
-    const av2Js = fsMod.readFileSync('dist/web/assets/cph-activities-v2.js', 'utf8');
-    assert.ok(!proJs.includes('/api/global/quotas/sync'), 'dead 404 /api/global/quotas/sync must be gone');
-    assert.ok(proJs.includes('/api/global/refresh-quotas'), 'CreditsHubView syncAllQuotas must call /api/global/refresh-quotas');
-    assert.ok(av2Js.includes('todayAlreadySucceeded'), 'cph-activities-v2 must preserve today success over ineligible probe');
-
-    // 2. CodeArts STS v5 caller_identity returns account_id / principal_urn / principal_id -> ok:true
-    const caPod = createCodeArtsChannel({
-        async requestJson() {
-            return {
-                status: 200,
-                data: {
-                    account_id: 'acc_sts_123',
-                    principal_urn: 'iam::acc_sts_123:user:hid_demo_user',
-                    principal_id: 'pid_456',
-                },
-            };
-        },
-    });
-    const caRes = await caPod.executeActivity('caller_identity', { id: 'ca-sts', credentials: { accessKey: 'AKTEST', secretKey: 'SKTEST' } });
-    assert.equal(caRes.success, true, caRes.message);
-    assert.ok(caRes.message.includes('hid_demo_user'), caRes.message);
-    assert.equal(caRes.data?.domainId, 'acc_sts_123');
-
-    // 3. AutoClaw previewActivities recognizes occurred_at + metadata.grant_id AND task-list status==="completed"
-    const nowBj = new Date(Date.now() + 8 * 3600_000).toISOString().slice(0, 10);
-    const acPod1 = createAutoClawChannel({
-        async requestJson(_acc, opts) {
-            if (opts.url.includes('ledgers_std')) {
-                return {
-                    status: 200,
-                    data: {
-                        code: 0,
-                        data: {
-                            list: [{ amount: 200, description: '每日签到', metadata: { grant_id: `daily:daily_signin:1:${nowBj}` }, occurred_at: `${nowBj}T09:12:56+08:00` }],
-                        },
-                    },
-                };
-            }
-            return { status: 200, data: { code: 0, data: [] } };
-        },
-    }, 'cn');
-    const prev1 = await acPod1.previewActivities({ id: 'ac-p1', credentials: { accessToken: 'tok' } });
-    assert.equal(prev1.checkin?.status, 'completed', JSON.stringify(prev1));
-
-    const acPod2 = createAutoClawChannel({
-        async requestJson(_acc, opts) {
-            if (opts.url.includes('ledgers_std')) return { status: 200, data: { code: 0, data: { list: [] } } };
-            if (opts.url.includes('autoclaw-task-list')) {
-                assert.equal(opts.headers?.['X-Lang'], 'zh-CN');
-                return { status: 200, data: { code: 0, data: [{ task_id: 'daily_signin', status: 'completed' }] } };
-            }
-            return { status: 200, data: { code: 0, data: [] } };
-        },
-    }, 'intl');
-    const prev2 = await acPod2.previewActivities({ id: 'ac-p2', credentials: { accessToken: 'tok' } });
-    assert.equal(prev2.checkin?.status, 'completed', JSON.stringify(prev2));
-});
-
-test('In-stream context overflow status, Gemini 400 API_KEY_INVALID key rotation & OpenCode invalid JSON config guard (2026-12-07i)', async () => {
-    const fsMod = await import('node:fs');
-    const osMod = await import('node:os');
-    const pathMod = await import('node:path');
-    const { inferJsonErrorStatus } = await import('../dist/core/protocol/stream-translator.js');
-    const { isContextLengthError } = await import('../dist/core/router/context-window.js');
-    const { createCustomApiChannel } = await import('../dist/channels/custom-api/index.js');
-    const { mutateOpenCodeProxyPool, probeOpenCodeProxyExits } = await import('../dist/channels/opencode/proxy-pool.js');
-    const { buildApp } = await import('../dist/app.js');
-
-    // 1. In-stream JSON context overflow infers HTTP 400 -> isContextLengthError triggers failover/learning
-    const st1 = inferJsonErrorStatus({ error: { type: 'context_length_exceeded', message: 'This model maximum context length is 300000 tokens' } }, 'This model maximum context length is 300000 tokens');
-    assert.equal(st1, 400);
-    assert.equal(isContextLengthError(st1, 'maximum context length is 300000 tokens'), true);
-
-    // 2. Custom API HTTP 400 API_KEY_INVALID (e.g. Gemini) classified as token_expired & rotates to healthy key #2
-    const capiPod = createCustomApiChannel(null);
-    assert.equal(capiPod.classifyUpstreamError(400, { error: { code: 400, status: 'INVALID_ARGUMENT', message: 'API key not valid.', details: [{ reason: 'API_KEY_INVALID' }] } }), 'token_expired');
-
-    let seenKeys = [];
-    const app = await buildApp({
-        dbPath: ':memory:',
-        disableScheduler: true,
-        transportOverride: {
-            async requestJson(_acc, opts) {
-                const auth = String(opts.headers?.Authorization || opts.headers?.['x-goog-api-key'] || '');
-                seenKeys.push(auth);
-                if (seenKeys.length === 1) {
-                    const errBody = { error: { code: 400, message: 'API key not valid.', details: [{ reason: 'API_KEY_INVALID' }] } };
-                    return { status: 400, headers: {}, data: errBody, rawText: JSON.stringify(errBody) };
-                }
-                const okBody = { choices: [{ message: { role: 'assistant', content: 'gemini-key2-ok' }, finish_reason: 'stop' }], usage: { prompt_tokens: 3, completion_tokens: 2 } };
-                return { status: 200, headers: {}, data: okBody, rawText: JSON.stringify(okBody) };
-            },
-            async requestStream(_acc, opts) {
-                const auth = String(opts.headers?.Authorization || opts.headers?.['x-goog-api-key'] || '');
-                seenKeys.push(auth);
-                if (seenKeys.length === 1) {
-                    return { status: 400, headers: {}, rawErrorText: JSON.stringify({ error: { code: 400, message: 'API key not valid.', details: [{ reason: 'API_KEY_INVALID' }] } }) };
-                }
-                const sse = 'data: {"choices":[{"delta":{"content":"gemini-key2-ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":3,"completion_tokens":2}}\n\ndata: [DONE]\n\n';
-                async function* gen() { yield Buffer.from(sse); }
-                return { status: 200, headers: {}, stream: gen() };
-            },
-        },
-    });
-    try {
-        await app.inject({
-            method: 'POST',
-            url: '/api/channels/custom-api/accounts',
-            payload: {
-                name: 'capi-gem-pool',
-                enabled: true,
-                credentials: { apiKey: 'AIza-bad-1,AIza-good-2', baseUrl: 'https://generativelanguage.googleapis.com/v1beta', upstreamProtocol: 'openai-chat', keyStrategy: 'priority' },
-            },
-        });
-        const chatRes = await app.inject({
-            method: 'POST',
-            url: '/custom-api/v1/chat/completions',
-            payload: { model: 'gemini-2.5-flash', stream: false, messages: [{ role: 'user', content: 'hi' }] },
-        });
-        assert.equal(chatRes.statusCode, 200, chatRes.body);
-        assert.equal(chatRes.json().choices?.[0]?.message?.content, 'gemini-key2-ok');
-        assert.equal(seenKeys.length, 2);
-    } finally {
-        await app.close();
-    }
-
-    // 3. OpenCode proxy-pool malformed config.json yields contextual error instead of raw SyntaxError
-    const tmpDir = fsMod.mkdtempSync(pathMod.join(osMod.tmpdir(), 'oc-bad-cfg-'));
-    const badCfg = pathMod.join(tmpDir, 'config.json');
-    fsMod.writeFileSync(badCfg, '{ bad json');
-    try {
-        await assert.rejects(() => mutateOpenCodeProxyPool('sync-global', {}, [], { configPath: badCfg }), /读取 opencode2api 配置文件失败/);
-        await assert.rejects(() => probeOpenCodeProxyExits(null, {}, [], { configPath: badCfg }), /读取 opencode2api 配置文件失败/);
-    } finally {
-        fsMod.rmSync(tmpDir, { recursive: true, force: true });
-    }
-});
-
 test('Per-key proxy retry preservation, SSE proxyId logging, [1m] model lookup & fragmented stream cleanup (2026-12-07j)', async () => {
     const crypto = await import('node:crypto');
     const { buildApp } = await import('../dist/app.js');
@@ -6598,13 +4196,13 @@ test('Per-key proxy retry preservation, SSE proxyId logging, [1m] model lookup &
                     auth: String(opts.headers?.Authorization || ''),
                 });
                 // Trigger 401 token_expired on key1 (custom-api) to verify rotation to key2's bound proxy;
-                // Trigger 406 content_blocked on autoclaw to verify Path C degraded retry uses bound proxy.
+                // Trigger 406 content_blocked on raccoon to verify Path C degraded retry uses bound proxy.
                 if (acc.id.includes('::key:') && opts.headers?.Authorization === 'Bearer sk-key-proxy-one') {
                     const errBody = { error: { code: 'invalid_api_key', message: 'Invalid API key' } };
                     return { status: 401, headers: {}, data: errBody, rawText: JSON.stringify(errBody) };
                 }
-                if (String(opts.url || '').includes('autoclaw') && pathCCalls.filter((c) => c.channelUrl.includes('autoclaw')).length === 1) {
-                    return { status: 406, headers: {}, data: { message: 'content blocked' }, rawText: '{"message":"content blocked"}' };
+                if (String(opts.url || '').includes('xiaohuanxiong.com') && pathCCalls.filter((c) => c.channelUrl.includes('xiaohuanxiong.com')).length === 1) {
+                    return { status: 400, headers: {}, data: { code: 100041, message: 'content blocked' }, rawText: '{"code":100041,"message":"content blocked"}' };
                 }
                 const okBody = {
                     choices: [{ message: { role: 'assistant', content: 'per-key-proxy-ok' }, finish_reason: 'stop' }],
@@ -6691,24 +4289,24 @@ test('Per-key proxy retry preservation, SSE proxyId logging, [1m] model lookup &
         assert.ok(decodeURIComponent(String(retryRes.headers['x-cph-proxy'] || '')).includes('KeyNode-SG2'));
         assert.ok(agentFactory.accountPool.has(accId + '::key:' + fp2), 'expected per-key socket pool entry');
 
-        // 2b. Path C in-attempt content_blocked (406) on autoclaw preserves bound proxy via getEffTransportAccount
+        // 2b. Path C in-attempt content_blocked (406) on raccoon preserves bound proxy via getEffTransportAccount
         const acAccRes = await app.inject({
             method: 'POST',
-            url: '/api/channels/autoclaw-cn/accounts',
+            url: '/api/channels/raccoon/accounts',
             payload: {
                 name: 'ac-406-retry',
                 enabled: true,
                 proxyMode: 'bound',
                 proxyId: pxId2,
-                credentials: { token: 'dummy-ac-tok', openid: 'oid-1' },
+                credentials: { accessToken: 'dummy-ac-tok' },
             },
         });
         assert.equal(acAccRes.statusCode, 200, acAccRes.body);
         const acCallsBefore = pathCCalls.length;
         const acRes = await app.inject({
             method: 'POST',
-            url: '/autoclaw-cn/v1/chat/completions',
-            payload: { model: 'glm-5', stream: false, messages: [{ role: 'user', content: 'hi' }] },
+            url: '/raccoon/v1/chat/completions',
+            payload: { model: 'sn-deepseek-v4-1-flash-1017', stream: false, messages: [{ role: 'user', content: 'hi' }] },
         });
         assert.equal(acRes.statusCode, 200, acRes.body);
         const acCalls = pathCCalls.slice(acCallsBefore);
@@ -6812,73 +4410,6 @@ test('Per-key proxy retry preservation, SSE proxyId logging, [1m] model lookup &
     }
 });
 
-test('All channel & browser disguises upgraded to latest verified client versions (2026-12-07k)', async () => {
-    const { WB_CN_IDE_VERSION, WB_INTL_IDE_VERSION, WB_CN_CHAT_UA, WB_INTL_CHAT_UA, WB_GROWTH_CLI_UA, WB_WEB_UA } = await import('../dist/channels/workbuddy-shared/disguise.js');
-    const { AUTOCLAW_CN_VERSION, AUTOCLAW_INTL_VERSION, getAutoClawVersion, buildAutoClawChatHeaders, buildAutoClawSignedHeaders } = await import('../dist/channels/autoclaw-shared/core.js');
-    const { RACCOON_CLIENT_VERSION, RACCOON_DESKTOP_UA } = await import('../dist/channels/raccoon/index.js');
-    const { CODEARTS_PLUGIN_VERSION, CODEARTS_VSCODE_VERSION } = await import('../dist/channels/codearts/index.js');
-    const { MODELSCOPE_SDK_UA, MODELSCOPE_WEB_UA } = await import('../dist/channels/modelscope-shared/core.js');
-    const { TRAE_IDE_VERSION, TRAE_IDE_VERSION_CODE, TRAE_CLIENT_UA, buildTraeUgHeaders } = await import('../dist/channels/trae/index.js');
-    const { OPENCODE_V1_CLIENT_VERSION, OPENCODE_V1_BUN_VERSION, openCodeV1ModelUserAgent } = await import('../dist/channels/opencode/index.js');
-    const { ZCODE_APP_VERSION, ZCODE_AI_SDK_UA_SUFFIX } = await import('../dist/channels/zcode-shared/disguise.js');
-    const { LOOMY_APP_VERSION, LOOMY_KERNEL_VERSION, buildLoomyDesktopUserAgent } = await import('../dist/channels/loomy/index.js');
-    const { QODER_COSY_VERSION_CN, QODER_COSY_VERSION_INTL } = await import('../dist/channels/qoder-shared/core.js');
-    const { buildCustomApiHeaders } = await import('../dist/channels/custom-api/index.js');
-    const { buildBrowserEmulationProfile } = await import('../dist/core/auth/remote-browser-session.js');
-
-    assert.equal(WB_CN_IDE_VERSION, '5.13.2');
-    assert.equal(WB_INTL_IDE_VERSION, '5.13.4');
-    assert.equal(WB_CN_CHAT_UA, 'WorkBuddy/5.13.2 WorkBuddy/5.13.2 CLI/2.185.0');
-    assert.equal(WB_INTL_CHAT_UA, 'WorkBuddy/5.13.4 workbuddy-ai/5.13.4 CLI/2.181.0');
-    assert.equal(WB_GROWTH_CLI_UA, 'WorkBuddy/5.13.2 WorkBuddy/5.13.2 CLI/2.185.0');
-    assert.ok(WB_WEB_UA.includes('Chrome/159.0.8154.112'));
-
-    assert.equal(AUTOCLAW_CN_VERSION, '2.9.0');
-    assert.equal(AUTOCLAW_INTL_VERSION, '2.9.1');
-    assert.equal(getAutoClawVersion('cn'), '2.9.0');
-    assert.equal(getAutoClawVersion('intl'), '2.9.1');
-    const acCnH = buildAutoClawChatHeaders('tok', 'zai_auto', undefined, 'cn');
-    const acIntlH = buildAutoClawSignedHeaders('tok', 'intl');
-    assert.equal(acCnH['X-Version'], '2.9.0');
-    assert.ok(acCnH['User-Agent'].includes('AutoClaw/2.9.0') && acCnH['User-Agent'].includes('Chrome/152.0.7977.130') && acCnH['User-Agent'].includes('Electron/44.7.0'));
-    assert.equal(acIntlH['X-Version'], '2.9.1');
-    assert.ok(acIntlH['User-Agent'].includes('AutoClaw/2.9.1') && acIntlH['User-Agent'].includes('Chrome/152.0.7977.130') && acIntlH['User-Agent'].includes('Electron/44.7.0'));
-
-    assert.equal(RACCOON_CLIENT_VERSION, '1.3.6');
-    assert.ok(RACCOON_DESKTOP_UA.includes('商汤小浣熊/1.3.6') && RACCOON_DESKTOP_UA.includes('Electron/41.0.1'));
-
-    assert.equal(CODEARTS_PLUGIN_VERSION, '26.11.400');
-    assert.equal(CODEARTS_VSCODE_VERSION, '1.109.5');
-
-    assert.equal(MODELSCOPE_SDK_UA, 'OpenAI/JS 7.82.1');
-    assert.ok(MODELSCOPE_WEB_UA.includes('Chrome/159.0.8154.112'));
-
-    assert.equal(TRAE_IDE_VERSION, '3.6.38');
-    assert.equal(TRAE_IDE_VERSION_CODE, '20261117');
-    assert.equal(TRAE_CLIENT_UA, 'Trae/3.6.38');
-    assert.ok(buildTraeUgHeaders('tok')['User-Agent'].includes('Trae/3.6.38') && buildTraeUgHeaders('tok')['User-Agent'].includes('Electron/45.6.1'));
-
-    assert.equal(OPENCODE_V1_CLIENT_VERSION, '2.6.7');
-    assert.equal(OPENCODE_V1_BUN_VERSION, '1.4.4');
-    assert.equal(openCodeV1ModelUserAgent('anthropic-messages'), 'opencode/2.6.7 ai-sdk/provider-utils/5.0.99 runtime/bun/1.4.4');
-
-    assert.equal(ZCODE_APP_VERSION, '4.2.1');
-    assert.equal(ZCODE_AI_SDK_UA_SUFFIX, 'ai-sdk/anthropic/3.0.81 ai-sdk/provider-utils/4.0.39 runtime/node.js/24');
-
-    assert.equal(LOOMY_APP_VERSION, '2.0.2');
-    assert.equal(LOOMY_KERNEL_VERSION, '1.4.0');
-    assert.ok(buildLoomyDesktopUserAgent().includes('Loomy/2.0.2') && buildLoomyDesktopUserAgent().includes('Electron/40.8.2'));
-
-    assert.equal(QODER_COSY_VERSION_CN, '1.2.6');
-    assert.equal(QODER_COSY_VERSION_INTL, '1.2.6');
-
-    assert.equal(buildCustomApiHeaders({ credentials: { apiKey: 'AIza1' } }, 'google-gemini')['User-Agent'], 'google-genai-sdk/3.7.0 gl-node/24.22.1');
-
-    const bp = buildBrowserEmulationProfile('zh-CN');
-    assert.ok(bp.userAgent.includes('Chrome/159.0.0.0'));
-    assert.equal(bp.userAgentMetadata.fullVersion, '159.0.8154.112');
-});
-
 test('2026-12-07l: ZCode multi-pack claiming, non-polluting 3007 pool, report cache, compression, idle eviction, hot backup & version auto-sync', async () => {
     const fs = await import('node:fs');
     const os = await import('node:os');
@@ -6892,12 +4423,9 @@ test('2026-12-07l: ZCode multi-pack claiming, non-polluting 3007 pool, report ca
     const { ChannelScheduler } = await import('../dist/core/scheduler/channel-scheduler.js');
     const { setDynamicClientVersion, resetDynamicClientVersions, getClientVersionSnapshot, refreshAllClientVersions } = await import('../dist/core/disguise/version-sync.js');
     const { getWorkBuddyIdeVersion, getWorkBuddyChatUa } = await import('../dist/channels/workbuddy-shared/disguise.js');
-    const { getAutoClawVersion } = await import('../dist/channels/autoclaw-shared/core.js');
     const { getRaccoonClientVersion } = await import('../dist/channels/raccoon/index.js');
-    const { getCodeArtsVersion } = await import('../dist/channels/codearts/index.js');
     const { getModelScopeSdkUa } = await import('../dist/channels/modelscope-shared/core.js');
     const { getQoderCosyVersion } = await import('../dist/channels/qoder-shared/core.js');
-    const { openCodeV1ModelUserAgent } = await import('../dist/channels/opencode/index.js');
 
     // 1. ZCode: multi-pack fallthrough (1003 on plan1 -> claims plan2 weekly/marketing pack!), expanded deep-link extraction, and non-polluting 3007
     const zcodeClaimCalls = [];
@@ -7074,29 +4602,23 @@ test('2026-12-07l: ZCode multi-pack claiming, non-polluting 3007 pool, report ca
         assert.equal(down.accepted, false, 'must refuse downgrading below baked-in default');
         const mockFetcher = async (url) => {
             if (url.includes('workbuddy.cn')) return { ok: true, json: async () => ({ version: '5.14.0.99999' }) };
-            if (url.includes('autoglm.aminer.cn')) return { ok: true, text: async () => 'version: 2.9.5\n' };
-            if (url.includes('xiaohuanxiong.com')) return { ok: false, status: 307, headers: { get: () => 'https://cdn.example/RaccoonWork-1.3.6-win.exe' } };
-            if (url.includes('marketplace.visualstudio.com')) return { ok: true, json: async () => ({ results: [{ extensions: [{ versions: [{ version: '26.12.500' }] }] }] }) };
+            if (url.includes('xiaohuanxiong.com')) return { ok: false, status: 307, headers: { get: () => 'https://cdn.example/RaccoonWork-1.3.10-win.exe' } };
             if (url.includes('pypi.org')) return { ok: true, json: async () => ({ info: { version: '1.41.0' } }) };
             if (url.includes('qodercli')) return { ok: true, json: async () => ({ version: '1.3.0' }) };
-            if (url.includes('anomalyco/opencode')) return { ok: false, status: 302, headers: { get: () => 'https://github.com/anomalyco/opencode/releases/tag/v2.7.0' } };
             throw new Error('unused');
         };
         const syncRes = await refreshAllClientVersions({
             force: true,
-            keys: ['workbuddyCn', 'autoclawCn', 'raccoon', 'codearts', 'modelscopeSdk', 'qoder', 'opencode'],
+            keys: ['workbuddyCn', 'raccoon', 'modelscopeSdk', 'qoder'],
             fetcher: mockFetcher,
         });
-        assert.equal(syncRes.okCount, 7);
+        assert.equal(syncRes.okCount, 4);
         assert.equal(getWorkBuddyIdeVersion('cn'), '5.14.0');
         assert.ok(getWorkBuddyChatUa('cn').startsWith('WorkBuddy/5.14.0 '));
-        assert.equal(getAutoClawVersion('cn'), '2.9.5');
-        assert.equal(getRaccoonClientVersion(), '1.3.6');
-        assert.equal(getCodeArtsVersion(), '26.12.500');
+        assert.equal(getRaccoonClientVersion(), '1.3.10');
         assert.equal(getClientVersionSnapshot().clients.modelscopeSdk.activeVersion, '1.41.0');
         assert.equal(getModelScopeSdkUa(), 'OpenAI/JS 7.82.1');
         assert.equal(getQoderCosyVersion('cn'), '1.3.0');
-        assert.ok(openCodeV1ModelUserAgent('anthropic-messages').startsWith('opencode/2.7.0 '));
         assert.equal(getClientVersionSnapshot().clients.workbuddyCn.upgraded, true);
     }
     finally {
@@ -7158,7 +4680,7 @@ test('2026-12-07l: ZCode multi-pack claiming, non-polluting 3007 pool, report ca
 
         const rVers = await app.inject({ method: 'GET', url: '/api/global/client-versions' });
         assert.equal(rVers.statusCode, 200);
-        assert.equal(rVers.json().clients.zcode.defaultVersion, '4.2.1');
+        assert.equal(rVers.json().clients.zcode.defaultVersion, '4.2.4');
 
         const rSnaps = await app.inject({ method: 'GET', url: '/api/backup/snapshots' });
         assert.equal(rSnaps.statusCode, 200);
@@ -7302,226 +4824,6 @@ test('2026-12-07m: Optional AES-256-GCM credential encryption, graceful close gu
 });
 
 
-test("2026-12-08a: OfficeAce, StepCode & Kimi Work pods — disguise, signing, schema sanitize, quota, checkin & version-sync", async () => {
-    const {
-        createOfficeAceChannel,
-        signOfficeAceV11Headers,
-        buildOfficeAceAuthorizeUrl,
-        parseOfficeAceSubscription,
-        classifyOfficeAceUpstreamError,
-        resolveOfficeAceMaasBase,
-        OFFICEACE_UNAVAILABLE_MODEL_IDS,
-    } = await import("../dist/channels/officeace/index.js");
-    const {
-        createStepCodeChannel,
-        buildStepCodeClientHeaders,
-        parseStepCodePlanUsage,
-        parseStepCodeCampaignGrants,
-        classifyStepCodeUpstreamError,
-    } = await import("../dist/channels/stepcode/index.js");
-    const {
-        createKimiWorkChannel,
-        parseKimiWorkSessionInput,
-        sanitizeMoonshotToolsBody,
-        classifyKimiWorkUpstreamError,
-        parseKimiWorkConfigModels,
-        KIMI_SPEED_HEADER,
-    } = await import("../dist/channels/kimi-work/index.js");
-    const { evaluateAccountRenewal } = await import("../dist/db/repos/account-repo.js");
-    const { refreshAllClientVersions, resetDynamicClientVersions, getDynamicClientVersion } = await import("../dist/core/disguise/version-sync.js");
-
-    // 1. OfficeAce signing, authorize URL, Basic auth disguise & subscription parsing
-    const v11 = signOfficeAceV11Headers({
-        method: "POST",
-        url: "https://officeace.cn-southwest-2.huaweicloud-agentarts.com/v1/subscription/bonus/claim",
-        accessKey: "AKTEST123",
-        secretKey: "SKTEST456",
-        securityToken: "STSTOKEN789",
-        projectId: "proj-sw2",
-        body: "",
-        dateStamp: "20261208T020000Z",
-    });
-    assert.ok(v11.Authorization.startsWith("V11-HMAC-SHA256 Credential=AKTEST123/20261208/cn-southwest-2/apic, SignedHeaders="));
-    assert.equal(v11["x-subscription-type"], "v2");
-    assert.equal(v11["X-Security-Token"], "STSTOKEN789");
-    assert.equal(v11["X-Project-ID"], "proj-sw2");
-    assert.match(v11["User-Agent"], /Chrome\/\d+\.0\.0\.0 Safari\/537\.36$/);
-    assert.ok(!/node|undici|zyapi|magpie/i.test(v11["User-Agent"]));
-
-    const authUrl = buildOfficeAceAuthorizeUrl({ state: "a".repeat(32), codeChallenge: "chal123" });
-    assert.ok(authUrl.startsWith("https://auth.huaweicloud.com/authui/login.html?service="));
-    assert.ok(decodeURIComponent(authUrl).includes("client_id=pdp5_for_agentarts"));
-    assert.ok(decodeURIComponent(authUrl).includes("code_challenge_method=SHA-256"));
-
-    assert.equal(resolveOfficeAceMaasBase({ maasBaseUrl: "officeace.cn-southwest-2.huaweicloud-agentarts.com/" }), "https://officeace.cn-southwest-2.huaweicloud-agentarts.com");
-    assert.equal(resolveOfficeAceMaasBase({}), "https://api.modelarts-maas.com");
-
-    const mockOaTransport = {
-        async requestJson(_acc, opts) {
-            if (opts.url.endsWith("/v2/models")) {
-                return {
-                    status: 200,
-                    data: { data: [{ id: "deepseek-v4.1" }, { id: "glm-5.3" }, { id: "deepseek-v4.1-flash-1017" }, { id: "unlisted-draft" }] },
-                    rawText: "",
-                };
-            }
-            if (opts.url.endsWith("/v1/model-token-rates")) {
-                return { status: 200, data: { models: [{ model_name: "deepseek-v4.1\n", cost_coefficient: 0.5 }, { model_name: "glm-5.3", cost_coefficient: 1 }] }, rawText: "" };
-            }
-            if (opts.url.endsWith("/v1/subscription/bonus/claim")) {
-                return { status: 200, data: { bonus_skus: [{ activity_name: "每日签到", points: 50 }] }, rawText: "" };
-            }
-            return { status: 200, data: {}, rawText: "" };
-        },
-    };
-    const oaPod = createOfficeAceChannel(mockOaTransport);
-    const oaAcc = {
-        id: "oa-1",
-        channelId: "officeace",
-        credentials: {
-            accessKey: "AK1",
-            secretKey: "SK1",
-            securityToken: "STS1",
-            refreshToken: "RT1",
-            dpopPrivateKeyJwk: { kty: "EC", crv: "P-256", x: "x", y: "y", d: "d" },
-            modelAppKey: "appK",
-            modelAppSecret: "appS",
-            maasBaseUrl: "modelgw-1.officeace.cn-southwest-2.huaweicloud-agentarts.com",
-        },
-    };
-    const oaPrep = oaPod.prepareChatRequest(oaAcc, { model: "officeace/deepseek-v4.1", stream: true, body: { messages: [{ role: "user", content: "hi" }] } });
-    assert.equal(oaPrep.url, "https://modelgw-1.officeace.cn-southwest-2.huaweicloud-agentarts.com/v2/chat/completions");
-    assert.equal(oaPrep.headers.Authorization, "Basic " + Buffer.from("appK:appS").toString("base64"));
-    assert.equal(oaPrep.body.model, "deepseek-v4.1");
-    assert.equal(oaPrep.upstreamProtocol, "openai-chat");
-
-    const oaModels = await oaPod.syncModels(oaAcc);
-    assert.deepEqual(oaModels.map((m) => m.modelId), ["deepseek-v4.1", "glm-5.3"]);
-    assert.ok(oaModels[0].displayName.includes("x0.5"));
-    assert.ok(!oaModels.some((m) => OFFICEACE_UNAVAILABLE_MODEL_IDS.has(m.modelId)));
-
-    const oaCheckin = await oaPod.executeActivity("daily_checkin", oaAcc);
-    assert.equal(oaCheckin.success, true);
-    assert.equal(oaCheckin.rewardSummary, "+50 积分");
-
-    const nowMs = Date.parse("2026-12-08T04:00:00Z");
-    const subParsed = parseOfficeAceSubscription({
-        skus: [
-            { sku_code: "officeace.personal.package.trial", sku_name: "个人体验版", quotas: [{ sku_attr_code: "officeace_points", sku_value: 500, current_value: 100, expired_time: "2027-01-01T00:00:00Z" }] },
-            { sku_code: "old.pkg", sku_name: "已过期包", quotas: [{ sku_attr_code: "officeace_points", sku_value: 200, current_value: 0, expired_time: "2026-12-01T00:00:00Z" }] },
-        ],
-        bonus_skus: [
-            { activity_name: "每日签到", points: 50, current_value: 10, expired_time: "2026-12-09T00:00:00Z" },
-        ],
-    }, nowMs);
-    assert.equal(subParsed.remain, 440);
-    assert.equal(subParsed.expiringRemain, 40);
-    assert.equal(subParsed.nearestExpiryAt, Date.parse("2026-12-09T00:00:00Z"));
-    assert.equal(subParsed.trialActive, true);
-    assert.equal(classifyOfficeAceUpstreamError(400, "{\"error_code\":\"APIG.1009\"}"), "token_expired");
-    assert.equal(classifyOfficeAceUpstreamError(404, "{\"code\":\"ModelArts.81009\"}"), "fatal");
-    assert.equal(evaluateAccountRenewal(oaAcc).badge, "可续期·DPoP");
-
-    // 2. StepCode disguise, usage & campaign grants
-    const scHeaders = buildStepCodeClientHeaders();
-    assert.equal(scHeaders["x-step-client"], "stepcode-desktop");
-    assert.match(scHeaders["User-Agent"], /^StepCode\/\d+\.\d+\.\d+/);
-    const scPod = createStepCodeChannel({
-        async requestJson(_acc, opts) {
-            if (opts.url.endsWith("/models")) {
-                return { status: 200, data: { data: [{ id: "step-3.5-flash", model_type: "大语言模型" }, { id: "step-tts-mini", model_type: "语音模型" }] }, rawText: "" };
-            }
-            return { status: 200, data: {}, rawText: "" };
-        },
-    });
-    const scAcc = { id: "sc-1", channelId: "stepcode", credentials: { apiKey: "sk-step-demo", profile: "step_plan_oversea" } };
-    const scPrep = scPod.prepareChatRequest(scAcc, { model: "stepcode/step-5", stream: true, body: { messages: [{ role: "user", content: "hi" }] } });
-    assert.equal(scPrep.url, "https://api.stepfun.ai/step_plan/v1/chat/completions");
-    assert.equal(scPrep.headers["x-step-client"], "stepcode-desktop");
-    assert.equal(scPrep.body.model, "step-5");
-    const scModels = await scPod.syncModels(scAcc);
-    assert.ok(scModels.some((m) => m.modelId === "step-5") && !scModels.some((m) => m.modelId === "step-tts-mini"));
-    const scUsage = parseStepCodePlanUsage({
-        plan: { name: "Step Plan Pro" },
-        quota: {
-            allowed: true,
-            windows: [{ name: "five_hour", used_percent: 25, resets_at_ms: 1796800000000 }],
-            credit_buckets: [{ total: 1000, remaining: 650, expires_at_ms: 1797000000000 }],
-        },
-    });
-    assert.equal(scUsage.remain, 650);
-    assert.equal(scUsage.windows[0].usedPercent, 25);
-    const scCamp = parseStepCodeCampaignGrants({ total: { credit_total: 300, credit_residual: 120 }, grants: [{ usable_now: true, credit_residual: 120, expire_at: 1797000000 }] });
-    assert.equal(scCamp.remain, 120);
-    assert.equal(classifyStepCodeUpstreamError(403, "{\"error\":{\"message\":\"no_active_subscription\"}}"), "quota_limited");
-
-    // 3. Kimi Work disguise, config.json parser, Moonshot schema sanitizer, fast header & 403 quota remap
-    const parsedKw = parseKimiWorkSessionInput(JSON.stringify({
-        credentials: {
-            kimiCode: { apiKey: "sk-kimi-work-123" },
-            kimiWeb: { accessToken: "web-jwt", refreshToken: "web-rt", userId: "u-9988" },
-        },
-    }));
-    assert.equal(parsedKw.credentials.workToken, "sk-kimi-work-123");
-    assert.equal(parsedKw.credentials.webRefreshToken, "web-rt");
-    assert.equal(parsedKw.userId, "u-9988");
-
-    const sanitizedBody = sanitizeMoonshotToolsBody({
-        model: "k3d1-agent",
-        tools: [{
-            type: "function",
-            function: {
-                name: "run_cmd",
-                parameters: {
-                    type: "object",
-                    $defs: { s0: { type: "number" } },
-                    properties: {
-                        count: { type: "integer", $ref: "#/$defs/s0", minimum: 1 },
-                        mode: { enum: ["fast", "safe", null] },
-                        unionVal: { type: "string", anyOf: [{ type: "string" }, { type: "null" }] },
-                    },
-                },
-            },
-        }],
-    });
-    const props = sanitizedBody.tools[0].function.parameters.properties;
-    assert.ok(!("$ref" in props.count) && props.count.type === "integer" && props.count.minimum === 1);
-    assert.deepEqual(props.mode.type, ["string", "null"]);
-    assert.ok(!("type" in props.unionVal));
-
-    const kwPod = createKimiWorkChannel({ async requestJson() { return { status: 200, data: {}, rawText: "" }; } });
-    const kwPrep = kwPod.prepareChatRequest({ id: "kw-1", channelId: "kimi-work", credentials: parsedKw.credentials }, {
-        model: "kimi-work/k3d1-agent-fast",
-        stream: true,
-        body: { messages: [{ role: "user", content: "hi" }] },
-    });
-    assert.equal(kwPrep.url, "https://agent-gw.kimi.com/coding/v1/chat/completions");
-    assert.equal(kwPrep.body.model, "k3d1-agent");
-    assert.equal(kwPrep.headers[KIMI_SPEED_HEADER], "fast");
-    assert.match(kwPrep.headers["User-Agent"], /^kimi-code-cli\//);
-    assert.equal(kwPrep.headers["X-Msh-Platform"], "kimi-code-cli");
-    assert.equal(classifyKimiWorkUpstreamError(403, "You have reached your usage limit for this billing cycle"), "quota_limited");
-    const kwMenu = parseKimiWorkConfigModels({
-        models: [{ requestParams: { modelId: "k3d1-agent" }, display: { displayName: "K3.1 Pro" }, speedOptions: [{ speedValue: "fast", available: true }] }],
-    });
-    assert.deepEqual(kwMenu.map((m) => m.modelId), ["k3d1-agent", "k3d1-agent-fast"]);
-
-    // 4. version-sync Doubao live _ROUTER_DATA probe
-    resetDynamicClientVersions();
-    const syncRes = await refreshAllClientVersions({
-        force: true,
-        keys: ["doubao"],
-        fetcher: async () => ({
-            ok: true,
-            status: 200,
-            async text() { return "<html><script>window._ROUTER_DATA = {\"loaderData\":{\"chat_layout\":{\"chat_layout\":{\"aid\":497858,\"pc_version\":\"3.52.0\"}}}};</script></html>"; },
-        }),
-    });
-    assert.equal(syncRes.okCount, 1);
-    assert.equal(getDynamicClientVersion("doubao"), "3.52.0");
-    resetDynamicClientVersions();
-});
-
 test("2026-12-08a: Doubao & Doubao Work pods — disguise, doubao-native SSE (thinking/tool_calls/710022004), checkin, API CRUD & UI parity", async () => {
     const { createDoubaoChannel } = await import("../dist/channels/doubao/index.js");
     const { createDoubaoWorkChannel } = await import("../dist/channels/doubao-work/index.js");
@@ -7645,19 +4947,13 @@ test("2026-12-08a: Doubao & Doubao Work pods — disguise, doubao-native SSE (th
         const listRes = await app.inject({ method: "GET", url: "/api/channels" });
         assert.equal(listRes.statusCode, 200);
         const chIds = listRes.json().channels.map((c) => c.meta.id);
-        for (const cid of ["officeace", "doubao", "doubao-work", "stepcode", "kimi-work"]) {
+        for (const cid of ["doubao", "doubao-work"]) {
             assert.ok(chIds.includes(cid), "missing channel " + cid);
         }
-        const createdOa = await app.inject({ method: "POST", url: "/api/channels/officeace/accounts", payload: { name: "oa-test", proxyMode: "direct", credentials: { modelAppKey: "k1", modelAppSecret: "s1" } } });
-        assert.equal(createdOa.statusCode, 200);
         const createdDb = await app.inject({ method: "POST", url: "/api/channels/doubao/accounts", payload: { name: "db-test", proxyMode: "direct", credentials: { cookieHeader: "sessionid=test_sid_123" } } });
         assert.equal(createdDb.statusCode, 200);
         const createdDbw = await app.inject({ method: "POST", url: "/api/channels/doubao-work/accounts", payload: { name: "dbw-test", proxyMode: "direct", credentials: { cookieHeader: "sessionid=test_work_sid", deviceId: "7612345678901234" } } });
         assert.equal(createdDbw.statusCode, 200);
-        const createdSc = await app.inject({ method: "POST", url: "/api/channels/stepcode/accounts", payload: { name: "sc-test", proxyMode: "direct", credentials: { apiKey: "sk-step-unit-1", profile: "step_plan" } } });
-        assert.equal(createdSc.statusCode, 200);
-        const createdKw = await app.inject({ method: "POST", url: "/api/channels/kimi-work/accounts", payload: { name: "kw-test", proxyMode: "direct", credentials: { workToken: "sk-kimi-unit-1" } } });
-        assert.equal(createdKw.statusCode, 200);
     } finally {
         await app.close();
     }
@@ -7666,446 +4962,11 @@ test("2026-12-08a: Doubao & Doubao Work pods — disguise, doubao-native SSE (th
     const html = fs.readFileSync(new URL("../dist/web/index.html", import.meta.url), "utf8");
     const mainJs = fs.readFileSync(new URL("../dist/web/assets/index-BFEKiyvp.js", import.meta.url), "utf8");
     assert.ok(html.includes(`?v=${APP_PKG_VERSION}`) && mainJs.includes(APP_PKG_VERSION));
-    for (const marker of ["officeace:{icon:\"果\"", "doubao:{icon:\"豆\"", "\"doubao-work\":{icon:\"豆工\"", "stepcode:{icon:\"SC\"", "\"kimi-work\":{icon:\"KM\"", "x.value.qrDataUrl", "Dt.mode===\"qr\""]) {
+    for (const marker of ["doubao:{icon:\"豆\"", "\"doubao-work\":{icon:\"豆工\"", "x.value.qrDataUrl", "Dt.mode===\"qr\""]) {
         assert.ok(mainJs.includes(marker), "UI missing " + marker);
     }
 });
 
-
-test("2026-12-08b: Deep Audit Fixes — requestJson/body contract, executeActivity(activityId, account), refreshCredentials, Host strip, PATCH norm, secret redaction & O6 QR UI", async () => {
-    const { createOfficeAceChannel, signOfficeAceV11Headers, exchangeOfficeAceAuthCode } = await import("../dist/channels/officeace/index.js");
-    const { createDoubaoChannel } = await import("../dist/channels/doubao/index.js");
-    const { createDoubaoWorkChannel } = await import("../dist/channels/doubao-work/index.js");
-    const { createStepCodeChannel } = await import("../dist/channels/stepcode/index.js");
-    const { createKimiWorkChannel } = await import("../dist/channels/kimi-work/index.js");
-    const { generateCodeArtsDpopKeyPair } = await import("../dist/channels/codearts/signer.js");
-    const { AccountTransport } = await import("../dist/core/egress/account-transport.js");
-
-    // 1. AccountTransport real API contract check (no pod may call nonexistent transport.request())
-    const realTransport = new AccountTransport({ resolveProxy: () => null });
-    assert.equal(typeof realTransport.requestJson, "function");
-    assert.equal(typeof realTransport.requestStream, "function");
-    assert.equal(typeof realTransport.request, "undefined");
-
-    for (const rel of [
-        "../dist/channels/officeace/index.js",
-        "../dist/channels/doubao-shared/index.js",
-        "../dist/channels/doubao/index.js",
-        "../dist/channels/doubao-work/index.js",
-        "../dist/channels/stepcode/index.js",
-        "../dist/channels/kimi-work/index.js",
-    ]) {
-        const src = fs.readFileSync(new URL(rel, import.meta.url), "utf8");
-        assert.ok(!src.includes("transport.request("), rel + " must use transport.requestJson(");
-        assert.ok(!src.includes("rawBody:"), rel + " must use body: instead of rawBody:");
-        assert.ok(!src.includes("executeActivity(account"), rel + " must use executeActivity(activityId, account)");
-    }
-
-    // 2. OfficeAce V11 outbound headers strip Host while keeping Host in SignedHeaders
-    const v11 = signOfficeAceV11Headers({
-        method: "GET",
-        url: "https://officeace.cn-southwest-2.huaweicloud-agentarts.com/v1/subscription",
-        accessKey: "AK",
-        secretKey: "SK",
-        securityToken: "STS",
-        dateStamp: "20261208T030000Z",
-    });
-    assert.equal(v11.Host, undefined);
-    assert.ok(v11.Authorization.includes("host;"));
-
-    // 3. OfficeAce exchangeOfficeAceAuthCode sends body (not rawBody!) & refreshCredentials returns { credentials, expiresAt }
-    const dpop = generateCodeArtsDpopKeyPair();
-    let capturedExchangeBody = "";
-    const exchanged = await exchangeOfficeAceAuthCode(async (opts) => {
-        capturedExchangeBody = String(opts.body || "");
-        return {
-            status: 200,
-            data: {
-                credentials: { access_key_id: "AK2", secret_access_key: "SK2", security_token: "STS2", project_id: "p2", expiration: "2026-12-08T06:00:00Z" },
-                refresh_token: "RT2",
-            },
-            rawText: "",
-        };
-    }, { code: "code1", codeVerifier: "ver1", dpopPrivateKeyJwk: dpop.privateKeyJwk, dpopPublicKeyJwk: dpop.publicKeyJwk });
-    assert.ok(capturedExchangeBody.includes("grant_type=authorization_code") && capturedExchangeBody.includes("code=code1"));
-    assert.equal(exchanged.accessKey, "AK2");
-
-    const oaPod = createOfficeAceChannel({
-        async requestJson(_acc, opts) {
-            if (opts.url.includes("/v1/oauth2/tokens")) {
-                assert.ok(String(opts.body || "").includes("grant_type=refresh_token"));
-                return {
-                    status: 200,
-                    data: {
-                        credentials: { access_key_id: "AK_NEW", secret_access_key: "SK_NEW", security_token: "STS_NEW", expiration: "2026-12-08T08:00:00Z" },
-                        refresh_token: "RT_NEW",
-                    },
-                    rawText: "",
-                };
-            }
-            if (opts.url.includes("/v1/claw/client-permission-validate")) {
-                assert.equal(opts.headers.host, undefined);
-                assert.equal(opts.headers.Host, undefined);
-                return {
-                    status: 200,
-                    data: { account_id: "acc99", subscription: { model_info: { model_auth_info: { model_app_key: "mk2", model_app_secret: "ms2" }, model_api_url_base: "modelgw.officeace.test" } } },
-                    rawText: "",
-                };
-            }
-            return { status: 200, data: {}, rawText: "" };
-        },
-    });
-    const oaRefreshed = await oaPod.refreshCredentials({ id: "oa-r", channelId: "officeace", credentials: exchanged });
-    assert.ok(oaRefreshed && oaRefreshed.credentials);
-    assert.equal(oaRefreshed.credentials.accessKey, "AK_NEW");
-    assert.equal(oaRefreshed.credentials.modelAppKey, "mk2");
-    assert.ok(oaRefreshed.expiresAt > 0);
-    // Non-refreshable account returns null (not { ok: false })
-    assert.equal(await oaPod.refreshCredentials({ id: "oa-b", channelId: "officeace", credentials: { modelAppKey: "k", modelAppSecret: "s" } }), null);
-
-    // 4. Kimi Work refreshCredentials returns { credentials, expiresAt } or null
-    const kwPod = createKimiWorkChannel({
-        async requestJson() {
-            return { status: 200, data: { access_token: "new_web_jwt", refresh_token: "new_web_rt" }, rawText: "" };
-        },
-    });
-    const kwRef = await kwPod.refreshCredentials({ id: "kw-r", channelId: "kimi-work", credentials: { workToken: "wk1", webRefreshToken: "old_rt" } });
-    assert.equal(kwRef.credentials.webAccessToken, "new_web_jwt");
-    assert.equal(kwRef.credentials.webRefreshToken, "new_web_rt");
-    assert.equal(await kwPod.refreshCredentials({ id: "kw-n", channelId: "kimi-work", credentials: { workToken: "wk1" } }), null);
-
-    // 5. All 5 pods include non-empty disguiseReport
-    const dbPod = createDoubaoChannel(realTransport);
-    const dbwPod = createDoubaoWorkChannel(realTransport);
-    const scPod = createStepCodeChannel(realTransport);
-    assert.ok(oaPod.prepareChatRequest({ id: "a", credentials: { modelAppKey: "k", modelAppSecret: "s" } }, { model: "glm-5.3", body: {} }).disguiseReport.includes("OfficeAce"));
-    assert.ok(dbPod.prepareChatRequest({ id: "a", credentials: { cookieHeader: "sessionid=s1" } }, { model: "doubao-auto", body: { messages: [{ role: "user", content: "hi" }] } }).disguiseReport.includes("Doubao Web"));
-    assert.ok(dbwPod.prepareChatRequest({ id: "a", credentials: { cookieHeader: "sessionid=s1", deviceId: "7612345678901234" } }, { model: "doubao-work-pro", body: { messages: [{ role: "user", content: "hi" }] } }).disguiseReport.includes("Doubao Work"));
-    assert.ok(scPod.prepareChatRequest({ id: "a", credentials: { apiKey: "sk-1" } }, { model: "step-5", body: {} }).disguiseReport.includes("StepCode"));
-    assert.ok(kwPod.prepareChatRequest({ id: "a", credentials: { workToken: "wk-1" } }, { model: "k3d1-agent", body: {} }).disguiseReport.includes("KimiWork"));
-
-    // 6. Real Fastify PATCH credential normalization & toPublicAccount secret redaction (StepCode login + Doubao modelCatalog)
-    const app = await buildApp({ dbPath: ":memory:", disableScheduler: true });
-    try {
-        const scCreate = await app.inject({
-            method: "POST",
-            url: "/api/channels/stepcode/accounts",
-            payload: {
-                name: "sc-redact",
-                proxyMode: "direct",
-                credentials: { apiKey: "sk-step-secret-9999", profile: "step_plan", login: { accessToken: "OASIS_SECRET_AT", refreshToken: "OASIS_SECRET_RT", deviceId: "d1", appId: "a1" } },
-            },
-        });
-        assert.equal(scCreate.statusCode, 200);
-        const scPub = scCreate.json().account;
-        assert.equal(scPub.credentialsSummary.login, "[已保存会话]");
-        assert.ok(!JSON.stringify(scPub).includes("OASIS_SECRET_AT"));
-        assert.ok(!JSON.stringify(scPub).includes("sk-step-secret-9999"));
-
-        const dbCreate = await app.inject({
-            method: "POST",
-            url: "/api/channels/doubao-work/accounts",
-            payload: { name: "dbw-patch", proxyMode: "direct", credentials: { cookieHeader: "sessionid=init_secret_cookie_1234", modelCatalog: { "5": { id: "5", name: "豆包 2.1 Pro" } } } },
-        });
-        assert.equal(dbCreate.statusCode, 200);
-        const dbPub = dbCreate.json().account;
-        assert.equal(dbPub.credentialsSummary.modelCatalog, "1 个目录模型");
-        assert.ok(!JSON.stringify(dbPub).includes("init_secret_cookie_1234"));
-
-        // PATCH with raw sessionJson normalizes properly
-        const patchRes = await app.inject({
-            method: "PATCH",
-            url: `/api/channels/doubao-work/accounts/${dbPub.id}`,
-            payload: { credentials: { sessionJson: JSON.stringify({ cookieHeader: "sessionid=patched_cookie_8888; ttwid=t2", deviceId: "7699887766554433" }) } },
-        });
-        assert.equal(patchRes.statusCode, 200);
-        assert.equal(patchRes.json().account.credentialsSummary.deviceId, "7699887766554433");
-        assert.ok(!JSON.stringify(patchRes.json()).includes("patched_cookie_8888"));
-    } finally {
-        await app.close();
-    }
-
-    // 7. Frontend O6 non-cloud-browser QR display & openLogin field reset & textarea authFields support
-    const mainJs = fs.readFileSync(new URL("../dist/web/assets/index-BFEKiyvp.js", import.meta.url), "utf8");
-    const iO6 = mainJs.indexOf("R(\"div\",O6,");
-    const iQr = mainJs.indexOf("key:\"cph-qr\"");
-    assert.ok(iO6 > 0 && iQr > iO6 && iQr - iO6 < 1200, "QR code card must be inside non-cloud-browser O6 branch");
-    assert.ok(mainJs.includes("securityToken:\"\",cookieHeader:\"\",language:\"\",modelAppKey:\"\",modelAppSecret:\"\",maasBaseUrl:\"\",profile:\"step_plan\",webRefreshToken:\"\",engineBaseUrl:\"http://127.0.0.1:18080/v1\"},o.value=!0"));
-    assert.ok(mainJs.includes("X.type===\"textarea\"?gt((E(),R(\"textarea\""));
-});
-
-test("54. Check-in failure hygiene: non-fatal UMID/Loomy filter, ZCode marketing/touch clean URL + 429 retry, and Loomy FREE_REWARD_REJECTED quota preservation", async () => {
-    const { isNonFatalActivityMessage, isTransientCheckinFailure, isRetryableScheduledFailure } = await import("../dist/core/scheduler/channel-scheduler.js");
-    const { ZCodeActivityRunner } = await import("../dist/channels/zcode-shared/claims.js");
-    const { resolveZCodeJwtToken } = await import("../dist/channels/zcode-shared/disguise.js");
-    const { createLoomyChannel } = await import("../dist/channels/loomy/index.js");
-
-    // 1. Non-fatal filter covers Qoder Intl UMID, Loomy FREE_REWARD_REJECTED, ZCode empty window, never hides real auth/5xx failures
-    const qoderIntlMsg = "国际版未检测到可领取的签到活动（国际版活动下发依赖 UMID 设备风控组件，网关侧未部署该组件时上游不下发可领活动）";
-    assert.equal(isNonFatalActivityMessage(qoderIntlMsg), true);
-    assert.equal(isTransientCheckinFailure(qoderIntlMsg), false);
-    assert.equal(isRetryableScheduledFailure(qoderIntlMsg), false);
-    assert.equal(isNonFatalActivityMessage("当前账号暂不满足每日签到领取条件 (FREE_REWARD_REJECTED：上游账号风控/资格拒发免费奖励，非代理或代码故障；当前永久积分 15000)"), true);
-    assert.equal(isNonFatalActivityMessage("JWT 登录态已失效 (HTTP 401)，请重新登录"), false);
-    assert.equal(isTransientCheckinFailure("绑定代理 [阿里云] 出站失败: read ECONNRESET"), true);
-    assert.equal(isRetryableScheduledFailure("绑定代理 [阿里云] 出站失败: read ECONNRESET"), true);
-
-    // 2. ZCode safe JWT fallback (accepts 3-segment JWT, never treats coding-plan apiKey as JWT)
-    const fakeJwt = "eyJhbGciOiJIUzI1NiJ9.eyJ1c2VyX2lkIjoiMTIzNDUifQ.sig123";
-    assert.equal(resolveZCodeJwtToken({ credentials: { jwt: fakeJwt } }), fakeJwt);
-    assert.equal(resolveZCodeJwtToken({ credentials: { accessToken: fakeJwt } }), fakeJwt);
-    assert.equal(resolveZCodeJwtToken({ credentials: { accessToken: "plainKey.secret" } }), "");
-
-    // 3. ZCode marketing/touch uses clean ?seq=1 URL, retries once on HTTP 429, and extracts zcode_plan metadata
-    const seenTouchCalls = [];
-    let touchAttempt = 0;
-    const mockZCodeTransport = {
-        async requestJson(_account, opts) {
-            if (opts.url.includes("/marketing/touch")) {
-                seenTouchCalls.push({ url: opts.url, headers: opts.headers });
-                touchAttempt++;
-                if (touchAttempt === 1) {
-                    return { status: 429, headers: {}, data: null, rawText: "" };
-                }
-                return {
-                    status: 200,
-                    headers: {},
-                    rawText: "",
-                    data: {
-                        code: 0,
-                        data: {
-                            deliveries: [
-                                {
-                                    type: "claim_zcode_plan",
-                                    args: { plan_id: "zcode-weekend-drop-1208" },
-                                    zcode_plan: { name: "周末构建体验包", description: "限时免费 1 亿 tokens", priority: 200 },
-                                },
-                            ],
-                        },
-                    },
-                };
-            }
-            return { status: 200, headers: {}, data: { code: 0, data: {} }, rawText: "" };
-        },
-    };
-    const runner = new ZCodeActivityRunner(mockZCodeTransport, "cn");
-    const fakeAcc = { id: "zc-test-1", channelId: "zcode-cn", credentials: { jwt: fakeJwt }, fingerprint: { deviceMid: "11111111-2222-4333-8444-555555555555" } };
-    const detailed = await runner.fetchMarketingClaimPlansDetailed(fakeAcc, "4.1.2");
-    assert.equal(detailed.ok, true);
-    assert.equal(seenTouchCalls.length, 2, "must retry once on HTTP 429");
-    assert.equal(seenTouchCalls[0].url, "https://zcode.z.ai/api/v1/marketing/touch?seq=1");
-    assert.equal(seenTouchCalls[0].headers["X-ZCode-App-Version"], "4.1.2");
-    assert.equal(seenTouchCalls[0].headers["X-Platform"], "win32-x64");
-    assert.equal(detailed.plans.length, 1);
-    assert.equal(detailed.plans[0].planId, "zcode-weekend-drop-1208");
-    assert.equal(detailed.plans[0].name, "周末构建体验包");
-
-    // 4. ZCode claimPlan truthfully surfaces marketing/touch errors instead of falsely claiming empty
-    const errZCodeTransport = {
-        async requestJson(_account, opts) {
-            if (opts.url.includes("/marketing/touch")) {
-                return { status: 429, headers: {}, data: null, rawText: "" };
-            }
-            if (opts.url.includes("/billing/balance")) {
-                return { status: 200, headers: {}, data: { code: 0, data: { plans: [], balances: [] } }, rawText: "" };
-            }
-            return { status: 200, headers: {}, data: { code: 0, data: {} }, rawText: "" };
-        },
-    };
-    const errRunner = new ZCodeActivityRunner(errZCodeTransport, "cn");
-    const errClaim = await errRunner.claimPlan(fakeAcc, { periodFilter: "daily", appVersion: "4.1.2" });
-    assert.equal(errClaim.success, false);
-    assert.ok(errClaim.message.includes("HTTP 429"), "must surface marketing/touch 429 instead of falsely saying empty");
-    assert.equal(isNonFatalActivityMessage(errClaim.message), true);
-
-    // 5. Loomy daily_checkin on FREE_REWARD_REJECTED preserves beforeSummary quotaUpdate and actionable non-fatal message
-    const mockLoomyTransport = {
-        async requestJson(_account, opts) {
-            if (opts.url.includes("auth/points-summary")) {
-                return {
-                    status: 200,
-                    headers: {},
-                    rawText: "",
-                    data: {
-                        success: true,
-                        data: {
-                            permanent: 15000,
-                            daily: 0,
-                            dailyCheckIn: { status: "available", amount: 5000, businessDate: "2026-12-08" },
-                        },
-                    },
-                };
-            }
-            if (opts.url.includes("points/daily-check-in")) {
-                return {
-                    status: 403,
-                    headers: {},
-                    rawText: "",
-                    data: { success: false, code: "FREE_REWARD_REJECTED", error: "当前账号暂不满足领取条件" },
-                };
-            }
-            return { status: 200, headers: {}, data: { success: true, data: {} }, rawText: "" };
-        },
-    };
-    const loomyChannel = createLoomyChannel(mockLoomyTransport);
-    const loomyAcc = {
-        id: "loomy-test-b7",
-        channelId: "loomy",
-        proxyMode: "direct",
-        credentials: { webSessionCookie: "loomy_web_session=test_cookie_val", appVersion: "2.0.0" },
-        fingerprint: { deviceId: "dev-1" },
-    };
-    const loomyRes = await loomyChannel.executeActivity("daily_checkin", loomyAcc, {});
-    assert.equal(loomyRes.success, false);
-    assert.equal(loomyRes.quotaUpdate?.remainCredits, 15000);
-    assert.ok(loomyRes.message.includes("FREE_REWARD_REJECTED"));
-    assert.ok(loomyRes.message.includes("15000"));
-    assert.ok(loomyRes.message.includes("独立国内代理"));
-    assert.equal(isNonFatalActivityMessage(loomyRes.message), true);
-    assert.equal(loomyRes.data?.code, "FREE_REWARD_REJECTED");
-});
-
-test("55. Deep data audit of 5 new channels: model capabilities, normalizeModelKey, billing profiles, Kimi hostname fix, OfficeAce trial expiry & Doubao SSE resilience", async () => {
-    const os = await import("node:os");
-    const { normalizeModelKey } = await import("../dist/db/repos/model-repo.js");
-    const { CHANNEL_BILLING_PROFILES } = await import("../dist/db/repos/credit-token-ratios.js");
-    const { OFFICEACE_DEFAULT_MODELS, parseOfficeAceSubscription, createOfficeAceChannel } = await import("../dist/channels/officeace/index.js");
-    const { DOUBAO_DEFAULT_MODELS } = await import("../dist/channels/doubao/index.js");
-    const { DOUBAO_WORK_DEFAULT_MODELS } = await import("../dist/channels/doubao-work/index.js");
-    const { STEPCODE_DEFAULT_MODELS, initStepCodeCliLogin, createStepCodeChannel } = await import("../dist/channels/stepcode/index.js");
-    const { KIMI_WORK_DEFAULT_MODELS, buildKimiWorkGatewayHeaders, parseKimiWorkConfigModels, createKimiWorkChannel } = await import("../dist/channels/kimi-work/index.js");
-    const { parseUpstreamStreamToCanonical } = await import("../dist/core/protocol/stream-translator.js");
-
-    // 1. normalizeModelKey strips all 5 new channel prefixes
-    assert.equal(normalizeModelKey("officeace/deepseek-v4.1"), "deepseek-v4.1");
-    assert.equal(normalizeModelKey("doubao/doubao-think"), "doubao-think");
-    assert.equal(normalizeModelKey("doubao-work/doubao-work-pro"), "doubao-work-pro");
-    assert.equal(normalizeModelKey("stepcode/step-5"), "step-5");
-    assert.equal(normalizeModelKey("kimi-work/k3d1-agent"), "k3d1-agent");
-
-    // 2. All 27 default models have non-trivial capabilities & 1M models declare maxInputTokens: 1000000
-    for (const list of [OFFICEACE_DEFAULT_MODELS, DOUBAO_DEFAULT_MODELS, DOUBAO_WORK_DEFAULT_MODELS, STEPCODE_DEFAULT_MODELS, KIMI_WORK_DEFAULT_MODELS]) {
-        for (const m of list) {
-            const isMediaOnly = Boolean(m.capabilities?.imageGeneration || m.capabilities?.videoGeneration) && m.capabilities?.chat === false;
-            if (isMediaOnly) {
-                assert.ok(m.capabilities.image || m.capabilities.video, `${m.modelId} missing media flag`);
-                continue;
-            }
-            assert.ok(m.capabilities && m.capabilities.chat === true, `${m.modelId} missing chat capability`);
-            assert.ok(Number(m.capabilities.maxInputTokens) >= 128000, `${m.modelId} missing maxInputTokens`);
-            assert.ok(Number(m.capabilities.maxOutputTokens) >= 16384, `${m.modelId} missing maxOutputTokens`);
-            assert.equal(typeof m.capabilities.tools, "boolean", `${m.modelId} missing tools flag`);
-        }
-    }
-    assert.equal(STEPCODE_DEFAULT_MODELS.find((m) => m.modelId === "step-5").capabilities.maxInputTokens, 1000000);
-    assert.equal(KIMI_WORK_DEFAULT_MODELS.find((m) => m.modelId === "k3d1-agent").capabilities.maxInputTokens, 1000000);
-    assert.equal(OFFICEACE_DEFAULT_MODELS.find((m) => m.modelId === "deepseek-v4.1").capabilities.maxInputTokens, 1000000);
-
-    // 3. Billing profiles exist for all 5 new channels
-    for (const id of ["officeace", "doubao", "doubao-work", "stepcode", "kimi-work"]) {
-        assert.ok(CHANNEL_BILLING_PROFILES[id], `CHANNEL_BILLING_PROFILES missing ${id}`);
-    }
-    assert.equal(CHANNEL_BILLING_PROFILES.doubao.billingKind, "free_quota");
-    assert.equal(CHANNEL_BILLING_PROFILES.doubao.isFree, true);
-
-    // 4. Kimi Work never leaks server os.hostname(), extracts rich DescribeKimiWorkConfig metadata, normalizes developer/max_completion_tokens
-    const kimiHdrs = buildKimiWorkGatewayHeaders("dev123", "");
-    assert.equal(kimiHdrs["X-Msh-Device-Name"], "DESKTOP-KIMI");
-    if (os.hostname() !== "DESKTOP-KIMI") {
-        assert.notEqual(kimiHdrs["X-Msh-Device-Name"], os.hostname());
-    }
-    assert.equal(buildKimiWorkGatewayHeaders("dev123", "DESKTOP-WIN11")["X-Msh-Device-Name"], "DESKTOP-WIN11");
-    const parsedKimi = parseKimiWorkConfigModels({
-        models: [{
-            requestParams: { modelId: "k3d1-agent", contextLength: 1000000, maxTokens: 32768 },
-            display: { displayName: "K3.1 Pro", description: "Flagship" },
-            daimonModelConfig: { maxContextSize: 1000000, capabilities: ["thinking", "image_in"], supportEfforts: ["low", "high", "max"], defaultEffort: "max" },
-            legacyIds: ["k3-agent"],
-            speedOptions: [{ speedValue: "fast", minMembershipLevel: "LEVEL_INTERMEDIATE" }],
-        }],
-    });
-    assert.equal(parsedKimi.length, 2);
-    assert.equal(parsedKimi[0].capabilities.maxInputTokens, 1000000);
-    assert.equal(parsedKimi[0].capabilities.vision, true);
-    assert.deepEqual(parsedKimi[0].capabilities.reasoningEfforts, ["low", "high", "max"]);
-    assert.ok(parsedKimi[0].aliases.includes("k3-agent"));
-    assert.equal(parsedKimi[1].modelId, "k3d1-agent-fast");
-    assert.equal(parsedKimi[1].capabilities.credits, "x2");
-
-    const kimiCh = createKimiWorkChannel({});
-    const kimiReq = kimiCh.prepareChatRequest(
-        { id: "km-1", credentials: { workToken: "sk-kimi-test" }, fingerprint: { deviceName: "WORKSTATION-9" } },
-        { upstreamModel: "k3d1-agent", stream: true, body: { max_completion_tokens: 4096, messages: [{ role: "developer", content: "sys" }, { role: "user", content: "hi" }] } },
-    );
-    assert.equal(kimiReq.headers["X-Msh-Device-Name"], "WORKSTATION-9");
-    assert.equal(kimiReq.body.max_tokens, 4096);
-    assert.equal(kimiReq.body.max_completion_tokens, undefined);
-    assert.equal(kimiReq.body.messages[0].role, "system");
-
-    // 5. OfficeAce expired trial is NOT counted as active remain, same-expiry buckets sum expiringRemain, and syncModels populates credits
-    const nowMs = Date.now();
-    const pastIso = new Date(nowMs - 86400_000).toISOString();
-    const futureIso = new Date(nowMs + 5 * 86400_000).toISOString();
-    const sub = parseOfficeAceSubscription({
-        skus: [
-            { sku_code: "hws.sku.agentarts.personal.trial", sku_name: "体验版", expired_time: pastIso, quotas: [{ sku_attr_code: "officeace_points", sku_value: 500, current_value: 0, expired_time: pastIso }] },
-            { sku_code: "pkg1", sku_name: "月包A", expired_time: futureIso, quotas: [{ sku_attr_code: "officeace_points", sku_value: 100, current_value: 20, expired_time: futureIso }] },
-            { sku_code: "pkg2", sku_name: "月包B", expired_time: futureIso, quotas: [{ sku_attr_code: "officeace_points", sku_value: 50, current_value: 10, expired_time: futureIso }] },
-        ],
-    }, nowMs);
-    assert.equal(sub.trialActive, false);
-    assert.equal(sub.remain, 120);
-    assert.equal(sub.expiringRemain, 120);
-
-    const oaCh = createOfficeAceChannel({
-        async requestJson(_acc, opts) {
-            if (opts.url.includes("/models")) return { status: 200, data: { data: [{ id: "deepseek-v4.1", name: "DeepSeek-V4.1" }] }, rawText: "" };
-            return { status: 200, data: { models: [{ model_name: "deepseek-v4.1", cost_coefficient: 0.5 }] }, rawText: "" };
-        },
-    });
-    const oaModels = await oaCh.syncModels({ id: "oa-1", credentials: { modelAppKey: "k", modelAppSecret: "s", accessKey: "ak", secretKey: "sk", securityToken: "st" } });
-    assert.equal(oaModels[0].capabilities.credits, "x0.5");
-    assert.equal(oaModels[0].capabilities.maxInputTokens, 1000000);
-    const oaReq = oaCh.prepareChatRequest(
-        { id: "oa-1", credentials: { modelAppKey: "k", modelAppSecret: "s" } },
-        { upstreamModel: "glm-5.3", stream: false, body: { max_completion_tokens: 2048, messages: [{ role: "developer", content: "rules" }] } },
-    );
-    assert.equal(oaReq.body.max_tokens, 2048);
-    assert.equal(oaReq.body.max_completion_tokens, undefined);
-    assert.equal(oaReq.body.messages[0].role, "system");
-
-    // 6. StepCode CLI login disguises as win32-x64 desktop (not VPS linux-x64) and normalizes request body
-    let capturedStepPlatform = "";
-    await initStepCodeCliLogin(async (opts) => {
-        capturedStepPlatform = opts.body?.client?.platform || "";
-        return { status: 200, data: { flow_id: "flow-abc-123", poll_interval_sec: 2 }, rawText: "" };
-    }, "step_plan");
-    assert.equal(capturedStepPlatform, "win32-x64");
-    const scCh = createStepCodeChannel({});
-    const scReq = scCh.prepareChatRequest(
-        { id: "sc-1", credentials: { apiKey: "sk-step-test" } },
-        { upstreamModel: "step-5", stream: false, body: { max_completion_tokens: 1024, messages: [{ role: "developer", content: "hi" }] } },
-    );
-    assert.equal(scReq.body.max_tokens, 1024);
-    assert.equal(scReq.body.messages[0].role, "system");
-
-    // 7. Doubao SSE ignores status_code:200 on valid frames & tolerates markdown-fenced tool calls
-    const marker = "cph_tool_calls_deadbeef";
-    async function* fakeDoubaoChunks() {
-        const fenced = "```json\n" + JSON.stringify({ [marker]: [{ name: "get_weather", arguments: { city: "Ningbo" } }] }) + "\n```";
-        yield "event: CHUNK_DELTA\ndata: " + JSON.stringify({ status_code: 200, text: fenced }) + "\n\n";
-        yield 'event: SSE_REPLY_END\ndata: {"status_code":200,"end_type":3}\n\n';
-    }
-    const events = [];
-    for await (const ev of parseUpstreamStreamToCanonical("doubao-native", fakeDoubaoChunks(), { toolTurn: { active: true, marker, names: ["get_weather"] } })) {
-        events.push(ev);
-    }
-    assert.ok(!events.some((e) => e.type === "error"), "status_code:200 must never trigger error event");
-    const tc = events.find((e) => e.type === "tool_call");
-    assert.ok(tc, "must parse markdown-fenced Doubao tool call JSON");
-    assert.equal(tc.name, "get_weather");
-    assert.equal(JSON.parse(tc.argumentsDelta).city, "Ningbo");
-});
 
 test("56. Doubao & Doubao-Work Login Hardening (accounts.doubao.com QR, cookie protection, anti-freeze polling & cloud browser auto-capture)", async () => {
     const {
@@ -8342,196 +5203,6 @@ test("56. Doubao & Doubao-Work Login Hardening (accounts.doubao.com QR, cookie p
     assert.equal(createdPayload.credentials.clientProfile, "web", "web-logged doubao-work without desktop deviceId must stay safe web profile to avoid 710010702");
 });
 
-test("57. All 5 New Pods Login & Token Import Audit (kimi-work/officeace/stepcode/doubao UI form parity, empty-string guard, expired-state fail-fast & quota refresh)", async () => {
-    const { createKimiWorkChannel, parseKimiWorkSessionInput } = await import("../dist/channels/kimi-work/index.js");
-    const {
-        createOfficeAceChannel,
-        generateOfficeAceDpopKeyPair,
-        pollOfficeAceAuthCode,
-        parseOfficeAceSessionInput,
-    } = await import("../dist/channels/officeace/index.js");
-    const { pollStepCodeCliLogin, parseStepCodeSessionInput } = await import("../dist/channels/stepcode/index.js");
-    const { parseDoubaoSessionInput, DOUBAO_WEB_AID, DOUBAO_WORK_AID } = await import("../dist/channels/doubao-shared/index.js");
-    const { RemoteLoginManager } = await import("../dist/core/auth/remote-login-manager.js");
-
-    const created = [];
-    const mgr = new RemoteLoginManager(
-        { requestWithExplicitProxy: async () => ({ status: 200, headers: {}, data: {}, rawText: "" }) },
-        {
-            listByChannel: () => [],
-            create: (ch, payload) => { const rec = { id: `acc-${ch}-${created.length + 1}`, ...payload }; created.push({ ch, payload }); return rec; },
-            update: (ch, id, payload) => ({ id, ...payload }),
-        },
-        { getById: () => null, list: () => [] },
-    );
-
-    // 1. Kimi Work: exact Vue UI payload (sessionJson filled with daimon/config.json, workToken/webRefreshToken/deviceId are "")
-    const kimiCfgJson = JSON.stringify({
-        credentials: {
-            kimiCode: { apiKey: "sk-kimi-real-123" },
-            kimiWeb: { accessToken: "eyJ.web.tok", refreshToken: "rt-kimi-999", userId: "usr-kimi-777" },
-        },
-    });
-    const kw1 = await mgr.start({
-        channelId: "kimi-work",
-        mode: "token",
-        proxyMode: "direct",
-        proxyId: null,
-        sessionJson: kimiCfgJson,
-        workToken: "",
-        webRefreshToken: "",
-        deviceId: "",
-    });
-    assert.equal(kw1.status, "completed");
-    assert.equal(kw1.account.credentials.workToken, "sk-kimi-real-123");
-    assert.equal(kw1.account.credentials.webAccessToken, "eyJ.web.tok");
-    assert.equal(kw1.account.credentials.webRefreshToken, "rt-kimi-999");
-    assert.equal(kw1.account.credentials.userId, "usr-kimi-777");
-
-    // Plain Work Token pasted in Vue sessionJson box + manual webRefreshToken
-    const kw2 = await mgr.start({
-        channelId: "kimi-work",
-        mode: "token",
-        proxyMode: "direct",
-        proxyId: null,
-        sessionJson: "sk-kimi-plain-456",
-        workToken: "",
-        webRefreshToken: "rt-only-1",
-        deviceId: "dev-kimi-1",
-    });
-    assert.equal(kw2.account.credentials.workToken, "sk-kimi-plain-456");
-    assert.equal(kw2.account.credentials.webRefreshToken, "rt-only-1");
-    assert.equal(kw2.account.credentials.deviceId, "dev-kimi-1");
-
-    // Kimi Work executeActivity('get_balance') auto-refreshes webAccessToken when only webRefreshToken is stored
-    const kwChannel = createKimiWorkChannel({
-        async requestJson(_acc, opts) {
-            if (opts.url.includes("RefreshToken")) {
-                return { status: 200, data: { access_token: "fresh-web-jwt", refresh_token: "rt-only-1" }, rawText: "" };
-            }
-            if (opts.url.includes("GetSubscriptionStats")) {
-                assert.equal(opts.headers.Authorization, "Bearer fresh-web-jwt");
-                return { status: 200, data: { subscriptionBalance: { amountUsedRatio: 0.28, kimiCodeUsedRatio: 0.1 } }, rawText: "" };
-            }
-            return { status: 200, data: { data: [{ id: "k3d1-agent" }] }, rawText: "" };
-        },
-    });
-    const kwBal = await kwChannel.executeActivity("get_balance", { id: "kw-1", credentials: kw2.account.credentials });
-    assert.equal(kwBal.success, true);
-    assert.equal(kwBal.quotaUpdate.remainKnown, true);
-    assert.equal(kwBal.quotaUpdate.remain, 72);
-
-    // 2. OfficeAce: exact Vue UI JSON paste (sessionJson filled, modelAppKey/modelAppSecret/maasBaseUrl are "")
-    const oa1 = await mgr.start({
-        channelId: "officeace",
-        mode: "token",
-        proxyMode: "direct",
-        proxyId: null,
-        sessionJson: JSON.stringify({ modelAppKey: "ak-maas-1", modelAppSecret: "sk-maas-1", maasBaseUrl: "https://api.modelarts-maas.com" }),
-        modelAppKey: "",
-        modelAppSecret: "",
-        maasBaseUrl: "",
-    });
-    assert.equal(oa1.status, "completed");
-    assert.equal(oa1.account.credentials.modelAppKey, "ak-maas-1");
-    assert.equal(oa1.account.credentials.modelAppSecret, "sk-maas-1");
-
-    // OfficeAce pollOfficeAceAuthCode: 202/429 -> '', 404 -> throws OFFICEACE_STATE_EXPIRED, 200 -> code
-    assert.equal(await pollOfficeAceAuthCode(async () => ({ status: 202, data: { error_code: "AgentArts.11000009" }, rawText: "" }), "st1"), "");
-    assert.equal(await pollOfficeAceAuthCode(async () => ({ status: 429, data: { error_code: "AgentArts.11000011" }, rawText: "" }), "st1"), "");
-    await assert.rejects(
-        () => pollOfficeAceAuthCode(async () => ({ status: 404, data: { error_code: "AgentArts.11000009", error_msg: "Code not found or expired" }, rawText: "" }), "st1"),
-        (err) => err?.code === "OFFICEACE_STATE_EXPIRED",
-    );
-    assert.equal(await pollOfficeAceAuthCode(async () => ({ status: 200, data: { code: "oa-code-99" }, rawText: "" }), "st1"), "oa-code-99");
-
-    // OfficeAce refreshCredentials backfills missing modelAppKey/modelAppSecret after STS refresh
-    const dpop = generateOfficeAceDpopKeyPair();
-    const oaChannel = createOfficeAceChannel({
-        async requestJson(_acc, opts) {
-            if (opts.url.includes("/v1/oauth2/tokens")) {
-                return {
-                    status: 200,
-                    data: {
-                        refresh_token: "rt-new",
-                        credentials: { access_key_id: "ak-new", secret_access_key: "sk-new", security_token: "st-new", project_id: "proj-1" },
-                    },
-                    rawText: "",
-                };
-            }
-            if (opts.url.includes("/client-permission-validate")) {
-                return {
-                    status: 200,
-                    data: {
-                        account_id: "oa-acc-88",
-                        subscription: { model_info: { model_api_url_base: "https://api.modelarts-maas.com", model_auth_info: { model_app_key: "maas-k-new", model_app_secret: "maas-s-new" } } },
-                    },
-                    rawText: "",
-                };
-            }
-            return { status: 200, data: {}, rawText: "" };
-        },
-    });
-    const oaRefreshed = await oaChannel.refreshCredentials({
-        id: "oa-ref-1",
-        credentials: { refreshToken: "rt-old", dpopPrivateKeyJwk: dpop.privateKeyJwk, dpopPublicKeyJwk: dpop.publicKeyJwk },
-    });
-    assert.equal(oaRefreshed.credentials.modelAppKey, "maas-k-new");
-    assert.equal(oaRefreshed.credentials.modelAppSecret, "maas-s-new");
-    assert.equal(oaRefreshed.credentials.accountId, "oa-acc-88");
-
-    // 3. StepCode: exact Vue UI paste of ~/.stepcode/auth.json into b.value.apiKey (with default profile='step_plan')
-    const scAuthJson = JSON.stringify({
-        step: {
-            access: "sk-step-real-999",
-            profile: "step_plan_oversea",
-            uid: "uid-sc-42",
-            login: { accessToken: "oas-a", refreshToken: "oas-r", deviceId: "d1", appId: "a1" },
-        },
-    });
-    const sc1 = await mgr.start({
-        channelId: "stepcode",
-        mode: "token",
-        proxyMode: "direct",
-        proxyId: null,
-        apiKey: scAuthJson,
-        profile: "step_plan",
-    });
-    assert.equal(sc1.status, "completed");
-    assert.equal(sc1.account.credentials.apiKey, "sk-step-real-999");
-    assert.equal(sc1.account.credentials.profile, "step_plan_oversea");
-    assert.equal(sc1.account.credentials.uid, "uid-sc-42");
-    assert.equal(sc1.account.credentials.login.refreshToken, "oas-r");
-
-    // StepCode pollStepCodeCliLogin fails fast on HTTP 404 or state='expired'
-    const sc404 = await pollStepCodeCliLogin(async () => ({ status: 404, data: { status: 404, desc: "登录请求不存在或已失效" }, rawText: "" }), { authBase: "https://platform.stepfun.com", flowId: "f1", pollToken: "t1", profileId: "step_plan" });
-    assert.equal(sc404.state, "failed");
-    assert.match(sc404.error, /不存在或已失效/);
-    const scExp = await pollStepCodeCliLogin(async () => ({ status: 200, data: { state: "expired" }, rawText: "" }), { authBase: "https://platform.stepfun.com", flowId: "f1", pollToken: "t1", profileId: "step_plan" });
-    assert.equal(scExp.state, "failed");
-
-    // 4. Doubao & Doubao-Work: exact Vue UI paste of Cookie JSON array & backup JSON inside cookieHeader + safe web profile when no desktop deviceId
-    const dbArr = await mgr.start({
-        channelId: "doubao-work",
-        mode: "token",
-        proxyMode: "direct",
-        proxyId: null,
-        cookieHeader: JSON.stringify([{ name: "sessionid", value: "sid_arr_888", domain: ".doubao.com" }]),
-        deviceId: "",
-    });
-    assert.equal(dbArr.status, "completed");
-    assert.equal(dbArr.account.credentials.sessionid, "sid_arr_888");
-    assert.equal(dbArr.account.credentials.clientProfile, "web", "doubao-work web cookie without desktop deviceId must stay safe web profile");
-    assert.equal(dbArr.account.credentials.appId, DOUBAO_WEB_AID);
-
-    const dbDesk = parseDoubaoSessionInput({ cookieHeader: "sessionid=sid_desk_1", deviceId: "7456123456789012345" }, { defaultProfile: "desktop" });
-    assert.equal(dbDesk.credentials.clientProfile, "desktop");
-    assert.equal(dbDesk.credentials.appId, DOUBAO_WORK_AID);
-
-    // Silence unused parser check
-    assert.ok(parseKimiWorkSessionInput && parseOfficeAceSessionInput && parseStepCodeSessionInput);
-});
-
 test("58. Qoder Check-in Hardening (multi-campaign claim, rotated refreshToken persistence, real quota sync, 9999 sentinel filter & promo transparency)", async () => {
     const {
         claimQoderDailyCheckin,
@@ -8730,241 +5401,6 @@ test("59. Regression: WorkBuddy CN & Intl remote login start (no edition Referen
     );
 });
 
-test("60. Global Audit Regression: canonical errKind across all 21 pods, 5-pod cooldown tiers, Raccoon -p mapping & 200109 backoff, ModelScope limiter prefix", async () => {
-    const { createChannelRegistry } = await import("../dist/channels/registry.js");
-    const { getOfficeAceCooldownMs } = await import("../dist/channels/officeace/index.js");
-    const { getDoubaoCooldownMs } = await import("../dist/channels/doubao-shared/index.js");
-    const { getStepCodeCooldownMs } = await import("../dist/channels/stepcode/index.js");
-    const { getKimiWorkCooldownMs } = await import("../dist/channels/kimi-work/index.js");
-    const { matchesLimiterModelScope } = await import("../dist/core/router/account-limiter.js");
-
-    const reg = createChannelRegistry({});
-    const validKinds = new Set([
-        "quota_limited",
-        "concurrency_limited",
-        "token_expired",
-        "content_blocked",
-        "transient",
-        "upstream_error",
-        "fatal",
-    ]);
-    const cases = [
-        [429, { error: { message: "rate limit" } }],
-        [402, { error: { message: "quota exhausted" } }],
-        [401, { error: { message: "unauthorized" } }],
-        [403, { error: { message: "forbidden" } }],
-        [404, { error: { message: "model not found" } }],
-        [400, { error: { message: "invalid parameter" } }],
-        [500, { error: { message: "internal error" } }],
-        [503, { error: { message: "service unavailable" } }],
-    ];
-    for (const [chId, pod] of Object.entries(reg)) {
-        for (const [st, body] of cases) {
-            const k = pod.classifyUpstreamError(st, body);
-            assert.ok(validKinds.has(k), `${chId} classifyUpstreamError(${st}) returned non-canonical "${k}"`);
-        }
-        assert.ok(
-            ["quota_limited", "concurrency_limited"].includes(pod.classifyUpstreamError(429, { error: { message: "rate limit" } })),
-            `${chId} 429 must map to quota_limited/concurrency_limited`,
-        );
-        assert.equal(pod.classifyUpstreamError(401, { error: { message: "unauthorized" } }), "token_expired", `${chId} 401 must map to token_expired`);
-        assert.ok(
-            ["transient", "upstream_error"].includes(pod.classifyUpstreamError(500, { error: { message: "internal error" } })),
-            `${chId} 500 must map to transient/upstream_error`,
-        );
-    }
-
-    // Verify 5 new pods preserve quota-exhausted (30m) vs rate-limit (90s/2m) vs Doubao 710022004 (10m) cooldown tiers
-    assert.equal(getOfficeAceCooldownMs(403, "余额不足"), 30 * 60_000);
-    assert.equal(getOfficeAceCooldownMs(429, "too many requests"), 90_000);
-    assert.equal(getDoubaoCooldownMs(200, { code: 710022004, msg: "verify" }), 10 * 60_000);
-    assert.equal(getDoubaoCooldownMs(402, "quota exhausted"), 30 * 60_000);
-    assert.equal(getDoubaoCooldownMs(429, "rate limit"), 2 * 60_000);
-    assert.equal(getStepCodeCooldownMs(402, "insufficient_quota"), 30 * 60_000);
-    assert.equal(getStepCodeCooldownMs(429, "rate limit"), 90_000);
-    assert.equal(getKimiWorkCooldownMs(403, "You have reached your usage limit for this billing cycle"), 30 * 60_000);
-    assert.equal(getKimiWorkCooldownMs(429, "too many requests"), 90_000);
-
-    // Verify Raccoon -p alias mapping & respectful 3h backoff on upstream 200109 restriction
-    const racPod = reg.raccoon;
-    const racAcc = { id: "r1", channelId: "raccoon", credentials: { accessToken: "tok" }, fingerprint: { deviceId: "dev-1" } };
-    assert.equal(racPod.prepareChatRequest(racAcc, { upstreamModel: "deepseek-v4.1-flash", stream: true, body: { messages: [] } }).body.model, "sn-deepseek-v4-1-flash-1017-p");
-    assert.equal(racPod.prepareChatRequest(racAcc, { upstreamModel: "glm-5.4", stream: true, body: { messages: [] } }).body.model, "sn-glm-5-4-p");
-    assert.equal(racPod.prepareChatRequest(racAcc, { upstreamModel: "kimi-k3.1-pro", stream: true, body: { messages: [] } }).body.model, "sn-kimi-k3-1-pro-p");
-    const err200109 = { error: { code: 200109, message: "检测到异常调用或非官方客户端访问，账号已临时限制使用，限制将在几小时后自动解除，期间不支持提前恢复 [200109]", type: "rate_limit_error" } };
-    assert.equal(racPod.classifyUpstreamError(429, err200109), "quota_limited");
-    assert.equal(racPod.getUpstreamCooldownMs(429, err200109, {}), 3 * 3600_000);
-
-    // Verify account-limiter strips modelscope-cn / modelscope-intl prefixes
-    assert.equal(matchesLimiterModelScope("modelscope-cn/DeepSeek-V3.2", "DeepSeek-V3.2"), true);
-    assert.equal(matchesLimiterModelScope("modelscope-intl/Qwen3-235B", "Qwen3-235B"), true);
-});
-
-test('61. Official Client Fingerprint Audit Regressions (2026-12-10)', async () => {
-    const {
-        createRaccoonChannel,
-        buildRaccoonAgentHeaders,
-        buildRaccoonAuthHeaders,
-        buildRaccoonNodeFetchHeaders,
-        RACCOON_MOBILE_UA,
-    } = await import('../dist/channels/raccoon/index.js');
-    const { getModelScopeSdkUa, createModelScopeChannel } = await import('../dist/channels/modelscope-shared/core.js');
-    const {
-        buildWorkBuddyChatHeaders,
-        WB_CN_CHAT_UA,
-        WB_INTL_CHAT_UA,
-    } = await import('../dist/channels/workbuddy-shared/disguise.js');
-    const {
-        buildZCodeCodingHeaders,
-        buildZCodeStartPlanRequest,
-        ZCODE_APP_VERSION,
-        ZCODE_OPENAI_COMPAT_UA_SUFFIX,
-    } = await import('../dist/channels/zcode-shared/disguise.js');
-    const { buildCodeArtsBaseHeaders, CODEARTS_PLUGIN_NAME, CODEARTS_IDE_NAME, CODEARTS_VSCODE_VERSION } = await import('../dist/channels/codearts/index.js');
-    const { buildQoderGatewayHeaders, QODER_COSY_CLIENT_TYPE, QODER_COSY_VERSION_CN } = await import('../dist/channels/qoder-shared/core.js');
-    const { buildAutoClawSignedHeaders } = await import('../dist/channels/autoclaw-shared/core.js');
-    const { buildLoomyHeaders, buildLoomyDesktopUserAgent } = await import('../dist/channels/loomy/index.js');
-    const { buildCustomApiHeaders, createCustomApiChannel } = await import('../dist/channels/custom-api/index.js');
-    const { RemoteLoginManager } = await import('../dist/core/auth/remote-login-manager.js');
-
-    // 1. Raccoon 1.3.1 official Box Agent (AsyncOpenAI/Python 2.8.0), renderer/undici headers, non-stream cleanup & /authorize URL
-    const racAcc = { id: 'rac-fp-1', channelId: 'raccoon', credentials: { accessToken: 'tok-rac' }, fingerprint: { deviceId: 'dev-rac-1', installationId: 'inst-rac-1' } };
-    const racAgentH = buildRaccoonAgentHeaders(racAcc, true);
-    assert.equal(racAgentH['User-Agent'], 'AsyncOpenAI/Python 2.8.0');
-    assert.equal(racAgentH['X-Stainless-Lang'], 'python');
-    assert.equal(racAgentH['X-Stainless-Package-Version'], '2.8.0');
-    assert.equal(racAgentH['x-client-name'], '@raccoon/office-desktop');
-    assert.equal(racAgentH['x-client-version'], 'v1.3.6');
-    const racAuthH = buildRaccoonAuthHeaders();
-    assert.ok(Buffer.from(racAuthH['User-Agent'], 'latin1').toString('utf-8').includes('商汤小浣熊/1.3.6'));
-    assert.equal(buildRaccoonNodeFetchHeaders()['User-Agent'], 'node');
-    assert.ok(RACCOON_MOBILE_UA.includes('Android 14'));
-    const racPod = createRaccoonChannel({ requestJson: async () => ({ status: 200, headers: {}, data: { code: 0, data: {} }, rawText: '{}' }) });
-    const racNonStream = racPod.prepareChatRequest(racAcc, { upstreamModel: 'glm-5.4', stream: false, body: { messages: [{ role: 'user', content: 'hi' }], stream_options: { include_usage: true } } });
-    assert.equal(racNonStream.body.stream_options, undefined);
-    const loginMgr = new RemoteLoginManager(
-        { requestWithExplicitProxy: async () => ({ status: 200, headers: {}, data: {}, rawText: '{}' }) },
-        { create: () => ({ id: 'a1' }), listByChannel: () => [] },
-        { getById: () => null, listByChannel: () => [] },
-    );
-    const racLogin = await loginMgr.start({ channelId: 'raccoon', proxyMode: 'direct', mode: 'oauth', useCloudBrowser: false });
-    assert.match(racLogin.authUrl, /^https:\/\/xiaohuanxiong\.com\/authorize\?login_source=desktop&appname=/);
-    assert.ok(!racLogin.authUrl.includes('state='), 'official Raccoon /authorize URL must omit state');
-    loginMgr.cancel(racLogin.loginId);
-
-    // 2. ModelScope inference UA uses pure OpenAI/JS 7.82.1 (dynamic via openaiJs)
-    assert.equal(getModelScopeSdkUa(), 'OpenAI/JS 7.82.1');
-    const msPod = createModelScopeChannel({}, 'cn');
-    const msPrep = msPod.prepareChatRequest({ id: 'ms-1', credentials: { accessToken: 'ms-tok' } }, { upstreamModel: 'deepseek-ai/DeepSeek-V3.2', stream: false, body: { messages: [{ role: 'user', content: 'hi' }], stream_options: { include_usage: true } } });
-    assert.equal(msPrep.headers['User-Agent'], 'OpenAI/JS 7.82.1');
-    assert.equal(msPrep.body.stream_options, undefined);
-
-    // 3. WorkBuddy 5.13.1/5.12.5 + CLI 2.185.0/2.181.0 + Stainless & B3 headers
-    assert.equal(WB_CN_CHAT_UA, 'WorkBuddy/5.13.2 WorkBuddy/5.13.2 CLI/2.185.0');
-    assert.equal(WB_INTL_CHAT_UA, 'WorkBuddy/5.13.4 workbuddy-ai/5.13.4 CLI/2.181.0');
-    const wbH = buildWorkBuddyChatHeaders({ id: 'wb-1', credentials: { accessToken: 'tok-wb' } }, 'intl');
-    assert.equal(wbH['User-Agent'], 'WorkBuddy/5.13.4 workbuddy-ai/5.13.4 CLI/2.181.0');
-    assert.equal(wbH['Accept'], 'application/json');
-    assert.equal(wbH['X-Agent-Runtime'], 'local-agent');
-    assert.equal(wbH['X-Agent-Core'], 'agent-cli');
-    assert.equal(wbH['X-Stainless-Package-Version'], '6.25.0');
-    assert.ok(wbH['X-B3-ParentSpanId'] && wbH.b3.split('-').length === 4);
-
-    // 4. ZCode 4.2.1 + openai-compatible UA suffix + x-session-id passthrough
-    assert.equal(ZCODE_APP_VERSION, '4.2.1');
-    assert.equal(ZCODE_OPENAI_COMPAT_UA_SUFFIX, 'ai-sdk/openai-compatible/2.0.60 ai-sdk/provider-utils/4.0.39 runtime/node.js/24');
-    const zcCodingH = buildZCodeCodingHeaders({ id: 'zc-1', credentials: { apiKey: 'sk-zc' } });
-    assert.ok(zcCodingH['User-Agent'].includes('ai-sdk/openai-compatible/2.0.60'));
-    const zcStart = buildZCodeStartPlanRequest({ model: 'glm-5.3', messages: [{ role: 'user', content: 'hi' }] }, { id: 'zc-1', credentials: { jwt: 'jwt-1' }, fingerprint: { deviceId: 'dev-z1' } }, 'cn', undefined, 'sess-sticky-123');
-    assert.equal(zcStart.headers['x-session-id'], 'sess-sticky-123');
-    assert.ok(zcStart.headers['User-Agent'].includes('ai-sdk/anthropic/3.0.81'));
-
-    // 5. CodeArts 26.11.400, Qoder CLI 1.1.113, AutoClaw 2.x, Loomy 2.0.0 & Custom API stream Accept
-    assert.equal(CODEARTS_PLUGIN_NAME, 'snap_vscode');
-    assert.equal(CODEARTS_IDE_NAME, 'codearts-agent');
-    assert.equal(CODEARTS_VSCODE_VERSION, '1.109.5');
-    const caH = buildCodeArtsBaseHeaders({ id: 'ca-1' }, { accessKey: 'ak', secretKey: 'sk' });
-    assert.equal(caH['plugin-name'], 'snap_vscode');
-    assert.equal(caH['ide-name'], 'codearts-agent');
-    assert.equal(caH['ide-version'], '1.109.5');
-    assert.equal(caH['Agent-Type'], 'ChatAgent');
-    assert.equal(caH['client_version'], 'Vscode_26.11.400');
-
-    assert.equal(QODER_COSY_CLIENT_TYPE, '13');
-    assert.equal(QODER_COSY_VERSION_CN, '1.2.6');
-    const qH = buildQoderGatewayHeaders('cn', 'https://gateway.qoder.com.cn/qsvr/api/v1/responses', 'tok-q');
-    assert.equal(qH['Cosy-ClientType'], '13');
-    assert.ok(qH['Cosy-MachineOS']);
-
-    const acSigned = buildAutoClawSignedHeaders('tok-ac', 'cn');
-    assert.equal(acSigned['X-Harness-Type'], undefined);
-
-    const lmH = buildLoomyHeaders({ id: 'lm-1', credentials: { accessToken: 'tok-lm' }, fingerprint: { deviceId: 'dev-lm-1' } });
-    assert.equal(lmH['loomy-version'], undefined);
-    assert.ok(buildLoomyDesktopUserAgent().includes('Electron/40.8.2'));
-
-    assert.equal(buildCustomApiHeaders({ credentials: { apiKey: 'sk-1' } }, 'openai-chat', undefined, undefined, true).Accept, 'text/event-stream');
-    assert.equal(buildCustomApiHeaders({ credentials: { apiKey: 'sk-1' } }, 'openai-chat', undefined, undefined, false).Accept, 'application/json');
-    const capiPod = createCustomApiChannel({});
-    const capiNonStream = capiPod.prepareChatRequest({ id: 'c1', credentials: { apiKey: 'sk-1', baseUrl: 'https://api.openai.com/v1', upstreamProtocol: 'openai-chat' } }, { upstreamModel: 'gpt-5', stream: false, body: { messages: [{ role: 'user', content: 'hi' }], stream_options: { include_usage: true } } });
-    assert.equal(capiNonStream.body.stream_options, undefined);
-    assert.equal(capiNonStream.headers.Accept, 'application/json');
-});
-
-test('Kiro (AWS Q Developer) channel: payload conversion + native AWS event-stream parser', async () => {
-    const { buildKiroPayload, normalizeKiroModel, createKiroChannel } = await import('../dist/channels/kiro/index.js');
-    const { parseUpstreamStreamToCanonical } = await import('../dist/core/protocol/stream-translator.js');
-
-    assert.equal(normalizeKiroModel('claude-sonnet-4-5-20250929'), 'claude-sonnet-4.5');
-    assert.equal(normalizeKiroModel('claude-opus-4-6'), 'claude-opus-4.6');
-    assert.equal(normalizeKiroModel('claude-3-7-sonnet'), 'claude-3.7-sonnet');
-
-    const payload = buildKiroPayload({
-        model: 'claude-sonnet-4-5',
-        messages: [
-            { role: 'system', content: 'You are terse.' },
-            { role: 'user', content: 'hi' },
-            { role: 'assistant', content: null, tool_calls: [{ id: 't1', type: 'function', function: { name: 'lookup', arguments: '{"q":"x"}' } }] },
-            { role: 'tool', tool_call_id: 't1', content: 'result' },
-            { role: 'user', content: 'continue' },
-        ],
-        tools: [{ type: 'function', function: { name: 'lookup', description: 'Lookup', parameters: { type: 'object', properties: { q: { type: 'string' } }, required: ['q'], additionalProperties: false } } }],
-    }, { modelId: 'claude-sonnet-4.5', profileArn: 'arn:aws:codewhisperer:us-east-1:1:profile/x' });
-    assert.equal(payload.conversationState.currentMessage.userInputMessage.modelId, 'claude-sonnet-4.5');
-    assert.equal(payload.conversationState.currentMessage.userInputMessage.content, 'continue');
-    assert.equal(payload.profileArn, 'arn:aws:codewhisperer:us-east-1:1:profile/x');
-    assert.equal(payload.conversationState.history[0].userInputMessage.content, 'You are terse.\n\nhi');
-    assert.equal(payload.conversationState.history[1].assistantResponseMessage.toolUses[0].name, 'lookup');
-    const toolSpec = payload.conversationState.currentMessage.userInputMessage.userInputMessageContext.tools[0].toolSpecification;
-    assert.equal(toolSpec.inputSchema.json.required[0], 'q');
-    assert.ok(!('additionalProperties' in toolSpec.inputSchema.json));
-    assert.equal(payload.conversationState.currentMessage.userInputMessage.userInputMessageContext.toolResults[0].toolUseId, 't1');
-
-    async function* chunks() {
-        yield Buffer.from('\u0000\u0001{"content":"Hel"}', 'utf8');
-        yield Buffer.from('{"content":"lo"}{"name":"lookup","toolUseId":"t2","input":"{\\"q\\":\\"Par"}', 'utf8');
-        yield Buffer.from('{"input":"is\\"}"}{"stop":true}{"usage":3}', 'utf8');
-    }
-    const events = [];
-    for await (const ev of parseUpstreamStreamToCanonical('kiro-native', chunks()))
-        events.push(ev);
-    assert.equal(events.filter((e) => e.type === 'text').map((e) => e.text).join(''), 'Hello');
-    const toolCall = events.find((e) => e.type === 'tool_call');
-    assert.equal(toolCall.name, 'lookup');
-    assert.equal(toolCall.id, 't2');
-    assert.equal(JSON.parse(toolCall.argumentsDelta).q, 'Paris');
-    assert.equal(events[events.length - 1].reason, 'tool_calls');
-
-    const pod = createKiroChannel({ requestJson: async () => ({ status: 200, headers: {}, data: { accessToken: 'new-token', expiresIn: 3600 }, rawText: '{}' }) });
-    const refreshed = await pod.refreshCredentials({ id: 'kiro-1', credentials: { refreshToken: 'rt', region: 'us-east-1' } });
-    assert.equal(refreshed.credentials.accessToken, 'new-token');
-    assert.equal(refreshed.credentials.refreshToken, 'rt');
-    assert.ok(refreshed.credentials.expiresAt > Date.now());
-
-    const models = await pod.syncModels({});
-    assert.ok(models.length >= 10 && models.some((m) => m.modelId === 'claude-sonnet-4.5'));
-});
-
 test('Regression: every channel pod exposes array meta.activities/defaultModels (反代专区 grid must never crash on a malformed pod)', async () => {
     const { createChannelRegistry } = await import('../dist/channels/registry.js');
     const reg = createChannelRegistry({});
@@ -8973,120 +5409,6 @@ test('Regression: every channel pod exposes array meta.activities/defaultModels 
         assert.ok(Array.isArray(pod.meta.activities), `${id}.meta.activities must be an array`);
         assert.ok(Array.isArray(pod.meta.defaultModels), `${id}.meta.defaultModels must be an array`);
     }
-});
-
-test('Kiro usage camelCase + new-pod cooldown never NaN (deep-test regressions)', async () => {
-    const { parseUpstreamStreamToCanonical } = await import('../dist/core/protocol/stream-translator.js');
-    const { createKiroChannel } = await import('../dist/channels/kiro/index.js');
-    const { createAwsQuickChannel } = await import('../dist/channels/aws-quick/index.js');
-
-    // 1. Kiro reports camelCase usage; it must not be dropped (billing would be 0).
-    async function* kiroChunks() {
-        yield Buffer.from('{"usage":{"inputTokens":12,"outputTokens":3,"cacheReadInputTokens":5}}{"stop":true}');
-    }
-    const evs = [];
-    for await (const e of parseUpstreamStreamToCanonical('kiro-native', kiroChunks())) evs.push(e);
-    const usage = evs.find((e) => e.type === 'usage');
-    assert.ok(usage, 'kiro camelCase usage must yield a usage event');
-    // input folds cache_read into input (Anthropic semantics): 12 fresh + 5 cached = 17
-    assert.equal(usage.input, 17);
-    assert.equal(usage.output, 3);
-    assert.equal(usage.cached, 5);
-
-    // 2. Cooldowns must be finite even when parseUpstreamQuotaCooldownMs returns undefined.
-    const kiroPod = createKiroChannel({});
-    const quickPod = createAwsQuickChannel({});
-    for (const v of [kiroPod.getUpstreamCooldownMs(418, 'teapot'), quickPod.getUpstreamCooldownMs(418, 'teapot')]) {
-        assert.ok(Number.isFinite(v) && v > 0, `cooldown must be finite positive, got ${v}`);
-    }
-});
-
-test('65. 429 & Quota Optimization Regressions: ZCode 3009/529/model-bucket, AutoClaw 810001/402, AWS/Kiro ordering, budget clamp & AIMD', async () => {
-    const { classifyZCodeUpstreamError, getZCodeUpstreamCooldownMs } = await import('../dist/channels/zcode-shared/disguise.js');
-    const { classifyAutoClawError } = await import('../dist/channels/autoclaw-shared/core.js');
-    const { createAwsQuickChannel } = await import('../dist/channels/aws-quick/index.js');
-    const { createKiroChannel } = await import('../dist/channels/kiro/index.js');
-    const { createCustomApiChannel, pickCustomApiKey, acquireCustomApiKeySlot, releaseCustomApiKeySlot, isCustomApiPoolSaturationError } = await import('../dist/channels/custom-api/index.js');
-    const { parseUpstreamQuotaCooldownMs } = await import('../dist/core/router/quota-cooldown.js');
-    const { sanitizeThirdPartyAnthropicBody } = await import('../dist/core/protocol/canonical.js');
-    const { GlobalSmartRouter, hasDepletedModelBucket } = await import('../dist/core/router/global-smart-router.js');
-
-    // 1. ZCode 3009 / 529 -> concurrency_limited; Start Plan balance -> quota_limited (30m)
-    assert.equal(classifyZCodeUpstreamError('intl', 429, { code: 3009, msg: 'Model is busy.' }), 'concurrency_limited');
-    assert.equal(classifyZCodeUpstreamError('intl', 529, { error: { type: 'overloaded_error', code: '1305', message: 'overloaded' } }), 'concurrency_limited');
-    const startPlanMsg = 'Insufficient Start Plan balance. Switch models or subscribe to a Coding Plan.';
-    assert.equal(classifyZCodeUpstreamError('intl', 429, startPlanMsg), 'quota_limited');
-    assert.equal(getZCodeUpstreamCooldownMs(429, startPlanMsg), 30 * 60_000);
-
-    // 2. Per-model bucket depletion awareness (ZCode GLM-5.4=0, GLM-5.3-Flash=5M)
-    const futureExp = Date.now() + 86_400_000;
-    const zAcc = {
-        id: 'zc-bucket-1',
-        channelId: 'zcode-intl',
-        remainCredits: 5_000_000,
-        quotaDetail: {
-            packages: [
-                { id: 'b1', name: 'GLM-5.4', remain: 0, total: 100_000_000, expiresAt: futureExp },
-                { id: 'b2', name: 'GLM-5.3-Flash', remain: 5_000_000, total: 5_000_000, expiresAt: futureExp },
-            ],
-        },
-    };
-    assert.equal(hasDepletedModelBucket(zAcc, 'glm-5.4', 'glm-5.4'), true, 'depleted GLM-5.4 bucket must be skipped');
-    assert.equal(hasDepletedModelBucket(zAcc, 'glm-5.3-flash', 'glm-5.3-flash'), false, 'non-empty GLM-5.3-Flash bucket remains eligible');
-    const genericAcc = { id: 'ac-1', channelId: 'autoclaw-cn', remainCredits: 200, quotaDetail: { packages: [{ id: 'reward', name: '奖励积分', remain: 200 }] } };
-    assert.equal(hasDepletedModelBucket(genericAcc, 'glm-5.4', 'glm-5.4'), false, 'generic non-model bucket must never be falsely blocked');
-
-    // 3. AutoClaw 810001 pay-view & 402 Insufficient points + OpenCode Free usage limit
-    assert.equal(classifyAutoClawError(403, { code: 810001, action: { kind: 'pay-view' } }), 'quota_limited');
-    assert.equal(parseUpstreamQuotaCooldownMs(403, { code: 810001, action: { kind: 'pay-view' } }), 30 * 60_000);
-    assert.equal(parseUpstreamQuotaCooldownMs(402, { message: 'Insufficient points' }), 30 * 60_000);
-    assert.equal(parseUpstreamQuotaCooldownMs(429, { error: { message: 'Free usage limit reached.' } }), 30 * 60_000);
-
-    // 4. AWS Quick & Kiro ordering fix + automated check content_blocked
-    const quickPod = createAwsQuickChannel({});
-    const kiroPod = createKiroChannel({});
-    assert.equal(quickPod.classifyUpstreamError(429, 'LimitExceededException'), 'concurrency_limited');
-    assert.equal(quickPod.classifyUpstreamError(429, 'ThrottlingException'), 'concurrency_limited');
-    assert.equal(quickPod.classifyUpstreamError(502, 'That content did not pass our automated check. Try asking again.'), 'content_blocked');
-    assert.equal(kiroPod.classifyUpstreamError(429, 'ThrottlingException'), 'concurrency_limited');
-    assert.equal(kiroPod.classifyUpstreamError(502, 'That content did not pass our automated check.'), 'content_blocked');
-
-    // 5. Third-party Anthropic thinking.budget_tokens clamped <= 32000
-    const sanitizedAnth = sanitizeThirdPartyAnthropicBody({
-        model: 'deepseek-flash',
-        max_tokens: 32000,
-        thinking: { type: 'enabled', budget_tokens: 64000 },
-        messages: [{ role: 'user', content: 'hi' }],
-    });
-    assert.equal(sanitizedAnth.thinking.budget_tokens, 32000);
-    assert.ok(sanitizedAnth.max_tokens > 32000);
-
-    // 6. Custom-API pool saturation detection + per-key in-flight spreading
-    const capiPod = createCustomApiChannel({});
-    assert.equal(capiPod.classifyUpstreamError(429, { error: { type: 'rate_limit_error', message: 'resource pool instance tpm exhausted' } }), 'concurrency_limited');
-    assert.equal(isCustomApiPoolSaturationError(429, 'resource pool instance tpm exhausted'), true);
-    const multiAcc = {
-        id: 'capi-spread-1',
-        credentials: { baseUrl: 'https://example.com/v1', apiKey: 'sk-k1,sk-k2,sk-k3', keyStrategy: 'priority' },
-    };
-    const kA = pickCustomApiKey(multiAcc, { model: 'deepseek-flash' });
-    assert.equal(kA.key, 'sk-k1');
-    const slotA = acquireCustomApiKeySlot(multiAcc.id, kA.key);
-    try {
-        const kB = pickCustomApiKey(multiAcc, { model: 'deepseek-flash' });
-        assert.equal(kB.key, 'sk-k2', 'in-flight Key #1 must yield to idle Key #2');
-    } finally {
-        releaseCustomApiKeySlot(slotA);
-    }
-
-    // 7. AIMD adaptive concurrency cap drops on concurrency_limited and recovers on successes
-    const aimdRouter = new GlobalSmartRouter({ listChannelAccounts: () => [], findRoute: () => null });
-    const aimdAcc = { id: 'aimd-acc-1', maxConcurrency: 4 };
-    assert.equal(aimdRouter.getEffectiveMaxConcurrency(aimdAcc), 4);
-    aimdRouter.recordAdaptiveConcurrencyHit(aimdAcc, 4);
-    assert.equal(aimdRouter.getEffectiveMaxConcurrency(aimdAcc), 3);
-    for (let i = 0; i < 8; i++) aimdRouter.recordAdaptiveConcurrencySuccess(aimdAcc);
-    assert.equal(aimdRouter.getEffectiveMaxConcurrency(aimdAcc), 4);
 });
 
 test('66. E2E Multi-Channel 429/402 Fast-Cascade & Custom-API Pool Saturation Failover', async () => {
@@ -9110,7 +5432,7 @@ test('66. E2E Multi-Channel 429/402 Fast-Cascade & Custom-API Pool Saturation Fa
         agentFactory: { evictAccount() {}, evictAll() {} },
         async requestJson(acc) {
             calls.push({ ch: acc.channelId, acc: acc.name });
-            if (acc.channelId === 'autoclaw-cn') {
+            if (acc.channelId === 'workbuddy-intl') {
                 const body = { message: '积分不足,请充值' };
                 return { status: 402, headers: {}, data: body, rawText: JSON.stringify(body) };
             }
@@ -9122,6 +5444,14 @@ test('66. E2E Multi-Channel 429/402 Fast-Cascade & Custom-API Pool Saturation Fa
         },
         async requestStream(acc) {
             calls.push({ ch: acc.channelId, acc: acc.name });
+            if (acc.channelId === 'workbuddy-intl') {
+                return {
+                    status: 402,
+                    headers: {},
+                    rawErrorText: JSON.stringify({ message: '积分不足,请充值' }),
+                    stream: (async function* () {})(),
+                };
+            }
             if (acc.channelId === 'custom-api') {
                 return {
                     status: 429,
@@ -9135,18 +5465,20 @@ test('66. E2E Multi-Channel 429/402 Fast-Cascade & Custom-API Pool Saturation Fa
     };
     const app = await buildApp({ dbPath: ':memory:', disableScheduler: true, transportOverride: mockTransport });
     try {
-        // Scenario A: 4 exhausted autoclaw-cn accounts (402) + 1 healthy autoclaw-intl account -> must cascade after 2 failures instead of burning all 4!
+        // Scenario A: 4 exhausted workbuddy-intl accounts (402) + 1 healthy raccoon account -> must cascade after 2 failures instead of burning all 4!
+        await app.inject({ method: 'POST', url: '/api/channels/workbuddy-intl/models', payload: { modelId: 'glm-5.3', upstreamId: 'glm-5.3', displayName: 'GLM-5.3', enabled: true } });
+        await app.inject({ method: 'POST', url: '/api/channels/raccoon/models', payload: { modelId: 'sn-glm-5-3', upstreamId: 'sn-glm-5-3', displayName: 'GLM-5.3', enabled: true } });
         for (let i = 1; i <= 4; i++) {
             await app.inject({
                 method: 'POST',
-                url: '/api/channels/autoclaw-cn/accounts',
-                payload: { name: `ac-cn-${i}`, enabled: true, proxyMode: 'direct', credentials: { accessToken: `tok-cn-${i}` } },
+                url: '/api/channels/workbuddy-intl/accounts',
+                payload: { name: `wb-intl-${i}`, enabled: true, proxyMode: 'direct', credentials: { accessToken: `tok-cn-${i}` } },
             });
         }
         await app.inject({
             method: 'POST',
-            url: '/api/channels/autoclaw-intl/accounts',
-            payload: { name: 'ac-intl-1', enabled: true, proxyMode: 'direct', credentials: { accessToken: 'tok-intl-1' } },
+            url: '/api/channels/raccoon/accounts',
+            payload: { name: 'rac-ok-1', enabled: true, proxyMode: 'direct', credentials: { accessToken: 'tok-intl-1' } },
         });
         const routeARes = await app.inject({
             method: 'POST',
@@ -9159,8 +5491,8 @@ test('66. E2E Multi-Channel 429/402 Fast-Cascade & Custom-API Pool Saturation Fa
                 queueTimeoutMs: 3000,
                 enabled: true,
                 targets: [
-                    { channelId: 'autoclaw-cn', upstreamModel: 'zaicoding_glm-5.3', priority: 1, weight: 1, enabled: true },
-                    { channelId: 'autoclaw-intl', upstreamModel: 'zaicoding_glm-5.3', priority: 2, weight: 1, enabled: true },
+                    { channelId: 'workbuddy-intl', upstreamModel: 'glm-5.3', priority: 1, weight: 1, enabled: true },
+                    { channelId: 'raccoon', upstreamModel: 'sn-glm-5-3', priority: 2, weight: 1, enabled: true },
                 ],
             },
         });
@@ -9170,10 +5502,10 @@ test('66. E2E Multi-Channel 429/402 Fast-Cascade & Custom-API Pool Saturation Fa
             url: '/v1/chat/completions',
             payload: { model: 'glm-5.4-cascade', messages: [{ role: 'user', content: 'hi' }], stream: false },
         });
-        assert.equal(resA.statusCode, 200, `Expected cascade to autoclaw-intl 200, got ${resA.statusCode}: ${resA.body}`);
-        assert.equal(resA.headers['x-cph-channel'], 'autoclaw-intl');
-        const cnTries = calls.filter((c) => c.ch === 'autoclaw-cn').length;
-        assert.equal(cnTries, 2, `Expected fast cascade after 2 autoclaw-cn 402s, got ${cnTries}`);
+        assert.equal(resA.statusCode, 200, `Expected cascade to raccoon 200, got ${resA.statusCode}: ${resA.body}`);
+        assert.equal(resA.headers['x-cph-channel'], 'raccoon');
+        const cnTries = calls.filter((c) => c.ch === 'workbuddy-intl').length;
+        assert.equal(cnTries, 2, `Expected fast cascade after 2 workbuddy-intl 402s, got ${cnTries}`);
 
         // Scenario B: custom-api with 4 keys hits pool-wide TPM exhaustion -> must fail over to workbuddy-cn on attempt 2 (NOT burn all 4 keys!)
         calls.length = 0;
@@ -9611,11 +5943,10 @@ test("69. 2026-12-13e: Credits & Cost-Effectiveness v2 — 23-Channel Profiles, 
     const { AccountRepo } = await import("../dist/db/repos/account-repo.js");
     const { StatsRepo } = await import("../dist/db/repos/stats-repo.js");
 
-    // 1. Every single channel in CHANNEL_IDS has an explicit billing profile (including kiro & aws-quick)
+    // 1. Every single channel in CHANNEL_IDS has an explicit billing profile
     for (const cid of CHANNEL_IDS) {
         assert.ok(CHANNEL_BILLING_PROFILES[cid], `Missing CHANNEL_BILLING_PROFILES entry for ${cid}`);
     }
-    assert.equal(CHANNEL_BILLING_PROFILES["kiro"].billingUnit, "Credits");
     assert.equal(CHANNEL_BILLING_PROFILES["aws-quick"].billingUnit, "Credits");
 
     // 2. Database E2E: ZCode 1:1 rule immunity against overnight expired package drop, unit-separated pools, packages, check-in yield, server overrides API
@@ -9782,11 +6113,11 @@ test("70. 2026-12-13f: Global Router Deep Optimization & Universal Per-Account W
         assert.equal(wbHeavy.weight, 30);
         assert.equal(wbLight.weight, 10);
 
-        const caAcc = accRepo.create("codearts", { name: "ca-fast", credentials: { token: "c" }, weight: 10, remainCredits: 4000 });
-        const ocAcc = accRepo.create("opencode", { name: "oc-free", credentials: { apiKey: "k" }, weight: 10 });
+        const caAcc = accRepo.create("qoder-cn", { name: "ca-fast", credentials: { token: "c" }, weight: 10, remainCredits: 4000 });
+        const ocAcc = accRepo.create("modelscope-cn", { name: "oc-free", credentials: { apiKey: "k" }, weight: 10 });
         modelRepo.upsert("workbuddy-cn", { modelId: "m-test", upstreamId: "m-test", displayName: "m-test", enabled: true, capabilities: { credits: "1.0x", maxInputTokens: 300000 } });
-        modelRepo.upsert("codearts", { modelId: "m-test", upstreamId: "m-test", displayName: "m-test", enabled: true, capabilities: { credits: "1.0x", maxInputTokens: 1000000 } });
-        modelRepo.upsert("opencode", { modelId: "m-test", upstreamId: "m-test", displayName: "m-test", enabled: true, capabilities: { credits: "0x", maxInputTokens: 300000 } });
+        modelRepo.upsert("qoder-cn", { modelId: "m-test", upstreamId: "m-test", displayName: "m-test", enabled: true, capabilities: { credits: "1.0x", maxInputTokens: 1000000 } });
+        modelRepo.upsert("modelscope-cn", { modelId: "m-test", upstreamId: "m-test", displayName: "m-test", enabled: true, capabilities: { credits: "0x", maxInputTokens: 300000 } });
 
         routerRepo.upsert({
             unifiedModel: "m-weighted",
@@ -9806,7 +6137,7 @@ test("70. 2026-12-13f: Global Router Deep Optimization & Universal Per-Account W
             getChannelConfig: (cid) => cfgRepo.getOrCreate(cid),
             resolveCanonicalModel: (_cid, m) => m,
             resolveModelContextLimit: (cid, m) => Number(modelRepo.findAnyByModelOrAlias(cid, m)?.capabilities?.maxInputTokens || 0) || null,
-            resolveModelMultiplier: (cid, m) => (cid === "opencode" ? 0 : 1),
+            resolveModelMultiplier: (cid, m) => (cid === "modelscope-cn" ? 0 : 1),
             getCreditTokenRatios: () => statsRepo.getCreditTokenRatios(),
             cooldownRepo,
         });
@@ -9830,7 +6161,7 @@ test("70. 2026-12-13f: Global Router Deep Optimization & Universal Per-Account W
             enabled: true,
             targets: [
                 { channelId: "workbuddy-cn", upstreamModel: "m-test", priority: 1, weight: 1, enabled: true },
-                { channelId: "codearts", upstreamModel: "m-test", priority: 2, weight: 1, enabled: true },
+                { channelId: "qoder-cn", upstreamModel: "m-test", priority: 2, weight: 1, enabled: true },
             ],
         });
         for (let i = 0; i < 4; i++) {
@@ -9839,10 +6170,10 @@ test("70. 2026-12-13f: Global Router Deep Optimization & Universal Per-Account W
             gsr.recordAccountHealth(caAcc.id, { success: true, latencyMs: 500, ttftMs: 200 });
         }
         const hLease = await gsr.acquireRouteLease("m-health", {});
-        assert.equal(hLease.channelId, "codearts", "smart-health must prefer healthy fast codearts over failing P1 workbuddy-cn");
+        assert.equal(hLease.channelId, "qoder-cn", "smart-health must prefer healthy fast qoder-cn over failing P1 workbuddy-cn");
         gsr.releaseLease(hLease, { success: true, latencyMs: 450, ttftMs: 180 });
 
-        // 3. cost-first: picks free opencode over paid channels even at lower priority
+        // 3. cost-first: picks free modelscope-cn over paid channels even at lower priority
         routerRepo.upsert({
             unifiedModel: "m-cost",
             displayName: "Cost Test",
@@ -9852,16 +6183,16 @@ test("70. 2026-12-13f: Global Router Deep Optimization & Universal Per-Account W
             enabled: true,
             targets: [
                 { channelId: "workbuddy-cn", upstreamModel: "m-test", priority: 1, weight: 1, maxContextTokens: 300000, enabled: true },
-                { channelId: "codearts", upstreamModel: "m-test", priority: 2, weight: 1, maxContextTokens: 1000000, enabled: true },
-                { channelId: "opencode", upstreamModel: "m-test", priority: 3, weight: 1, maxContextTokens: 300000, enabled: true },
+                { channelId: "qoder-cn", upstreamModel: "m-test", priority: 2, weight: 1, maxContextTokens: 1000000, enabled: true },
+                { channelId: "modelscope-cn", upstreamModel: "m-test", priority: 3, weight: 1, maxContextTokens: 300000, enabled: true },
             ],
         });
         const cLease = await gsr.acquireRouteLease("m-cost", {});
-        assert.equal(cLease.channelId, "opencode", "cost-first must prefer free opencode channel");
+        assert.equal(cLease.channelId, "modelscope-cn", "cost-first must prefer free modelscope-cn channel");
         gsr.releaseLease(cLease, { success: true, latencyMs: 300, ttftMs: 120 });
 
         // Seed 24h logs for telemetry + optimizer test
-        statsRepo.recordRequest({ channelId: "codearts", accountId: caAcc.id, proxyId: null, model: "m-cost", upstreamModel: "m-test", statusCode: 200, inputTokens: 1000, outputTokens: 100, cachedTokens: 0, latencyMs: 800, ttftMs: 300, outputTps: 180 });
+        statsRepo.recordRequest({ channelId: "qoder-cn", accountId: caAcc.id, proxyId: null, model: "m-cost", upstreamModel: "m-test", statusCode: 200, inputTokens: 1000, outputTokens: 100, cachedTokens: 0, latencyMs: 800, ttftMs: 300, outputTps: 180 });
         statsRepo.recordRequest({ channelId: "workbuddy-cn", accountId: wbHeavy.id, proxyId: null, model: "m-cost", upstreamModel: "m-test", statusCode: 429, inputTokens: 0, outputTokens: 0, cachedTokens: 0, latencyMs: 500 });
         db.close();
 
@@ -9902,7 +6233,7 @@ test("70. 2026-12-13f: Global Router Deep Optimization & Universal Per-Account W
             const routesRes = await app.inject({ method: "GET", url: "/api/global-router/routes" });
             assert.equal(routesRes.statusCode, 200);
             const rBody = routesRes.json();
-            assert.ok(rBody.targetTelemetry && rBody.targetTelemetry["codearts::m-test"], "GET /routes must include 24h targetTelemetry");
+            assert.ok(rBody.targetTelemetry && rBody.targetTelemetry["qoder-cn::m-test"], "GET /routes must include 24h targetTelemetry");
             assert.ok(rBody.routeStats24h && rBody.routeStats24h["m-cost"], "GET /routes must include 24h routeStats24h");
             const wbPool = rBody.channelPools.find((p) => p.channelId === "workbuddy-cn");
             assert.equal(wbPool.loadBalanceStrategy, "weighted-rr");
@@ -9919,7 +6250,7 @@ test("70. 2026-12-13f: Global Router Deep Optimization & Universal Per-Account W
             const sim = simRes.json();
             assert.equal(sim.ok, true);
             assert.equal(sim.contextDecision.mode, "overflow-long");
-            assert.equal(sim.selected.channelId, "codearts", "350K simulation must overflow past 300K targets to 1M codearts");
+            assert.equal(sim.selected.channelId, "qoder-cn", "350K simulation must overflow past 300K targets to 1M qoder-cn");
             assert.ok(sim.skippedTargets.length >= 2, "300K targets must appear in skippedTargets with context reason");
             assert.equal(Object.keys(rBody.runtime.inFlightByAccount).length, 0, "simulate must be side-effect-free");
 
@@ -10455,7 +6786,7 @@ test("71. v1.4.0: PhanthyWork (phanthy-work) — Ed25519 Desktop Attestation, 3-
         assert.ok(cbData.session.hint.includes("desktop-v2"), "OAuth callback must auto-register desktop & obtain desktop_inference_token");
         const listRes = await app.inject({ method: "GET", url: "/api/channels/phanthy-work/accounts" });
         const listedAcc = listRes.json().accounts.find((a) => a.id === cbData.account.id);
-        assert.equal(listedAcc.renewal.badge, "可续期·桌面v2", "account renewal badge must reflect attested desktop-v2 session");
+        assert.equal(listedAcc.renewal.badge, "自动续期·桌面v2", "account renewal badge must reflect attested desktop-v2 session");
 
         // E2E Referral Code REST API: POST generate/fetch -> persisted on account -> GET list referrals & GET accounts
         const refApiRes = await app.inject({
@@ -11083,17 +7414,17 @@ test("75. v1.6.1: Per-Channel Independent Proxy Round-Robin Cursors & Configurab
         })).json().account;
         assert.equal(pw1.proxyId, p1.id, "phanthy-work #1 should start at p1");
 
-        // Adding to autoclaw-cn MUST start independently at p1 (NOT p2!)
-        const acPeek = (await app.inject({ method: "GET", url: "/api/proxies/next?channelId=autoclaw-cn" })).json();
-        assert.equal(acPeek.cursorKey, "channel:autoclaw-cn");
-        assert.equal(acPeek.nextProxy.id, p1.id, "autoclaw-cn cursor must be independent of phanthy-work");
+        // Adding to workbuddy-cn MUST start independently at p1 (NOT p2!)
+        const acPeek = (await app.inject({ method: "GET", url: "/api/proxies/next?channelId=workbuddy-cn" })).json();
+        assert.equal(acPeek.cursorKey, "channel:workbuddy-cn");
+        assert.equal(acPeek.nextProxy.id, p1.id, "workbuddy-cn cursor must be independent of phanthy-work");
 
         const ac1 = (await app.inject({
             method: "POST",
-            url: "/api/channels/autoclaw-cn/accounts",
+            url: "/api/channels/workbuddy-cn/accounts",
             payload: { name: "AC-1", proxyMode: "auto", credentials: { accessToken: "ac-1" } },
         })).json().account;
-        assert.equal(ac1.proxyId, p1.id, "autoclaw-cn #1 must independently pick p1");
+        assert.equal(ac1.proxyId, p1.id, "workbuddy-cn #1 must independently pick p1");
 
         // phanthy-work #2 MUST advance to p2 independently
         const pw2 = (await app.inject({
@@ -11115,7 +7446,7 @@ test("75. v1.6.1: Per-Channel Independent Proxy Round-Robin Cursors & Configurab
         const listPx = (await app.inject({ method: "GET", url: "/api/proxies" })).json();
         assert.equal(listPx.maxAccountsPerProxyPerChannel, 1);
         assert.equal(listPx.proxies.find((p) => p.id === p1.id).channelCounts["phanthy-work"], 1);
-        assert.equal(listPx.proxies.find((p) => p.id === p1.id).channelCounts["autoclaw-cn"], 1);
+        assert.equal(listPx.proxies.find((p) => p.id === p1.id).channelCounts["workbuddy-cn"], 1);
 
         // phanthy-work now has 1 on p1 and 1 on p2 -> capReached=true!
         const pwFullPeek = (await app.inject({ method: "GET", url: "/api/proxies/next?channelId=phanthy-work" })).json();
@@ -11158,24 +7489,24 @@ test("75. v1.6.1: Per-Channel Independent Proxy Round-Robin Cursors & Configurab
         });
         assert.equal(pw1Switch.statusCode, 409, pw1Switch.body);
 
-        // Meanwhile autoclaw-cn still has free slot on p2 -> MUST SUCCEED and pick p2!
-        const acPeek2 = (await app.inject({ method: "GET", url: "/api/proxies/next?channelId=autoclaw-cn" })).json();
+        // Meanwhile workbuddy-cn still has free slot on p2 -> MUST SUCCEED and pick p2!
+        const acPeek2 = (await app.inject({ method: "GET", url: "/api/proxies/next?channelId=workbuddy-cn" })).json();
         assert.equal(acPeek2.capReached, false);
         assert.equal(acPeek2.nextProxy.id, p2.id);
         assert.equal(acPeek2.proxyBoundInChannel, 0);
         assert.equal(acPeek2.maxAccountsPerProxy, 1);
         const ac2 = await app.inject({
             method: "POST",
-            url: "/api/channels/autoclaw-cn/accounts",
+            url: "/api/channels/workbuddy-cn/accounts",
             payload: { name: "AC-2", proxyMode: "auto", credentials: { accessToken: "ac-2" } },
         });
         assert.equal(ac2.statusCode, 200, ac2.body);
         assert.equal(ac2.json().account.proxyId, p2.id);
 
-        // And autoclaw-cn #3 now hits global cap 1 -> 409!
+        // And workbuddy-cn #3 now hits global cap 1 -> 409!
         const ac3 = await app.inject({
             method: "POST",
-            url: "/api/channels/autoclaw-cn/accounts",
+            url: "/api/channels/workbuddy-cn/accounts",
             payload: { name: "AC-3", proxyMode: "auto", credentials: { accessToken: "ac-3" } },
         });
         assert.equal(ac3.statusCode, 409, ac3.body);
@@ -11235,11 +7566,11 @@ test("75. v1.6.1: Per-Channel Independent Proxy Round-Robin Cursors & Configurab
         });
         assert.equal(pw5Unlimited.statusCode, 200, pw5Unlimited.body);
 
-        // Batch bind-proxy to explicit full IP returns 409 for autoclaw-cn (global cap 1)
+        // Batch bind-proxy to explicit full IP returns 409 for workbuddy-cn (global cap 1)
         const ac2Acc = ac2.json().account;
         const acBatchFail = await app.inject({
             method: "POST",
-            url: "/api/channels/autoclaw-cn/accounts/batch",
+            url: "/api/channels/workbuddy-cn/accounts/batch",
             payload: { accountIds: [ac1.id, ac2Acc.id], action: "bind-proxy", proxyMode: "bound", proxyId: p1.id },
         });
         assert.equal(acBatchFail.statusCode, 409, acBatchFail.body);
@@ -11247,19 +7578,19 @@ test("75. v1.6.1: Per-Channel Independent Proxy Round-Robin Cursors & Configurab
         // Batch bind-proxy with proxyMode='auto' rebalancing ALREADY-BOUND accounts at full capacity MUST SUCCEED (no false 409!)
         const acBatchAutoRebalance = await app.inject({
             method: "POST",
-            url: "/api/channels/autoclaw-cn/accounts/batch",
+            url: "/api/channels/workbuddy-cn/accounts/batch",
             payload: { accountIds: [ac1.id, ac2Acc.id], action: "bind-proxy", proxyMode: "auto" },
         });
         assert.equal(acBatchAutoRebalance.statusCode, 200, acBatchAutoRebalance.body);
         assert.equal(acBatchAutoRebalance.json().affected, 2);
-        const acAfterRebal = (await app.inject({ method: "GET", url: "/api/channels/autoclaw-cn/accounts" })).json().accounts;
+        const acAfterRebal = (await app.inject({ method: "GET", url: "/api/channels/workbuddy-cn/accounts" })).json().accounts;
         assert.equal(new Set(acAfterRebal.map((a) => a.proxyId)).size, 2, "Rebalanced accounts must span both proxies cleanly");
 
         // login/start returns 409 (not 400) when channel proxies hit per-IP cap
         const loginStartFull = await app.inject({
             method: "POST",
-            url: "/api/channels/autoclaw-cn/login/start",
-            payload: { mode: "paste_callback", proxyMode: "auto" },
+            url: "/api/channels/workbuddy-cn/login/start",
+            payload: { mode: "poll", proxyMode: "auto" },
         });
         assert.equal(loginStartFull.statusCode, 409, loginStartFull.body);
 
@@ -11792,153 +8123,6 @@ test("78. v1.6.5: Codex CLI /v1/responses/compact, custom_tool_call (apply_patch
     }
 });
 
-test("79. v1.6.5: 24-Channel & Stream Translator Regressions — Gemini usage/query, CodeArts APIG.0602 & TM.00001050/10051, Raccoon Kimi temp=1 & 100041, history-sanitizer _thinking_blocks, PhanthyWork, Kiro/AWS-Quick & Doubao", async () => {
-    const { parseGeminiSseStream, parseKiroNativeStream } = await import("../dist/core/protocol/stream-translator.js");
-    const { sanitizeToolHistory } = await import("../dist/core/disguise/history-sanitizer.js");
-    const { classifyCodeArtsUpstreamError, createCodeArtsChannel } = await import("../dist/channels/codearts/index.js");
-    const { createRaccoonChannel } = await import("../dist/channels/raccoon/index.js");
-    const { createPhanthyWorkChannel } = await import("../dist/channels/phanthy-work/index.js");
-    const { buildKiroPayload, createKiroChannel } = await import("../dist/channels/kiro/index.js");
-    const { createAwsQuickChannel } = await import("../dist/channels/aws-quick/index.js");
-    const { classifyOfficeAceUpstreamError, createOfficeAceChannel } = await import("../dist/channels/officeace/index.js");
-    const { classifyStepCodeUpstreamError, createStepCodeChannel } = await import("../dist/channels/stepcode/index.js");
-    const { classifyKimiWorkUpstreamError, createKimiWorkChannel } = await import("../dist/channels/kimi-work/index.js");
-    const { buildDoubaoToolTurn, mergeCookieHeaders, classifyDoubaoUpstreamError } = await import("../dist/channels/doubao-shared/index.js");
-
-    // 1. Gemini SSE usage fields (input/output/cached) are now properly populated!
-    async function* geminiChunks() {
-        yield Buffer.from(`data: ${JSON.stringify({ candidates: [{ content: { parts: [{ text: "hello" }] }, finishReason: "STOP" }], usageMetadata: { promptTokenCount: 250, candidatesTokenCount: 40, cachedContentTokenCount: 100, thoughtsTokenCount: 15 } })}\n\n`);
-    }
-    const gemEvents = [];
-    for await (const ev of parseGeminiSseStream(geminiChunks())) gemEvents.push(ev);
-    const gemUsage = gemEvents.find((e) => e.type === "usage");
-    assert.equal(gemUsage?.input, 250);
-    assert.equal(gemUsage?.output, 55, "Gemini output includes candidatesTokenCount (40) + thoughtsTokenCount (15)");
-    assert.equal(gemUsage?.cached, 100);
-    assert.equal(gemUsage?.reasoningTokens, 15);
-
-    // 2. history-sanitizer strips _thinking_blocks when preserveAnthropicThinkingMeta is false
-    const sanHist = sanitizeToolHistory([
-        { role: "user", content: "hi" },
-        { role: "assistant", content: "yo", thinking_signature: "s", _redacted_thinking: ["r"], _thinking_blocks: [{ type: "thinking", thinking: "t" }] },
-    ]);
-    assert.equal(sanHist.messages[1]._thinking_blocks, undefined);
-    assert.equal(sanHist.messages[1].thinking_signature, undefined);
-
-    // 3. CodeArts regressions: TM.00001050 / TM.000010051 quota, APIG.0602 auth, bare 'thinking.signature' NOT auth, kimi temp=1
-    assert.equal(classifyCodeArtsUpstreamError(400, { error_code: "TM.00001050", error_msg: "您的积分已耗尽" }), "quota_limited");
-    assert.equal(classifyCodeArtsUpstreamError(403, { error_code: "TM.000010051", error_msg: "使用权益已耗尽" }), "quota_limited");
-    assert.equal(classifyCodeArtsUpstreamError(400, { error_code: "APIG.0602", error_msg: "security token has expired" }), "token_expired");
-    assert.equal(classifyCodeArtsUpstreamError(400, { error_code: "4000", error_msg: "invalid thinking signature field" }), "fatal");
-    const caPod = createCodeArtsChannel(null);
-    const caKimiReq = caPod.prepareChatRequest({ id: "ca1", credentials: { accessKey: "AK", secretKey: "SK" } }, {
-        upstreamModel: "kimi-k2.6-vl",
-        stream: true,
-        body: { temperature: 0.3, top_p: 0.9, max_completion_tokens: 2048, text: { format: { type: "text" } }, messages: [{ role: "developer", content: "rules" }, { role: "user", content: "hi" }] },
-    });
-    assert.equal(caKimiReq.body.temperature, 1);
-    assert.equal(caKimiReq.body.top_p, undefined);
-    assert.equal(caKimiReq.body.text, undefined);
-    assert.equal(caKimiReq.body.max_tokens, 2048);
-    assert.equal(caKimiReq.body.messages[0].role, "system");
-
-    // 4. Raccoon regressions: kimi-k3.1-pro temp=1, 100041 content_blocked, "endpoints" not quota_limited
-    const racPod = createRaccoonChannel(null);
-    const racKimiReq = racPod.prepareChatRequest({ id: "r1", credentials: { accessToken: "tok" } }, {
-        upstreamModel: "kimi-k3.1-pro",
-        stream: true,
-        body: { temperature: 0.5, top_p: 0.8, text: { format: { type: "text" } }, messages: [{ role: "user", content: "hi" }] },
-    });
-    assert.equal(racKimiReq.body.model, "sn-kimi-k3-1-pro-p");
-    assert.equal(racKimiReq.body.temperature, 1);
-    assert.equal(racKimiReq.body.top_p, undefined);
-    assert.equal(racKimiReq.body.text, undefined);
-    assert.equal(racPod.classifyUpstreamError(400, { code: 100041, msg: "Inappropriate input/output rejected for security reasons" }), "content_blocked");
-    assert.equal(racPod.classifyUpstreamError(400, { message: "invalid endpoints parameter" }), "fatal");
-
-    // 5. PhanthyWork: getUpstreamCooldownMs exists, generic 400 -> fatal, Anthropic native sanitized
-    const pwPod = createPhanthyWorkChannel(null);
-    assert.equal(typeof pwPod.getUpstreamCooldownMs, "function");
-    assert.equal(pwPod.classifyUpstreamError(400, { error: { message: "invalid tool_choice" } }), "fatal");
-    const pwAnth = pwPod.prepareChatRequest({ id: "pw1", credentials: { accessToken: "tok-pw" } }, {
-        upstreamModel: "Phana-5.5o",
-        rawProtocol: "anthropic",
-        stream: true,
-        clientHeaders: { "anthropic-beta": "claude-code-20250219,interleaved-thinking-2025-05-14" },
-        rawBody: { model: "Phana-5.5o", max_tokens: 4096, temperature: 0.5, output_config: { effort: "high" }, thinking: { type: "adaptive", display: "updates" }, messages: [{ role: "user", content: "hi" }] },
-        body: { messages: [{ role: "user", content: "hi" }] },
-    });
-    assert.equal(pwAnth.headers["anthropic-beta"], "interleaved-thinking-2025-05-14");
-    assert.equal(pwAnth.body.thinking.type, "enabled");
-    assert.equal(pwAnth.body.temperature, undefined);
-
-    // 6. Kiro: >64-char tool name shortened & restored cleanly, input is too long -> fatal
-    const kiroPod = createKiroChannel(null);
-    assert.equal(kiroPod.classifyUpstreamError(400, { message: "Input is too long." }), "fatal");
-    const longToolName = "mcp__super_long_enterprise_server__execute_complex_database_migration_tool_v2";
-    assert.ok(longToolName.length > 64);
-    const kiroReq = kiroPod.prepareChatRequest({ id: "k1", credentials: { accessToken: "at", region: "us-east-1" } }, {
-        upstreamModel: "claude-sonnet-4.6",
-        stream: true,
-        body: {
-            messages: [{ role: "developer", content: "sys" }, { role: "user", content: "run tool" }],
-            tools: [{ type: "function", function: { name: longToolName, description: "desc", parameters: { type: "object", properties: {} } } }],
-        },
-    });
-    const sentShortName = kiroReq.body.conversationState.currentMessage.userInputMessage.userInputMessageContext.tools[0].toolSpecification.name;
-    assert.ok(sentShortName.length <= 64);
-    assert.equal(kiroReq.streamOptions.toolNameMap[sentShortName], longToolName);
-    async function* kiroToolChunks() {
-        yield Buffer.from(JSON.stringify({ name: sentShortName, toolUseId: "tu_k1", input: { ok: true }, stop: true }));
-    }
-    const kiroEvs = [];
-    for await (const e of parseKiroNativeStream(kiroToolChunks(), kiroReq.streamOptions)) kiroEvs.push(e);
-    assert.equal(kiroEvs.find((e) => e.type === "tool_call")?.name, longToolName, "Kiro stream parser must restore >64-char original tool name");
-
-    // 7. AWS Quick: 64KB / context-length -> fatal (not content_blocked), 403 -> token_expired
-    const aqPod = createAwsQuickChannel(null);
-    assert.equal(aqPod.classifyUpstreamError(400, "Frame exceeds 64 KB limit"), "fatal");
-    assert.equal(aqPod.classifyUpstreamError(400, "context length exceeded"), "fatal");
-    assert.equal(aqPod.classifyUpstreamError(403, "Forbidden"), "token_expired");
-
-    // 8. OfficeAce / StepCode / Kimi-Work / Doubao: "too many tokens" -> fatal, history sanitized, Doubao Max-Age=0 cookie expiry regex fixed
-    assert.equal(classifyOfficeAceUpstreamError(400, "too many tokens in prompt"), "fatal");
-    assert.equal(classifyStepCodeUpstreamError(400, "too many tokens in prompt"), "fatal");
-    assert.equal(classifyKimiWorkUpstreamError(400, "too many tokens in prompt"), "fatal");
-    assert.equal(classifyDoubaoUpstreamError(400, "too many tokens in prompt"), "fatal");
-    const oaReq = createOfficeAceChannel(null).prepareChatRequest({ id: "oa1", credentials: { modelAppKey: "k", modelAppSecret: "s" } }, {
-        upstreamModel: "kimi-k2.6",
-        stream: true,
-        body: { temperature: 0.4, messages: [{ role: "user", content: "hi" }, { role: "tool", tool_call_id: "orphan", content: "x" }] },
-    });
-    assert.equal(oaReq.body.temperature, 1);
-    assert.ok(!oaReq.body.messages.some((m) => m.role === "tool" && m.tool_call_id === "orphan"), "OfficeAce must sanitize orphan tool messages");
-    const scReq = createStepCodeChannel(null).prepareChatRequest({ id: "sc1", credentials: { apiKey: "sk-step" } }, {
-        upstreamModel: "step-5",
-        stream: true,
-        body: { messages: [{ role: "user", content: "hi" }, { role: "tool", tool_call_id: "orphan", content: "x" }] },
-    });
-    assert.ok(!scReq.body.messages.some((m) => m.role === "tool" && m.tool_call_id === "orphan"), "StepCode must sanitize orphan tool messages");
-    const kwReq = createKimiWorkChannel(null).prepareChatRequest({ id: "kw1", credentials: { workToken: "wt" } }, {
-        upstreamModel: "k3d1-agent",
-        stream: true,
-        body: { temperature: 0.2, reasoning_effort: "medium", messages: [{ role: "user", content: "hi" }, { role: "tool", tool_call_id: "orphan", content: "x" }] },
-    });
-    assert.equal(kwReq.body.temperature, 1);
-    assert.equal(kwReq.body.reasoning_effort, "high");
-    assert.ok(!kwReq.body.messages.some((m) => m.role === "tool" && m.tool_call_id === "orphan"), "Kimi-Work must sanitize orphan tool messages");
-    const mergedCookie = mergeCookieHeaders("foo=bar; keep=1", ["foo=deleted; Max-Age=0"]);
-    assert.ok(!mergedCookie.includes("foo="), "Doubao mergeCookieHeaders must honor Max-Age=0");
-    assert.ok(mergedCookie.includes("keep=1"));
-    const dbTurn = buildDoubaoToolTurn({
-        tools: [{ type: "function", function: { name: "read_file", parameters: { type: "object", properties: {} } } }],
-        tool_choice: { type: "custom", name: "read_file" },
-        messages: [{ role: "user", content: [{ type: "image_url", image_url: { url: "data:image/png;base64," + "A".repeat(5000) } }, { type: "text", text: "hi" }] }],
-    });
-    assert.equal(dbTurn.forced, true);
-    assert.ok(!dbTurn.prompt.includes("A".repeat(200)), "Doubao tool turn must omit huge inline base64 data URIs");
-});
-
 test("80. v1.7.0: Built-in Optional Client Disguise Watch — config/audit/check/download dedupe, update detection, webhook alert & UI parity", async () => {
     const fsMod = await import("node:fs");
     const pathMod = await import("node:path");
@@ -11952,7 +8136,7 @@ test("80. v1.7.0: Built-in Optional Client Disguise Watch — config/audit/check
     const audit = runDisguiseAudit({ hubDir: hubRoot, snapshot: getClientVersionSnapshot(), previousVersions: {} });
     assert.equal(audit.summary.fail, 0, "baseline disguise audit must have 0 FAIL");
     assert.equal(audit.summary.warn, 0, "baseline disguise audit must have 0 WARN");
-    assert.equal(audit.versionRows.length, 29);
+    assert.equal(audit.versionRows.length, 14);
     assert.equal(readHubDefaults(hubRoot).raccoon, CLIENT_VERSION_DEFAULTS.raccoon.version);
 
     // 2. DisguiseWatchManager unit: config validation, runCheck with mock fetcher, pending dedupe & webhook
@@ -11974,35 +8158,20 @@ test("80. v1.7.0: Built-in Optional Client Disguise Watch — config/audit/check
         assert.equal(defCfg.autoPush, true, "autoPush must default on");
 
         resetDynamicClientVersions();
-        const mockFetcher = async (url, init) => {
-            if (url.includes("xiaohuanxiong.com")) return { ok: false, status: 307, headers: { get: () => "https://cdn.example/RaccoonWork-1.3.7-win.exe" } };
+        const mockFetcher = async (url) => {
+            if (url.includes("xiaohuanxiong.com")) return { ok: false, status: 307, headers: { get: () => "https://cdn.example/RaccoonWork-1.3.10-win.exe" } };
             if (url.includes("workbuddy.cn")) return { ok: true, json: async () => ({ version: "5.13.2" }) };
             if (url.includes("workbuddy.ai")) return { ok: true, json: async () => ({ version: "5.13.4" }) };
-            if (url.includes("autoglm.aminer.cn")) return { ok: true, text: async () => "version: 2.9.0\n" };
-            if (url.includes("autoglm-public-oss.z.ai")) return { ok: true, text: async () => "version: 2.9.1\n" };
-            if (url.includes("marketplace.visualstudio.com")) {
-                const bodyStr = String(init?.body || "");
-                const v = bodyStr.includes("GitHub.copilot-chat") ? "0.48.1" : bodyStr.includes("saoudrizwan.claude-dev") ? "4.1.30" : "26.11.400";
-                return { ok: true, json: async () => ({ results: [{ extensions: [{ versions: [{ version: v }] }] }] }) };
-            }
             if (url.includes("pypi.org/pypi/modelscope")) return { ok: true, json: async () => ({ info: { version: "1.40.3" } }) };
-            if (url.includes("pypi.org/pypi/kimi-cli")) return { ok: true, json: async () => ({ info: { version: "1.52.0" } }) };
-            if (url.includes("qodercli")) return { ok: true, json: async () => ({ version: "1.2.6" }) };
-            if (url.includes("anomalyco/opencode")) return { ok: false, status: 302, headers: { get: () => "https://github.com/anomalyco/opencode/releases/tag/v2.6.7" } };
-            if (url.includes("zcode.z.ai")) return { ok: true, text: async () => "version: 4.2.1\npath: https://cdn.example/zcode.exe\n" };
-            if (url.includes("doubao.com")) return { ok: true, text: async () => '<script>window._ROUTER_DATA = {"loaderData":{"chat_layout":{"chat_layout":{"pc_version":"3.51.4"}}}};</script>' };
-            if (url.includes("phanthy-dev")) return { ok: true, json: async () => ({ version: "2.56.3" }) };
+            if (url.includes("qodercli")) return { ok: true, json: async () => ({ version: "1.2.9" }) };
+            if (url.includes("zcode.z.ai")) return { ok: true, text: async () => "version: 4.2.4\npath: https://cdn.example/zcode.exe\n" };
+            if (url.includes("doubao.com")) return { ok: true, text: async () => '<script>window._ROUTER_DATA = {"loaderData":{"chat_layout":{"chat_layout":{"pc_version":"3.52.2"}}}};</script>' };
+            if (url.includes("phanthy-dev")) return { ok: true, json: async () => ({ version: "2.56.4" }) };
             if (url.includes("phanthy-code-launcher")) return { ok: true, json: async () => ({ version: "0.4.4" }) };
             if (url.includes("chrome-for-testing")) return { ok: true, json: async () => ({ channels: { Stable: { version: "159.0.8154.112" } } }) };
             if (url.includes("@openai/codex")) return { ok: true, json: async () => ({ version: "0.180.0" }) };
-            if (url.includes("@google/gemini-cli")) return { ok: true, json: async () => ({ version: "0.74.1" }) };
-            if (url.includes("download.desktop.kiro.dev")) return { ok: true, json: async () => ({ currentRelease: "1.7.76" }) };
-            if (url.includes("api.trae.ai")) return { ok: true, json: async () => ({ data: { manifest: { win32: { versions: [{ version: "3.6.38" }] } } } }) };
-            if (url.includes("loomyad.xunfei.cn")) return { ok: true, json: async () => ({ data: { version: "2.0.2" } }) };
+            if (url.includes("api.trae.ai")) return { ok: true, json: async () => ({ data: { manifest: { win32: { versions: [{ version: "3.6.46" }] } } } }) };
             if (url.includes("/openai/latest")) return { ok: true, json: async () => ({ version: "7.82.1" }) };
-            if (url.includes("@ai-sdk/provider-utils/latest")) return { ok: true, json: async () => ({ version: "5.0.99" }) };
-            if (url.includes("/droid/latest")) return { ok: true, json: async () => ({ version: "1.42.0" }) };
-            if (url.includes("opencode-opendesign-auth/latest")) return { ok: true, json: async () => ({ version: "0.1.4" }) };
             if (url.includes("muse-code/channels/muse-stable")) return { ok: true, json: async () => ({ version: "1.5.5-R11585.1" }) };
             throw new Error("unexpected url " + url);
         };
@@ -12011,11 +8180,11 @@ test("80. v1.7.0: Built-in Optional Client Disguise Watch — config/audit/check
         assert.equal(r1.ok, true);
         assert.equal(r1.newlyDetected.length, 1, "only raccoon should be detected as updated");
         assert.equal(r1.newlyDetected[0].key, "raccoon");
-        assert.equal(r1.newlyDetected[0].to, "1.3.7");
+        assert.equal(r1.newlyDetected[0].to, "1.3.10");
         assert.equal(r1.pendingUpdates.length, 1);
         assert.equal(alerts.length, 1, "fresh update must fire one webhook alert");
         assert.equal(alerts[0].a.event, "client_version_update");
-        assert.ok(alerts[0].o.dedupeKey.includes("raccoon:1.3.7"));
+        assert.ok(alerts[0].o.dedupeKey.includes("raccoon:1.3.10"));
 
         // Second check with the same mock: deduped, no duplicate pending entry or alert
         const r2 = await mgr.runCheck({ trigger: "manual", fetcher: mockFetcher });
@@ -12029,7 +8198,7 @@ test("80. v1.7.0: Built-in Optional Client Disguise Watch — config/audit/check
         assert.equal(st.config.enabled, true);
         assert.equal(st.state.pendingUpdates.length, 1);
         assert.ok(st.state.lastAuditSummary && typeof st.state.lastAuditSummary.pass === "number");
-        assert.equal(st.state.previousVersions.raccoon, "1.3.6");
+        assert.equal(st.state.previousVersions.raccoon, "1.3.9");
         assert.ok(Array.isArray(st.state.history) && st.state.history.length >= 1);
 
         // Audit with previousVersions still finds no stale residue in raccoon files at current baseline
@@ -12042,7 +8211,7 @@ test("80. v1.7.0: Built-in Optional Client Disguise Watch — config/audit/check
         const pushCalls = [];
         mgr.onDeployUpdate = async (key, version) => { deployCalls.push({ key, version }); };
         mgr.onPushUpdate = async (key, version) => { pushCalls.push({ key, version }); return { ok: true, pushedCount: 1, totalTargets: 2 }; };
-        const actDeploy = await mgr.performUpdateAction({ action: "deploy", key: "raccoon", to: "1.3.7", pushAfterDeploy: false });
+        const actDeploy = await mgr.performUpdateAction({ action: "deploy", key: "raccoon", to: "1.3.10", pushAfterDeploy: false });
         assert.equal(actDeploy.ok, true);
         assert.equal(actDeploy.results[0].ok, true);
         assert.equal(actDeploy.results[0].result.status, "deployed");
@@ -12051,30 +8220,30 @@ test("80. v1.7.0: Built-in Optional Client Disguise Watch — config/audit/check
         assert.equal(pushCalls.length, 0, "deploy without pushAfterDeploy must not push");
         assert.equal(actDeploy.pendingUpdates[0].deploy.status, "deployed");
 
-        const partial = await mgr.performUpdateAction({ action: "push", key: "raccoon", to: "1.3.7" });
+        const partial = await mgr.performUpdateAction({ action: "push", key: "raccoon", to: "1.3.10" });
         assert.equal(partial.ok, false, 'one of two targets is not full success');
         assert.equal(partial.results[0].result.pushedCount, 1);
         assert.equal(partial.pendingUpdates.length, 1, 'a partial push must remain retryable');
         const retry = await mgr.runCheck({ trigger: 'manual', fetcher: mockFetcher });
         assert.equal(retry.pendingUpdates.length, 1, 'a scheduled refresh must not erase a failed push');
         mgr.onPushUpdate = async (key, version) => { pushCalls.push({ key, version }); return { ok: true, pushedCount: 2, totalTargets: 2 }; };
-        const actPush = await mgr.performUpdateAction({ action: "push", key: "raccoon", to: "1.3.7" });
+        const actPush = await mgr.performUpdateAction({ action: "push", key: "raccoon", to: "1.3.10" });
         assert.equal(actPush.results[0].ok, true);
         assert.equal(actPush.results[0].result.status, "pushed");
         assert.equal(pushCalls.length, 2);
         assert.equal(actPush.results[0].result.pushedCount, 2);
         assert.equal(actPush.pendingUpdates.length, 0, "deployed + pushed update must resolve immediately, not at the next check");
-        assert.ok(mgr.getStatus().state.history.some((h) => h.type === "update-resolved" && h.key === "raccoon" && h.to === "1.3.7"));
+        assert.ok(mgr.getStatus().state.history.some((h) => h.type === "update-resolved" && h.key === "raccoon" && h.to === "1.3.10"));
 
         // Re-detect the same version (runtime reset to baseline) to exercise the dismiss path
         resetDynamicClientVersions();
         const r3 = await mgr.runCheck({ trigger: "manual", fetcher: mockFetcher });
         assert.equal(r3.pendingUpdates.length, 1, "update must be detected again after runtime reset");
 
-        const actDismiss = await mgr.performUpdateAction({ action: "dismiss", key: "raccoon", to: "1.3.7" });
+        const actDismiss = await mgr.performUpdateAction({ action: "dismiss", key: "raccoon", to: "1.3.10" });
         assert.equal(actDismiss.ok, true);
         assert.equal(actDismiss.pendingUpdates.length, 0, "dismiss must remove the pending entry");
-        await assert.rejects(() => mgr.performUpdateAction({ action: "deploy", key: "raccoon", to: "1.3.7" }), /未找到对应的待同步更新项/);
+        await assert.rejects(() => mgr.performUpdateAction({ action: "deploy", key: "raccoon", to: "1.3.10" }), /未找到对应的待同步更新项/);
         await assert.rejects(() => mgr.performUpdateAction({ action: "bogus", key: "raccoon" }), /仅支持/);
     }
     finally {
@@ -12099,7 +8268,7 @@ test("80. v1.7.0: Built-in Optional Client Disguise Watch — config/audit/check
         assert.equal(sJson.ok, true);
         assert.equal(sJson.config.enabled, true);
         assert.ok(sJson.bakedDefaults && sJson.bakedDefaults.raccoon);
-        assert.ok(sJson.snapshot && sJson.snapshot.clients && Object.keys(sJson.snapshot.clients).length === 29);
+        assert.ok(sJson.snapshot && sJson.snapshot.clients && Object.keys(sJson.snapshot.clients).length === 14);
 
         const badCfg = await app.inject({ method: "PATCH", url: "/api/system/disguise-watch/config", payload: { intervalMin: 7 } });
         assert.equal(badCfg.statusCode, 400);
@@ -12113,7 +8282,7 @@ test("80. v1.7.0: Built-in Optional Client Disguise Watch — config/audit/check
         assert.equal(auditRes.statusCode, 200);
         assert.equal(auditRes.json().ok, true);
         assert.equal(auditRes.json().audit.summary.fail, 0);
-        assert.equal(auditRes.json().audit.versionRows.length, 29);
+        assert.equal(auditRes.json().audit.versionRows.length, 14);
 
         // In NODE_ENV=test without mock fetcher, refreshAllClientVersions returns skipped:test_env
         const checkRes = await app.inject({ method: "POST", url: "/api/system/disguise-watch/check", payload: {} });
@@ -12149,416 +8318,6 @@ test("80. v1.7.0: Built-in Optional Client Disguise Watch — config/audit/check
     }
 });
 
-test("81. v1.8.0: Bohrium (bohrium · 玻尔科学空间) — 3-Protocol Gateway, Photon-Only Key Auto-Create, JWT Renewal, All 7 Gift/Task/Invite Activities, Billing Profile & UI Parity", async () => {
-    const fsMod = await import("node:fs");
-    const {
-        BOHRIUM_GATEWAY_BASE,
-        BOHRIUM_SIGMA_CHAT_URL,
-        BOHRIUM_DEFAULT_MODELS,
-        createBohriumChannel,
-        parseBohriumSessionInput,
-        ensureBohriumGatewayKey,
-        refreshBohriumToken,
-        resolveBohriumProtocol,
-        sanitizeBohriumText,
-    } = await import("../dist/channels/bohrium/index.js");
-    const { CHANNEL_BILLING_PROFILES } = await import("../dist/db/repos/credit-token-ratios.js");
-    const { evaluateAccountRenewal } = await import("../dist/db/repos/account-repo.js");
-    const { shouldProactivelyRefreshAccount } = await import("../dist/core/scheduler/channel-scheduler.js");
-    const { classifyActivity } = await import("../dist/core/scheduler/activity-catalog.js");
-    const { classifyLegacyAccountChannel } = await import("../dist/core/importer/legacy-importer.js");
-
-    // Helper: create a realistic RS256-shaped JWT containing userId/orgId/exp
-    const makeJwt = (payloadObj) => {
-        const hdr = Buffer.from(JSON.stringify({ alg: "RS256", typ: "JWT" })).toString("base64url");
-        const pay = Buffer.from(JSON.stringify(payloadObj)).toString("base64url");
-        return `${hdr}.${pay}.sig_test_bohrium_123456`;
-    };
-    const futureExpSec = Math.floor(Date.now() / 1000) + 60 * 86400;
-    const nearExpSec = Math.floor(Date.now() / 1000) + 2 * 86400;
-    const sampleJwt = makeJwt({ userId: 880123, orgId: 660456, exp: futureExpSec });
-    const renewedJwt = makeJwt({ userId: 880123, orgId: 660456, exp: futureExpSec + 90 * 86400 });
-    const nearExpJwt = makeJwt({ userId: 880123, orgId: 660456, exp: nearExpSec });
-    const sampleKey = "cpa_testkey_9876543210abcdef";
-
-    // 1. Credential parser formats: raw JWT, Cookie header, Magpie JSON, desktop .cookies array, pure cpa_ Key
-    const pJwt = parseBohriumSessionInput({ brmToken: sampleJwt });
-    assert.equal(pJwt.hasBrmToken, true);
-    assert.equal(pJwt.uid, "880123");
-    assert.equal(pJwt.orgId, "660456");
-
-    const pCookie = parseBohriumSessionInput({ cookieHeader: `Cookie: foo=1; brmToken=${sampleJwt}; bar=2` });
-    assert.equal(pCookie.credentials.brmToken, sampleJwt);
-
-    const pMagpie = parseBohriumSessionInput({ sessionJson: JSON.stringify({ access: sampleKey, refresh: sampleJwt, uid: "880123", accountId: "DrBohr" }) });
-    assert.equal(pMagpie.credentials.apiKey, sampleKey);
-    assert.equal(pMagpie.credentials.brmToken, sampleJwt);
-    assert.equal(pMagpie.nickname, "DrBohr");
-
-    const pDesktop = parseBohriumSessionInput({ sessionJson: JSON.stringify([{ raw_cookie: `brmToken=${sampleJwt}; Path=/; HttpOnly` }]) });
-    assert.equal(pDesktop.credentials.brmToken, sampleJwt);
-
-    const pKeyOnly = parseBohriumSessionInput({ apiKey: sampleKey, inviteRef: "MYREF99" });
-    assert.equal(pKeyOnly.hasApiKey, true);
-    assert.equal(pKeyOnly.hasBrmToken, false);
-    assert.equal(pKeyOnly.credentials.bindInviteRef, "MYREF99");
-
-    // Sanitizer masks both JWT and cpa_ keys
-    const masked = sanitizeBohriumText(`err token=${sampleJwt} key=${sampleKey}`);
-    assert.ok(!masked.includes(sampleJwt) && !masked.includes(sampleKey));
-    assert.ok(masked.includes("[token]") && masked.includes("[key]"));
-
-    // 2. Mock transport covering portal, gateway, club, sb-cloud, platform-gateway & website
-    let dailyDone = false;
-    let writingReceived = false;
-    let totalPhotons = 15000;
-    let inviteCompleted = 4;
-    let noviceDoneKeys = new Set();
-    let createdKeyReqBody = null;
-    let existingKeys = [];
-    const queryEventCalls = [];
-
-    const mockDoReq = async (opts) => {
-        const u = String(opts.url || "");
-        const m = String(opts.method || "GET").toUpperCase();
-
-        if (u.endsWith("/portal-api/api-keys") && m === "GET") {
-            return { status: 200, data: { code: 0, data: existingKeys } };
-        }
-        if (u.endsWith("/portal-config") && m === "GET") {
-            return { status: 200, data: { payg_agreements: [{ key: "payg_tos", version: "2026.1" }] } };
-        }
-        if (u.endsWith("/portal-api/api-keys") && m === "POST") {
-            createdKeyReqBody = opts.body;
-            const created = { id: "key-new-1", key: sampleKey, name: opts.body.name, payment_method: opts.body.payment_method };
-            existingKeys = [{ id: "key-new-1", name: opts.body.name, payment_method: opts.body.payment_method }];
-            return { status: 200, data: { code: 0, data: created } };
-        }
-        if (u.includes("/portal-api/api-keys/") && u.endsWith("/reveal") && m === "POST") {
-            return { status: 200, data: { code: 0, data: { key: sampleKey } } };
-        }
-        if (u.endsWith("/portal-api/overview")) {
-            return { status: 200, data: { code: 0, data: { user_id: 880123, org_id: 660456, nickname: "SciResearcher" } } };
-        }
-        if (u.endsWith("/platform-gateway/v1/account/refresh_token") && m === "POST") {
-            return { status: 200, data: { code: 0, data: { token: renewedJwt } } };
-        }
-        if (u.endsWith("/openapi/model-gateway/v1/models")) {
-            return {
-                status: 200,
-                data: {
-                    data: [
-                        { id: "deepseek-v4.1-flash-1214", display_name: "DeepSeek V4.1 Flash", protocols: ["chat", "responses", "messages"], context_length: 131072, max_tokens: 32768, supports_reasoning: true, gateway: { capabilities: { tool_call: true }, reasoning: { supported: true, effort: { levels: ["low", "medium", "high"] } } } },
-                        { id: "qwen4-max", display_name: "Qwen4 Max", protocols: ["chat", "responses", "messages"], context_length: 256000, max_tokens: 32768, supports_image_in: true, gateway: { capabilities: { tool_call: true }, modalities: { input: ["text", "image"] } } },
-                        { id: "text-embedding-3", display_name: "Emb", protocols: ["embeddings"] },
-                    ],
-                },
-            };
-        }
-        if (u.includes("/scix/llm/models")) {
-            return {
-                status: 200,
-                data: {
-                    data: [
-                        { id: "deepseek-v4.1-flash-1214", presentation: { name: "DeepSeek V4.1 Flash", visible: true, usageMultiplier: 0.5 } },
-                        { id: "qwen4-max", presentation: { name: "Qwen4 Max", visible: true, usageMultiplier: 2 } },
-                    ],
-                },
-            };
-        }
-        if (u.includes("club.bohrium.com/api/plaza/tasks/claim") && m === "POST") {
-            return { status: 200, data: { code: 0, data: {} } };
-        }
-        if (u.includes("club.bohrium.com/api/plaza/tasks") && m === "GET") {
-            const st = dailyDone ? 1 : -1;
-            return {
-                status: 200,
-                data: {
-                    code: 0,
-                    data: {
-                        taskDate: "2026-12-16",
-                        list: [
-                            { taskKey: "bohrium_science_space_web", titleZh: "Web 端", status: st, rewardAmount: 100 },
-                            { taskKey: "bohrium_science_space_client", titleZh: "客户端", status: st, rewardAmount: 100 },
-                            { taskKey: "bohrium_literature_reading", titleZh: "文献阅读", status: st, rewardAmount: 100 },
-                            { taskKey: "bohrium_academic_writing", titleZh: "学术写作", status: st, rewardAmount: 100 },
-                            { taskKey: "bohrium_science_space_app", titleZh: "App 端", status: st, rewardAmount: 100 },
-                        ],
-                    },
-                },
-            };
-        }
-        if (u.includes("sb-cloud.dp.tech/api/v1/query-events") && m === "POST") {
-            queryEventCalls.push(opts.body);
-            if (opts.body?.task_key === "bohrium_science_space_client") {
-                return { status: 400, data: { ok: false, error: "client_only" } };
-            }
-            if (queryEventCalls.length >= 4) dailyDone = true;
-            if (inviteCompleted < 6 && opts.body?.task_key === "bohrium_science_space_web") {
-                inviteCompleted += 1;
-            }
-            return { status: 200, data: { ok: true } };
-        }
-        if (u.includes("/scix/llm/chat/completions") && m === "POST") {
-            assert.equal(opts.headers["X-SciX-Runtime"], "client");
-            return { status: 200, data: "data: [DONE]\n\n" };
-        }
-        if (u.includes("/api/academic-writing/upgrade-reward")) {
-            if (m === "GET") return { status: 200, data: { received: writingReceived } };
-            writingReceived = true;
-            totalPhotons += 20000;
-            return { status: 200, data: { received: true, newlyGranted: true } };
-        }
-        if (u.includes("/scix/membership/client-activity")) {
-            return { status: 200, data: { code: 0, data: { newUserBenefitFirstLogin: true, hasOldActivityLogin: false } } };
-        }
-        if (u.includes("/platform-gateway/v1/membership/receive_photon") && m === "POST") {
-            assert.equal(opts.body?.eventSubject, "client_register");
-            totalPhotons += 10000;
-            return { status: 200, data: { code: 0, data: {} } };
-        }
-        if (u.includes("/platform-gateway/v1/novice_task/list")) {
-            return {
-                status: 200,
-                data: {
-                    code: 0,
-                    data: {
-                        tasks: [
-                            { taskKey: "interest_tag_selection", taskNameZh: "选择兴趣标签", taskStatus: noviceDoneKeys.has("interest_tag_selection") ? 2 : 0 },
-                            { taskKey: "open_paper_detail", taskNameZh: "查看论文详情", taskStatus: noviceDoneKeys.has("open_paper_detail") ? 2 : 0 },
-                        ],
-                        stageStatus: [{ completed: noviceDoneKeys.size >= 2, rewardDescZh: "200 光子" }],
-                    },
-                },
-            };
-        }
-        if (u.includes("/platform-gateway/v1/novice_task/done") && m === "POST") {
-            noviceDoneKeys.add(opts.body.action);
-            return {
-                status: 200,
-                data: {
-                    code: 0,
-                    data: {
-                        data: {
-                            taskCompleted: true,
-                            stageReward: noviceDoneKeys.size >= 2 ? { rewardType: "photon", rewardValue: 200, rewardDescZh: "200 光子" } : null,
-                        },
-                    },
-                },
-            };
-        }
-        if (u.includes("/platform-gateway/v1/activity/invite/ref")) {
-            return { status: 200, data: { code: 0, data: { ref: "BOHR_TEST_REF" } } };
-        }
-        if (u.includes("/platform-gateway/v1/activity/invite/detail")) {
-            return {
-                status: 200,
-                data: {
-                    code: 0,
-                    data: {
-                        invitedCount: 3,
-                        maxInvites: 200,
-                        totalInviteReward: 15000,
-                        invitee: {
-                            status: "bound",
-                            completedCount: inviteCompleted,
-                            needCount: 6,
-                            expired: false,
-                            remainingDays: 5,
-                            rewardNum: inviteCompleted >= 6 ? 10000 : 5000,
-                            milestones: [
-                                { count: 1, completed: true, rewardNum: 5000 },
-                                { count: 6, completed: inviteCompleted >= 6, rewardNum: 5000 },
-                            ],
-                        },
-                    },
-                },
-            };
-        }
-        if (u.includes("/platform-gateway/v1/benefits/quota/info")) {
-            return {
-                status: 200,
-                data: { code: 0, data: { total: totalPhotons, quotaTotal: 5000, quotaAvailable: 4200, extraTotal: totalPhotons - 4200, nextResetDate: "2027-01-01" } },
-            };
-        }
-        if (u.includes("/platform-gateway/v1/membership/info")) {
-            return { status: 200, data: { code: 0, data: { level: "Plus", expireDate: "2027-02-01" } } };
-        }
-        if (u.includes("/bohrapi/v1/account/user/integral_page")) {
-            return {
-                status: 200,
-                data: {
-                    code: 0,
-                    data: {
-                        items: [
-                            { id: "pk-1", name: "学术写作升级礼包", remaining: 20000, total: 20000, expireTime: Date.now() + 5 * 86400_000 },
-                        ],
-                    },
-                },
-            };
-        }
-        if (u.includes("/bohrapi/v1/account/user/integral")) {
-            return { status: 200, data: { code: 0, data: { balance: totalPhotons } } };
-        }
-        throw new Error(`Unexpected mock URL: ${m} ${u}`);
-    };
-
-    // 3. Auto-create photon_only API key when none exists, then reveal when it exists
-    const ensuredNew = await ensureBohriumGatewayKey(mockDoReq, sampleJwt);
-    assert.equal(ensuredNew.apiKey, sampleKey);
-    assert.equal(createdKeyReqBody.payment_method, "photon_only");
-    assert.deepEqual(createdKeyReqBody.agreements, [{ key: "payg_tos", version: "2026.1" }]);
-    const ensuredExisting = await ensureBohriumGatewayKey(mockDoReq, sampleJwt);
-    assert.equal(ensuredExisting.apiKey, sampleKey);
-
-    // 4. Token refresh
-    const renewed = await refreshBohriumToken(mockDoReq, sampleJwt);
-    assert.equal(renewed.brmToken, renewedJwt);
-
-    // 5. Channel pod: 3-protocol routing + Sigma fallback + error classification + model sync
-    const pod = createBohriumChannel({ requestJson: (_acc, opts) => mockDoReq(opts) });
-    assert.equal(pod.meta.id, "bohrium");
-    assert.equal(pod.meta.activities.length, 7);
-    assert.ok(BOHRIUM_DEFAULT_MODELS.length >= 30);
-
-    const accFull = { id: "acc-bohr-1", channelId: "bohrium", name: "bohr-test", credentials: { apiKey: sampleKey, brmToken: sampleJwt, uid: "880123", orgId: "660456", upstreamProtocol: "auto" } };
-    const accJwtOnly = { id: "acc-bohr-2", channelId: "bohrium", name: "bohr-jwt", credentials: { brmToken: sampleJwt } };
-
-    // OpenAI Chat
-    const prepChat = pod.prepareChatRequest(accFull, { upstreamModel: "deepseek-v4.1-flash-1214", stream: true, body: { messages: [{ role: "developer", content: "sys" }, { role: "user", content: "hi" }], max_completion_tokens: 512 } });
-    assert.equal(prepChat.url, `${BOHRIUM_GATEWAY_BASE}/chat/completions`);
-    assert.equal(prepChat.headers.Authorization, `Bearer ${sampleKey}`);
-    assert.equal(prepChat.body.messages[0].role, "system");
-    assert.equal(prepChat.body.max_tokens, 512);
-    assert.equal(prepChat.upstreamProtocol, "openai-chat");
-
-    // Anthropic Messages (MUST use Authorization: Bearer, NOT x-api-key)
-    const prepAnth = pod.prepareChatRequest(accFull, { upstreamModel: "qwen4-max", rawProtocol: "anthropic", rawBody: { model: "qwen4-max", max_tokens: 1024, messages: [{ role: "user", content: "hi" }] }, stream: false, body: { messages: [{ role: "user", content: "hi" }] } });
-    assert.equal(prepAnth.url, `${BOHRIUM_GATEWAY_BASE}/messages`);
-    assert.equal(prepAnth.headers.Authorization, `Bearer ${sampleKey}`);
-    assert.equal(prepAnth.headers["x-api-key"], undefined);
-    assert.equal(prepAnth.headers["anthropic-version"], "2023-06-01");
-    assert.equal(prepAnth.upstreamProtocol, "anthropic-messages");
-
-    // OpenAI Responses
-    const prepResp = pod.prepareChatRequest(accFull, { upstreamModel: "deepseek-v4.1-flash-1214", rawProtocol: "responses", stream: true, body: { messages: [{ role: "user", content: "hi" }] } });
-    assert.equal(prepResp.url, `${BOHRIUM_GATEWAY_BASE}/responses`);
-    assert.equal(prepResp.upstreamProtocol, "openai-responses");
-
-    // Sigma fallback when account has brmToken only
-    const prepSigma = pod.prepareChatRequest(accJwtOnly, { upstreamModel: "dsflash-high", stream: false, body: { messages: [{ role: "user", content: "hi" }] } });
-    assert.equal(prepSigma.url, BOHRIUM_SIGMA_CHAT_URL);
-    assert.equal(prepSigma.headers.Authorization, `Bearer ${sampleJwt}`);
-    assert.equal(prepSigma.headers["X-Bohrium-Platform"], "web");
-
-    // Error classification
-    assert.equal(pod.classifyUpstreamError(401, { error: { message: "invalid api key" } }), "token_expired");
-    assert.equal(pod.classifyUpstreamError(402, { error: { message: "光子不足" } }), "quota_limited");
-    assert.equal(pod.classifyUpstreamError(429, { error: { message: "rate limit" } }), "quota_limited");
-    assert.equal(pod.classifyUpstreamError(400, { error: { message: "content policy violation" } }), "content_blocked");
-    assert.equal(pod.classifyUpstreamError(503, "upstream down"), "transient");
-
-    // syncModels with Sigma multiplier enrichment
-    const syncedModels = await pod.syncModels(accFull);
-    assert.equal(syncedModels.length, 2);
-    assert.equal(syncedModels.find((m) => m.modelId === "deepseek-v4.1-flash-1214").capabilities.credits, "0.5x");
-    assert.equal(syncedModels.find((m) => m.modelId === "qwen4-max").capabilities.credits, "2x");
-    assert.equal(syncedModels.find((m) => m.modelId === "qwen4-max").capabilities.vision, true);
-
-    // 6. All 7 activities
-    const awRes = await pod.executeActivity("academic_writing_reward", accFull);
-    assert.equal(awRes.ok, true);
-    assert.equal(awRes.claimedPoints, 20000);
-    const awRes2 = await pod.executeActivity("academic_writing_reward", accFull);
-    assert.equal(awRes2.ok, true);
-    assert.equal(awRes2.alreadyClaimed, true);
-
-    const deskRes = await pod.executeActivity("desktop_register_gift", accFull);
-    assert.equal(deskRes.ok, true);
-    assert.equal(deskRes.claimedPoints, 10000);
-
-    const novRes = await pod.executeActivity("novice_tasks", accFull);
-    assert.equal(novRes.ok, true);
-    assert.equal(novRes.claimedPoints, 200);
-    assert.match(novRes.message, /新手任务 2\/2 已完成/);
-
-    const dailyRes = await pod.executeActivity("daily_checkin", accFull);
-    assert.equal(dailyRes.ok, true);
-    assert.match(dailyRes.message, /平台确认完成 5\/5/);
-
-    const invActRes = await pod.executeActivity("invite_activity", accFull);
-    assert.equal(invActRes.ok, true);
-    assert.equal(invActRes.claimedPoints, 5000);
-    assert.match(invActRes.message, /邀请活跃档达成/);
-
-    const refActRes = await pod.executeActivity("get_invite_info", accFull);
-    assert.equal(refActRes.ok, true);
-    assert.equal(refActRes.referral.inviteCode, "BOHR_TEST_REF");
-    assert.match(refActRes.referral.shareUrl, /bohrscience\/invite\?activityId=2&ref=BOHR_TEST_REF/);
-
-    const balRes = await pod.executeActivity("get_balance", accFull);
-    assert.equal(balRes.ok, true);
-    assert.equal(balRes.quotaUpdate.remainKnown, true);
-    assert.equal(balRes.quotaUpdate.remain, 45000);
-    assert.equal(balRes.quotaUpdate.unit, "光子");
-    assert.ok(balRes.quotaUpdate.packages.length >= 2);
-    assert.ok(balRes.quotaUpdate.nearestExpiryAt > Date.now());
-
-    // 7. Billing profile, renewal evaluation, scheduler proactive refresh, activity catalog & legacy importer
-    assert.equal(CHANNEL_BILLING_PROFILES.bohrium.billingUnit, "光子");
-    assert.equal(evaluateAccountRenewal(accFull).renewable, true);
-    assert.equal(evaluateAccountRenewal({ channelId: "bohrium", credentials: { apiKey: sampleKey } }).status, "permanent");
-    assert.equal(shouldProactivelyRefreshAccount("bohrium", { credentials: { brmToken: nearExpJwt, apiKey: sampleKey } }), true);
-    assert.equal(shouldProactivelyRefreshAccount("bohrium", { credentials: { brmToken: sampleJwt, apiKey: sampleKey } }), false);
-    assert.equal(classifyActivity("bohrium", { id: "daily_checkin" }).scheduleKind, "daily_checkin");
-    assert.equal(classifyActivity("bohrium", { id: "academic_writing_reward" }).scheduleKind, "one_time");
-    assert.equal(classifyActivity("bohrium", { id: "desktop_register_gift" }).scheduleKind, "one_time");
-    assert.equal(classifyActivity("bohrium", { id: "novice_tasks" }).scheduleKind, "one_time");
-    assert.equal(classifyActivity("bohrium", { id: "invite_activity" }).scheduleKind, "scheduled_recurring");
-    assert.equal(classifyLegacyAccountChannel({ provider: "bohr" }), "bohrium");
-    assert.equal(classifyLegacyAccountChannel({ endpoint: "https://open.bohrium.com/openapi/model-gateway/v1" }), "bohrium");
-
-    // 8. Admin API routes: account create, list (with referral field), referrals list, delete
-    const app = await buildApp({ dbPath: ":memory:", disableScheduler: true });
-    try {
-        const createRes = await app.inject({
-            method: "POST",
-            url: "/api/channels/bohrium/accounts",
-            payload: {
-                name: "Bohrium Test",
-                proxyMode: "direct",
-                credentials: { sessionJson: JSON.stringify({ access: sampleKey, refresh: sampleJwt }) },
-            },
-        });
-        assert.equal(createRes.statusCode, 200);
-        const createdAcc = createRes.json().account;
-        assert.equal(createdAcc.channelId, "bohrium");
-        assert.ok(String(createdAcc.credentialsSummary.brmToken || "").includes("****"));
-        assert.ok(String(createdAcc.credentialsSummary.apiKey || "").includes("****"));
-
-        const listRes = await app.inject({ method: "GET", url: "/api/channels/bohrium/accounts" });
-        assert.equal(listRes.statusCode, 200);
-        assert.ok("referral" in listRes.json().accounts[0]);
-
-        const refsRes = await app.inject({ method: "GET", url: "/api/channels/bohrium/referrals" });
-        assert.equal(refsRes.statusCode, 200);
-        assert.equal(refsRes.json().ok, true);
-
-        const delRes = await app.inject({ method: "DELETE", url: `/api/channels/bohrium/accounts/${createdAcc.id}` });
-        assert.equal(delRes.statusCode, 200);
-    } finally {
-        await app.close();
-    }
-
-    // 9. Frontend bundle UI parity
-    const mainJs = fsMod.readFileSync(new URL("../dist/web/assets/index-BFEKiyvp.js", import.meta.url), "utf8");
-    assert.ok(mainJs.includes('bohrium:{icon:"BH"'), "index bundle missing bohrium branding badge");
-    assert.ok(mainJs.includes('r.channelMeta.id==="bohrium"?(E(),R("div",{key:788}'), "index bundle missing bohrium manual token form");
-    assert.ok(mainJs.includes('r.channelMeta.id==="phanthy-work"||r.channelMeta.id==="bohrium"'), "index bundle missing bohrium referral row pill");
-    assert.ok(mainJs.includes("bohrium\\/|bohr\\/"), "index bundle missing bohrium prefix in normalizeModelKey");
-    assert.equal(resolveBohriumProtocol("step-5", "anthropic", "auto"), "openai-chat");
-});
-
 test("82. v1.9.0: Optional Built-in Protocol Update & External-Key Push/Sync Hub — Two-Node Key Handshake, Instant Push, Extensible All-Clients Catalog, Runtime Header Injection & UI Parity", async () => {
     const fsMod = await import("node:fs");
     const {
@@ -12567,9 +8326,9 @@ test("82. v1.9.0: Optional Built-in Protocol Update & External-Key Push/Sync Hub
         applyRuntimeProtocolOverrides,
     } = await import("../dist/core/disguise/protocol-sync-manager.js");
 
-    // 1. Built-in extensible catalog covers all 25 channels including bohrium, trae, loomy, kiro, aws-quick, etc.
-    assert.ok(BUILTIN_CLIENT_CATALOG.length >= 25, "BUILTIN_CLIENT_CATALOG should cover all channels");
-    for (const reqKey of ["workbuddyCn", "phanthyWork", "bohrium", "trae", "loomy", "officeace", "stepcode", "kimiWork", "kiro", "awsQuick"]) {
+    // 1. Built-in extensible catalog covers all active channels
+    assert.ok(BUILTIN_CLIENT_CATALOG.length >= 17, "BUILTIN_CLIENT_CATALOG should cover all channels");
+    for (const reqKey of ["workbuddyCn", "workbuddyIntl", "raccoon", "zcode", "phanthyWork", "trae", "qoder", "doubao", "codex", "awsQuick", "muse", "museAi"]) {
         assert.ok(BUILTIN_CLIENT_CATALOG.some((c) => c.key === reqKey), `missing built-in client ${reqKey}`);
     }
 
@@ -12753,13 +8512,11 @@ test("83. v1.9.1: Optional Invite Code Input Across All 13 Invite-Capable Channe
     const app = await buildApp({ dbPath: ":memory:", disableScheduler: true });
     try {
         const expectedChannels = [
-            "phanthy-work", "bohrium", "raccoon",
+            "phanthy-work", "raccoon",
             "workbuddy-cn", "workbuddy-intl",
             "zcode-cn", "zcode-intl",
             "qoder-cn", "qoder-intl",
-            "autoclaw-cn", "autoclaw-intl",
-            "trae", "loomy",
-            "stepcode", "modelscope-cn", "modelscope-intl",
+            "trae", "modelscope-cn",
         ];
         assert.equal(Object.keys(CHANNEL_INVITE_SUPPORT).length, expectedChannels.length);
         for (const cid of expectedChannels) {
@@ -12831,11 +8588,11 @@ test("84. v1.10.0: Selective Disguise Update Pipeline — per-item download/depl
     const fakeSnap = {
         clients: {
             ...getClientVersionSnapshot().clients,
-            raccoon: { ...getClientVersionSnapshot().clients.raccoon, activeVersion: "1.3.7" },
+            raccoon: { ...getClientVersionSnapshot().clients.raccoon, activeVersion: "1.3.10" },
             chrome: { ...getClientVersionSnapshot().clients.chrome, activeVersion: "159.0.8154.150" },
         },
     };
-    const auditHot = runDisguiseAudit({ hubDir: hubRoot, snapshot: fakeSnap, previousVersions: { raccoon: "1.3.6", chrome: "159.0.8154.112" } });
+    const auditHot = runDisguiseAudit({ hubDir: hubRoot, snapshot: fakeSnap, previousVersions: { raccoon: "1.3.9", chrome: "159.0.8154.112" } });
     assert.equal(auditHot.summary.fail, 0);
     assert.equal(auditHot.summary.warn, 0, "hot-upgraded runtime versions must not trigger source WARNs");
     assert.equal(auditHot.versionRows.find((r) => r.key === "raccoon").upgraded, true);
@@ -12959,14 +8716,14 @@ test("85. v1.10.1: Disguise Watch & Protocol Sync Deep Audit Fixes — detect-on
     // 1. refreshAllClientVersions applies by default (explicit API) but detect-only with apply:false (scheduler/watch)
     resetDynamicClientVersions();
     try {
-        const mockRaccoon = async (url) => ({ ok: false, status: 307, headers: { get: () => "https://cdn.example/RaccoonWork-1.3.7-win.exe" } });
+        const mockRaccoon = async () => ({ ok: false, status: 307, headers: { get: () => "https://cdn.example/RaccoonWork-1.3.10-win.exe" } });
         const det = await refreshAllClientVersions({ force: true, keys: ["raccoon"], apply: false, fetcher: mockRaccoon });
-        assert.equal(det.results.raccoon.discovered, "1.3.7");
+        assert.equal(det.results.raccoon.discovered, "1.3.10");
         assert.equal(det.results.raccoon.pending, true);
-        assert.equal(getDynamicClientVersion("raccoon"), "1.3.6", "apply:false must not mutate runtime version");
+        assert.equal(getDynamicClientVersion("raccoon"), "1.3.9", "apply:false must not mutate runtime version");
         const app = await refreshAllClientVersions({ force: true, keys: ["raccoon"], fetcher: mockRaccoon });
         assert.equal(app.results.raccoon.changed, true);
-        assert.equal(getDynamicClientVersion("raccoon"), "1.3.7");
+        assert.equal(getDynamicClientVersion("raccoon"), "1.3.10");
     } finally {
         resetDynamicClientVersions();
     }
@@ -12979,56 +8736,41 @@ test("85. v1.10.1: Disguise Watch & Protocol Sync Deep Audit Fixes — detect-on
     const mgr = new DisguiseWatchManager({ db, rootDir: hubRoot, downloadsRoot: tmpDir, notifier: { notify: async (a, o) => { alerts.push({ a, o }); return { sent: true }; } } });
     try {
         mgr.saveConfig({ enabled: false, downloadEnabled: false, auditEnabled: false });
-        const fullFetcher = (raccoonVer = "1.3.7") => async (url, init) => {
+        const fullFetcher = (raccoonVer = "1.3.10") => async (url) => {
             if (url.includes("xiaohuanxiong.com")) return { ok: false, status: 307, headers: { get: () => `https://cdn.example/Raccoon-${raccoonVer}-x64.exe` } };
             if (url.includes("workbuddy.cn")) return { ok: true, json: async () => ({ version: "5.13.2" }) };
             if (url.includes("workbuddy.ai")) return { ok: true, json: async () => ({ version: "5.13.4" }) };
-            if (url.includes("autoglm.aminer.cn")) return { ok: true, text: async () => "version: 2.9.0\n" };
-            if (url.includes("autoglm-public-oss.z.ai")) return { ok: true, text: async () => "version: 2.9.1\n" };
-            if (url.includes("marketplace.visualstudio.com")) {
-                const bodyStr = String(init?.body || "");
-                const v = bodyStr.includes("GitHub.copilot-chat") ? "0.48.1" : bodyStr.includes("saoudrizwan.claude-dev") ? "4.1.30" : "26.11.400";
-                return { ok: true, json: async () => ({ results: [{ extensions: [{ versions: [{ version: v }] }] }] }) };
-            }
             if (url.includes("pypi.org/pypi/modelscope")) return { ok: true, json: async () => ({ info: { version: "1.40.3" } }) };
-            if (url.includes("pypi.org/pypi/kimi-cli")) return { ok: true, json: async () => ({ info: { version: "1.52.0" } }) };
-            if (url.includes("qodercli")) return { ok: true, json: async () => ({ version: "1.2.6" }) };
-            if (url.includes("anomalyco/opencode")) return { ok: false, status: 302, headers: { get: () => "https://github.com/anomalyco/opencode/releases/tag/v2.6.7" } };
-            if (url.includes("zcode.z.ai")) return { ok: true, text: async () => "version: 4.2.1\npath: https://cdn.example/zcode.exe\n" };
-            if (url.includes("doubao.com")) return { ok: true, text: async () => '<script>window._ROUTER_DATA = {"loaderData":{"chat_layout":{"chat_layout":{"pc_version":"3.51.4"}}}};</script>' };
-            if (url.includes("phanthy-dev")) return { ok: true, json: async () => ({ version: "2.56.3" }) };
+            if (url.includes("qodercli")) return { ok: true, json: async () => ({ version: "1.2.9" }) };
+            if (url.includes("zcode.z.ai")) return { ok: true, text: async () => "version: 4.2.4\npath: https://cdn.example/zcode.exe\n" };
+            if (url.includes("doubao.com")) return { ok: true, text: async () => '<script>window._ROUTER_DATA = {"loaderData":{"chat_layout":{"chat_layout":{"pc_version":"3.52.2"}}}};</script>' };
+            if (url.includes("phanthy-dev")) return { ok: true, json: async () => ({ version: "2.56.4" }) };
             if (url.includes("phanthy-code-launcher")) return { ok: true, json: async () => ({ version: "0.4.4" }) };
             if (url.includes("chrome-for-testing")) return { ok: true, json: async () => ({ channels: { Stable: { version: "159.0.8154.112" } } }) };
             if (url.includes("@openai/codex")) return { ok: true, json: async () => ({ version: "0.180.0" }) };
-            if (url.includes("@google/gemini-cli")) return { ok: true, json: async () => ({ version: "0.74.1" }) };
-            if (url.includes("download.desktop.kiro.dev")) return { ok: true, json: async () => ({ currentRelease: "1.7.76" }) };
-            if (url.includes("api.trae.ai")) return { ok: true, json: async () => ({ data: { manifest: { win32: { versions: [{ version: "3.6.38" }] } } } }) };
-            if (url.includes("loomyad.xunfei.cn")) return { ok: true, json: async () => ({ data: { version: "2.0.2" } }) };
+            if (url.includes("api.trae.ai")) return { ok: true, json: async () => ({ data: { manifest: { win32: { versions: [{ version: "3.6.46" }] } } } }) };
             if (url.includes("/openai/latest")) return { ok: true, json: async () => ({ version: "7.82.1" }) };
-            if (url.includes("@ai-sdk/provider-utils/latest")) return { ok: true, json: async () => ({ version: "5.0.99" }) };
-            if (url.includes("/droid/latest")) return { ok: true, json: async () => ({ version: "1.42.0" }) };
-            if (url.includes("opencode-opendesign-auth/latest")) return { ok: true, json: async () => ({ version: "0.1.4" }) };
             if (url.includes("muse-code/channels/muse-stable")) return { ok: true, json: async () => ({ version: "1.5.5-R11585.1" }) };
             throw new Error("unexpected " + url);
         };
-        const r1 = await mgr.runCheck({ trigger: "manual", fetcher: fullFetcher("1.3.7") });
+        const r1 = await mgr.runCheck({ trigger: "manual", fetcher: fullFetcher("1.3.10") });
         assert.equal(r1.newlyDetected.length, 1);
-        assert.equal(getDynamicClientVersion("raccoon"), "1.3.6", "runCheck must be detect-only (no runtime mutation)");
+        assert.equal(getDynamicClientVersion("raccoon"), "1.3.9", "runCheck must be detect-only (no runtime mutation)");
         assert.equal(alerts.length, 1);
-        const dis = await mgr.performUpdateAction({ action: "dismiss", key: "raccoon", to: "1.3.7" });
+        const dis = await mgr.performUpdateAction({ action: "dismiss", key: "raccoon", to: "1.3.10" });
         assert.equal(dis.pendingUpdates.length, 0);
         assert.equal(mgr.getStatus().dismissedCount, 1);
-        const r2 = await mgr.runCheck({ trigger: "manual", fetcher: fullFetcher("1.3.7") });
+        const r2 = await mgr.runCheck({ trigger: "manual", fetcher: fullFetcher("1.3.10") });
         assert.equal(r2.newlyDetected.length, 0, "dismissed version must not re-trigger");
         assert.equal(r2.pendingUpdates.length, 0, "dismissed version must not re-enter pending");
         assert.equal(alerts.length, 1, "dismissed version must not re-alert");
-        const r3 = await mgr.runCheck({ trigger: "manual", fetcher: fullFetcher("1.3.8") });
+        const r3 = await mgr.runCheck({ trigger: "manual", fetcher: fullFetcher("1.3.11") });
         assert.equal(r3.newlyDetected.length, 1, "a newer version must still be detected");
-        assert.equal(r3.pendingUpdates[0].to, "1.3.8");
+        assert.equal(r3.pendingUpdates[0].to, "1.3.11");
 
         // Deploy verifies runtime version actually changed
-        await mgr.performUpdateAction({ action: "deploy", key: "raccoon", to: "1.3.8" });
-        assert.equal(getDynamicClientVersion("raccoon"), "1.3.8");
+        await mgr.performUpdateAction({ action: "deploy", key: "raccoon", to: "1.3.11" });
+        assert.equal(getDynamicClientVersion("raccoon"), "1.3.11");
         await assert.rejects(() => mgr.performUpdateAction({ action: "deploy", key: "raccoon", to: "1.0.0" }).catch((e) => { throw e; }), /未找到|热部署/);
     } finally {
         resetDynamicClientVersions();
@@ -13095,17 +8837,17 @@ test("85. v1.10.1: Disguise Watch & Protocol Sync Deep Audit Fixes — detect-on
             {
                 const vs = await import("../dist/core/disguise/version-sync.js");
                 const psMod = await import("../dist/core/disguise/protocol-sync-manager.js");
-                const base = vs.CLIENT_VERSION_DEFAULTS.opencode.version;
-                ps.upsertClientProtocol({ key: "opencode", version: "9.9.9", allowDowngrade: true }, { source: "local" });
-                assert.equal(vs.getDynamicClientVersion("opencode"), "9.9.9");
-                ps.upsertClientProtocol({ key: "opencode", version: "9.9.9", notes: "edit" }, { source: "local" });
-                assert.equal(ps.getStatus().clients.find((c) => c.key === "opencode").allowDowngrade, true, "allowDowngrade must survive an unrelated edit");
-                ps.upsertClientProtocol({ key: "opencode", enabled: false }, { source: "local" });
-                assert.equal(vs.getDynamicClientVersion("opencode"), base, "disabling the override must release the runtime version");
-                ps.upsertClientProtocol({ key: "opencode", enabled: true }, { source: "local" });
-                assert.equal(vs.getDynamicClientVersion("opencode"), "9.9.9");
-                ps.deleteClientProtocol("opencode");
-                assert.equal(vs.getDynamicClientVersion("opencode"), base, "deleting the override must release the runtime version");
+                const base = vs.CLIENT_VERSION_DEFAULTS.qoder.version;
+                ps.upsertClientProtocol({ key: "qoder", version: "9.9.9", allowDowngrade: true }, { source: "local" });
+                assert.equal(vs.getDynamicClientVersion("qoder"), "9.9.9");
+                ps.upsertClientProtocol({ key: "qoder", version: "9.9.9", notes: "edit" }, { source: "local" });
+                assert.equal(ps.getStatus().clients.find((c) => c.key === "qoder").allowDowngrade, true, "allowDowngrade must survive an unrelated edit");
+                ps.upsertClientProtocol({ key: "qoder", enabled: false }, { source: "local" });
+                assert.equal(vs.getDynamicClientVersion("qoder"), base, "disabling the override must release the runtime version");
+                ps.upsertClientProtocol({ key: "qoder", enabled: true }, { source: "local" });
+                assert.equal(vs.getDynamicClientVersion("qoder"), "9.9.9");
+                ps.deleteClientProtocol("qoder");
+                assert.equal(vs.getDynamicClientVersion("qoder"), base, "deleting the override must release the runtime version");
 
                 assert.throws(() => ps.upsertClientProtocol({ key: "hdrCli", channelId: "stepcode", version: "1.0.0", userAgent: "evil\r\nX-Injected: 1" }, { source: "local" }), /控制字符/);
                 ps.upsertClientProtocol({ key: "hdrCli", channelId: "stepcode", version: "1.0.0", headers: { "user-agent": "StepCode/{{version}}", "X-Bad": "a\nb", "X-Ok": "1" } }, { source: "local" });
@@ -13435,10 +9177,10 @@ test("87. v1.11.0: OpenAI Codex (ChatGPT subscription) pod — OAuth auth.json/r
 
     // 5. Billing profile, renewal badges, proactive refresh, activity catalog, legacy importer & UI parity
     assert.equal(CHANNEL_BILLING_PROFILES.codex.billingUnit, "ChatGPT 订阅");
-    assert.equal(evaluateAccountRenewal({ channelId: "codex", credentials: { accessToken: accessTok, refreshToken: "rt_1" } }).badge, "可续期·Codex");
+    assert.equal(evaluateAccountRenewal({ channelId: "codex", credentials: { accessToken: accessTok, refreshToken: "rt_1" } }).badge, "滚动续期·Codex");
     assert.equal(evaluateAccountRenewal({ channelId: "codex", credentials: { accessToken: accessTok } }).status, "missing_material");
     assert.equal(shouldProactivelyRefreshAccount("codex", { credentials: { accessToken: accessTok, refreshToken: "rt_1", expiresAt: Date.now() + 60_000 } }), true);
-    assert.equal(shouldProactivelyRefreshAccount("codex", { credentials: { accessToken: accessTok, refreshToken: "rt_1", expiresAt: Date.now() + 3600_000 } }), false);
+    assert.equal(shouldProactivelyRefreshAccount("codex", { credentials: { accessToken: accessTok, refreshToken: "rt_1", expiresAt: Date.now() + 3 * 86400_000, lastRefresh: Date.now() - 3600_000 } }), false);
     assert.equal(classifyActivity("codex", { id: "get_balance" }).scheduleKind, "query");
     assert.equal(classifyLegacyAccountChannel({ provider: "codex" }), "codex");
     assert.equal(classifyLegacyAccountChannel({ endpoint: "https://chatgpt.com/backend-api/codex/responses" }), "codex");
@@ -13448,272 +9190,6 @@ test("87. v1.11.0: OpenAI Codex (ChatGPT subscription) pod — OAuth auth.json/r
     assert.ok(mainJs.includes('codex:{icon:"CX"'), "index bundle missing codex branding badge");
     assert.ok(mainJs.includes('r.channelMeta.id==="codex"?(E(),R("div",{key:789}'), "index bundle missing codex manual token form");
     assert.ok(mainJs.includes("codex\\/|chatgpt\\/"), "index bundle missing codex prefix in normalizeModelKey");
-});
-
-test("88. v1.11.0: Antigravity (agy) pod & Cloud Code Assist core — v1internal envelope, OAuth refresh (Gemini/Antigravity client pairs), loadCodeAssist/onboard, quota buckets, cloudcode-gemini SSE unwrap, 3-protocol gateway, model catalogs & UI parity", async () => {
-    const fsMod = await import("node:fs");
-    const {
-        createAntigravityChannel,
-        ANTIGRAVITY_DEFAULT_MODELS,
-    } = await import("../dist/channels/antigravity/index.js");
-    const {
-        buildCloudCodeBody,
-        buildCloudCodeHeaders,
-        buildCloudCodeTokenCredentials,
-        cloudCodeVersion,
-        parseCloudCodeAuthInput,
-        refreshCloudCodeCredentials,
-        resolveCloudCodeEndpoint,
-        resolveGoogleTokenUrl,
-        loadCloudCodeAssist,
-        ensureCloudCodeReady,
-        fetchCloudCodeQuota,
-        buildQuotaUpdateFromBuckets,
-        classifyCloudCodeError,
-        cloudCodeCooldownMs,
-    } = await import("../dist/channels/cloudcode-shared/core.js");
-    const { cloudCodeOAuthClient } = await import("../dist/channels/cloudcode-shared/oauth-defaults.js");
-    const { parseUpstreamStreamToCanonical } = await import("../dist/core/protocol/stream-translator.js");
-    const { CHANNEL_BILLING_PROFILES } = await import("../dist/db/repos/credit-token-ratios.js");
-    const { CLIENT_VERSION_DEFAULTS } = await import("../dist/core/disguise/version-sync.js");
-    const { evaluateAccountRenewal } = await import("../dist/db/repos/account-repo.js");
-    const { shouldProactivelyRefreshAccount } = await import("../dist/core/scheduler/channel-scheduler.js");
-    const { classifyLegacyAccountChannel } = await import("../dist/core/importer/legacy-importer.js");
-    const { BUILTIN_CLIENT_CATALOG } = await import("../dist/core/disguise/protocol-sync-manager.js");
-
-    const mkJwt = (payload) => `eyJhbGciOiJub25lIn0.${Buffer.from(JSON.stringify(payload)).toString("base64url")}.sig`;
-    const accessTok = mkJwt({ exp: Math.floor(Date.now() / 1000) + 3600, email: "cloud@example.com" });
-    const idTok = mkJwt({ email: "cloud@example.com" });
-
-    // 1. Credential parsing: oauth_creds.json, antigravity-oauth-token shape, plain refresh_token, projectId/client overrides
-    const fromGeminiJson = parseCloudCodeAuthInput(JSON.stringify({ access_token: accessTok, refresh_token: "1//rt_gem", id_token: idTok, expiry_date: Date.now() + 3600_000, email: "cloud@example.com" }), "gemini");
-    assert.equal(fromGeminiJson.credentials.accessToken, accessTok);
-    assert.equal(fromGeminiJson.credentials.refreshToken, "1//rt_gem");
-    assert.equal(fromGeminiJson.credentials.email, "cloud@example.com");
-    assert.ok(fromGeminiJson.credentials.expiresAt > Date.now());
-    const fromAgyJson = parseCloudCodeAuthInput(JSON.stringify({ token: { access_token: accessTok, refresh_token: "1//rt_agy", expires_in: 3599 }, id_token_email: "agy@example.com" }), "antigravity");
-    assert.equal(fromAgyJson.credentials.refreshToken, "1//rt_agy");
-    assert.equal(fromAgyJson.credentials.email, "agy@example.com");
-    assert.ok(fromAgyJson.credentials.expiresAt > Date.now());
-    const fromPlain = parseCloudCodeAuthInput("1//plain_refresh", "gemini");
-    assert.equal(fromPlain.credentials.refreshToken, "1//plain_refresh");
-    assert.equal(fromPlain.credentials.accessToken, "");
-    assert.throws(() => parseCloudCodeAuthInput("{}", "gemini"), /必须提供 access_token 或 refresh_token/);
-    const withOverrides = buildCloudCodeTokenCredentials({ refreshToken: "1//rt_x", projectId: "proj-override", clientId: "cid-1", clientSecret: "csec-1", email: "o@x.com" }, "gemini");
-    assert.equal(withOverrides.credentials.projectId, "proj-override");
-    assert.equal(withOverrides.credentials.clientId, "cid-1");
-    assert.equal(withOverrides.credentials.clientSecret, "csec-1");
-
-    // 2. OAuth client profiles: user override always wins; configured defaults (data/oauth-defaults.json or env) must be distinct per profile;
-    //    when no defaults are configured the lookup must fail with an actionable error (never embed secrets in source).
-    assert.deepEqual(cloudCodeOAuthClient("gemini", { clientId: "custom-id", clientSecret: "custom-sec" }), { id: "custom-id", secret: "custom-sec" });
-    let gemClient = null;
-    let agyClient = null;
-    try {
-        gemClient = cloudCodeOAuthClient("gemini", {});
-        agyClient = cloudCodeOAuthClient("antigravity", {});
-    } catch (err) {
-        assert.match(String(err.message), /clientId\/clientSecret|CPH_.*CLIENT_ID|oauth-defaults\.json/, "missing default client must produce an actionable error");
-    }
-    if (gemClient && agyClient) {
-        assert.ok(gemClient.id.endsWith(".apps.googleusercontent.com") && gemClient.secret.startsWith("GOCSPX-"));
-        assert.ok(agyClient.id.endsWith(".apps.googleusercontent.com") && agyClient.secret.startsWith("GOCSPX-"));
-        assert.notEqual(gemClient.id, agyClient.id, "Gemini CLI and Antigravity must use distinct OAuth clients");
-    }
-
-    // 3. Endpoint / version / header disguise (fail-closed for foreign hosts)
-    assert.equal(cloudCodeVersion("gemini"), CLIENT_VERSION_DEFAULTS.geminiCli.version);
-    assert.equal(cloudCodeVersion("antigravity"), CLIENT_VERSION_DEFAULTS.antigravity.version);
-    assert.equal(CLIENT_VERSION_DEFAULTS.geminiCli.version, "0.74.1");
-    assert.equal(CLIENT_VERSION_DEFAULTS.antigravity.version, "1.6.2");
-    assert.equal(resolveCloudCodeEndpoint({}, "gemini"), "https://cloudcode-pa.googleapis.com");
-    assert.equal(resolveCloudCodeEndpoint({}, "antigravity"), "https://daily-cloudcode-pa.googleapis.com");
-    assert.equal(resolveCloudCodeEndpoint({ endpoint: "https://evil.example.com" }, "gemini"), "https://cloudcode-pa.googleapis.com", "foreign endpoint must fail closed");
-    assert.equal(resolveGoogleTokenUrl({ tokenUrl: "https://evil.example.com/token" }), "https://oauth2.googleapis.com/token", "foreign token URL must fail closed");
-    const gemHdrs = buildCloudCodeHeaders({ accessToken: accessTok, projectId: "proj-1" }, "gemini", "gemini-3.1-pro-preview", "text/event-stream");
-    assert.equal(gemHdrs.Authorization, `Bearer ${accessTok}`);
-    assert.match(gemHdrs["User-Agent"], /^GeminiCLI\/0\.74\.1\/gemini-3\.1-pro-preview /);
-    const agyHdrs = buildCloudCodeHeaders({ accessToken: accessTok, projectId: "proj-1" }, "antigravity", "gemini-4-argon-high", "text/event-stream");
-    assert.match(agyHdrs["User-Agent"], /^antigravity\/1\.6\.2 /);
-
-    // 4. Request envelope: { model, project, user_prompt_id, request: { contents, systemInstruction, tools, toolConfig, generationConfig, session_id } }
-    const env = buildCloudCodeBody({
-        messages: [{ role: "system", content: "sys" }, { role: "user", content: "hi" }],
-        tools: [{ type: "function", function: { name: "get_x", description: "d", parameters: { type: "object", properties: { a: { type: "string" } } } } }],
-        tool_choice: "auto",
-        max_tokens: 512,
-        temperature: 0.2,
-    }, { model: "gemini-3.1-pro-preview", projectId: "proj-1", sessionId: "sess-1" });
-    assert.equal(env.model, "gemini-3.1-pro-preview");
-    assert.equal(env.project, "proj-1");
-    assert.ok(env.user_prompt_id);
-    assert.equal(env.request.session_id, "sess-1");
-    assert.equal(env.request.systemInstruction.parts[0].text, "sys");
-    assert.equal(env.request.contents[0].parts[0].text, "hi");
-    assert.equal(env.request.tools[0].functionDeclarations[0].name, "get_x");
-    assert.equal(env.request.toolConfig.functionCallingConfig.mode, "AUTO");
-    assert.equal(env.request.generationConfig.maxOutputTokens, 512);
-    assert.equal(env.request.generationConfig.temperature, 0.2);
-
-    // 5. cloudcode-gemini SSE unwrap parser (wrapped { response, traceId } envelope + error envelope)
-    async function* chunksOf(arr) { for (const x of arr) yield x; }
-    const parseEv = async (chunks) => { const out = []; for await (const ev of parseUpstreamStreamToCanonical("cloudcode-gemini", chunks)) out.push(ev); return out; };
-    const parsedOk = await parseEv(chunksOf([
-        `data: ${JSON.stringify({ response: { candidates: [{ content: { role: "model", parts: [{ text: "think", thought: true }, { text: "HELLO" }] }, finishReason: "STOP" }], usageMetadata: { promptTokenCount: 8, candidatesTokenCount: 4, thoughtsTokenCount: 2, totalTokenCount: 14 } }, traceId: "t1" })}\n\n`,
-    ]));
-    assert.ok(parsedOk.some((e) => e.type === "reasoning" && e.text === "think"), "thought parts must map to reasoning");
-    assert.ok(parsedOk.some((e) => e.type === "text" && e.text === "HELLO"));
-    assert.ok(parsedOk.some((e) => e.type === "usage" && e.input === 8 && e.output === 6 && e.reasoningTokens === 2));
-    assert.ok(parsedOk.some((e) => e.type === "finish" && e.reason === "stop"));
-    const parsedTool = await parseEv(chunksOf([
-        `data: ${JSON.stringify({ response: { candidates: [{ content: { role: "model", parts: [{ functionCall: { id: "fc_1", name: "get_x", args: { a: "1" } } }] }, finishReason: "STOP" }] }, traceId: "t2" })}\n\n`,
-    ]));
-    assert.ok(parsedTool.some((e) => e.type === "tool_call" && e.name === "get_x" && e.id === "fc_1" && JSON.parse(e.argumentsDelta).a === "1"));
-    assert.ok(parsedTool.some((e) => e.type === "finish" && e.reason === "tool_calls"));
-    const parsedErr = await parseEv(chunksOf([
-        `data: ${JSON.stringify({ error: { code: 429, message: "Resource exhausted", status: "RESOURCE_EXHAUSTED" } })}\n\n`,
-    ]));
-    assert.ok(parsedErr.some((e) => e.type === "error" && /Resource exhausted/.test(e.message)));
-
-    // 6. Mock upstream E2E: token refresh, loadCodeAssist/onboardUser, retrieveUserQuota, 3-protocol gateway, models
-    const http = await import("node:http");
-    let lastReq = null;
-    let tokenCalls = [];
-    const mockSrv = http.createServer((req, res) => {
-        const chunks = [];
-        req.on("data", (c) => chunks.push(c));
-        req.on("end", () => {
-            const raw = Buffer.concat(chunks).toString("utf8");
-            const json = (code, obj) => { res.writeHead(code, { "Content-Type": "application/json" }); res.end(JSON.stringify(obj)); };
-            lastReq = { url: req.url, method: req.method, headers: req.headers, rawBody: raw, json: raw ? (() => { try { return JSON.parse(raw); } catch { return null; } })() : null };
-            if (req.url === "/token") {
-                const form = new URLSearchParams(raw);
-                tokenCalls.push({ client_id: form.get("client_id"), client_secret: form.get("client_secret"), refresh_token: form.get("refresh_token"), grant_type: form.get("grant_type") });
-                return json(200, { access_token: accessTok, refresh_token: "1//rt_rotated", expires_in: 3599, id_token: idTok });
-            }
-            if (req.url.includes("v1internal:streamGenerateContent")) {
-                res.writeHead(200, { "Content-Type": "text/event-stream" });
-                res.write(`data: ${JSON.stringify({ response: { candidates: [{ content: { role: "model", parts: [{ text: "CLOUD_OK" }] }, finishReason: "STOP" }], usageMetadata: { promptTokenCount: 8, candidatesTokenCount: 4, totalTokenCount: 12 } }, traceId: "t1" })}\n\n`);
-                res.end();
-                return;
-            }
-            if (req.url.includes("v1internal:loadCodeAssist")) {
-                return json(200, { currentTier: { id: "free-tier", name: "Free" }, cloudaicompanionProject: "proj-from-assist" });
-            }
-            if (req.url.includes("v1internal:retrieveUserQuota")) {
-                assert.equal(JSON.parse(raw).project, "proj-from-assist");
-                return json(200, { buckets: [{ modelId: "gemini-3.1-pro-preview", tokenType: "REQUESTS", remainingFraction: 0.8, resetTime: new Date(Date.now() + 3600_000).toISOString() }, { modelId: "gemini-3.1-pro-preview", tokenType: "TOKENS", remainingFraction: 0.5 }] });
-            }
-            return json(404, { error: "not_found" });
-        });
-    });
-    await new Promise((r) => mockSrv.listen(0, "127.0.0.1", r));
-    const base = `http://127.0.0.1:${mockSrv.address().port}`;
-    const prevAllowLocal = process.env.ALLOW_LOCAL_PROXY;
-    process.env.ALLOW_LOCAL_PROXY = "true";
-    const app = await buildApp({ dbPath: ":memory:", disableScheduler: true });
-    try {
-        const fakeTransport = {
-            async requestJson(_acc, opts) {
-                const r = await fetch(opts.url, { method: opts.method || "GET", headers: opts.headers, body: typeof opts.body === "string" ? opts.body : opts.body ? JSON.stringify(opts.body) : undefined });
-                const rawText = await r.text();
-                let data = null; try { data = JSON.parse(rawText); } catch {}
-                return { status: r.status, headers: Object.fromEntries(r.headers.entries()), data, rawText };
-            },
-        };
-        // Refresh with Gemini CLI profile & Antigravity profile → per-profile OAuth client pairs sent to token endpoint
-        const gRef = await refreshCloudCodeCredentials(fakeTransport, { id: "g1", credentials: { refreshToken: "1//rt_g", tokenUrl: `${base}/token`, ...(gemClient ? {} : { clientId: "gem-test-id", clientSecret: "gem-test-secret" }) } }, "gemini");
-        assert.equal(gRef.credentials.accessToken, accessTok);
-        assert.equal(gRef.credentials.refreshToken, "1//rt_rotated");
-        assert.equal(tokenCalls[0].client_id, gemClient ? gemClient.id : "gem-test-id");
-        assert.equal(tokenCalls[0].client_secret, gemClient ? gemClient.secret : "gem-test-secret");
-        assert.equal(tokenCalls[0].grant_type, "refresh_token");
-        const aRef = await refreshCloudCodeCredentials(fakeTransport, { id: "a1", credentials: { refreshToken: "1//rt_a", tokenUrl: `${base}/token`, ...(agyClient ? {} : { clientId: "agy-test-id", clientSecret: "agy-test-secret" }) } }, "antigravity");
-        assert.equal(aRef.credentials.refreshToken, "1//rt_rotated");
-        assert.equal(tokenCalls[1].client_id, agyClient ? agyClient.id : "agy-test-id");
-        assert.equal(tokenCalls[1].client_secret, agyClient ? agyClient.secret : "agy-test-secret");
-        if (gemClient && agyClient) assert.notEqual(tokenCalls[0].client_id, tokenCalls[1].client_id);
-
-        // loadCodeAssist + ensureCloudCodeReady fills projectId/tier
-        const assist = await loadCloudCodeAssist(fakeTransport, { id: "g1", credentials: { accessToken: accessTok, endpoint: base } }, "gemini");
-        assert.equal(assist.projectId, "proj-from-assist");
-        assert.equal(assist.tier, "free-tier");
-        const ready = await ensureCloudCodeReady(fakeTransport, { id: "g1", credentials: { accessToken: accessTok, refreshToken: "1//rt", expiresAt: Date.now() + 3600_000, endpoint: base } }, "gemini");
-        assert.equal(ready.projectId, "proj-from-assist");
-        assert.equal(ready.tierName, "Free");
-
-        // Quota buckets → quotaUpdate
-        const q = await fetchCloudCodeQuota(fakeTransport, { id: "g1", credentials: { accessToken: accessTok, projectId: "proj-from-assist", endpoint: base } }, "gemini");
-        const qu = buildQuotaUpdateFromBuckets(q.data.buckets, "Free");
-        assert.equal(qu.remainKnown, true);
-        assert.equal(qu.remain, 50, "minimum remainingFraction across buckets must be used");
-        assert.ok(qu.packages.length >= 2);
-
-        // Create Antigravity account via admin API with endpoint override and run 3-protocol gateway E2E
-        const ar = await app.inject({ method: "POST", url: "/api/channels/antigravity/accounts", payload: { name: "AgyMock", proxyMode: "direct", credentials: { access_token: accessTok, refresh_token: "1//rt", expiry_date: Date.now() + 3600_000, projectId: "proj-from-assist", endpoint: base } } });
-        assert.equal(ar.statusCode, 200, ar.body);
-        const agyId = ar.json().account.id;
-        assert.ok(String(ar.json().account.credentialsSummary.accessToken || "").includes("****"));
-        await app.inject({ method: "POST", url: "/api/global-router/routes", payload: { unifiedModel: "gemini-4-argon-high", displayName: "Gemini 4 Argon", enabled: true, targets: [{ channelId: "antigravity", accountId: agyId, upstreamModel: "gemini-4-argon-high", priority: 1, enabled: true }] } });
-
-        const rChat = await app.inject({ method: "POST", url: "/v1/chat/completions", payload: { model: "gemini-4-argon-high", messages: [{ role: "user", content: "hi" }], stream: false } });
-        assert.equal(rChat.statusCode, 200, rChat.body);
-        assert.equal(rChat.json().choices[0].message.content, "CLOUD_OK");
-        assert.match(lastReq.url, /\/v1internal:streamGenerateContent\?alt=sse$/);
-        assert.match(lastReq.headers["user-agent"], /^antigravity\/1\.6\.2 /);
-        assert.equal(lastReq.json.model, "gemini-4-argon-high");
-        assert.equal(lastReq.json.project, "proj-from-assist");
-        assert.ok(Array.isArray(lastReq.json.request.contents));
-
-        const rMsg = await app.inject({ method: "POST", url: "/v1/messages", payload: { model: "gemini-4-argon-high", max_tokens: 100, messages: [{ role: "user", content: "hi" }] } });
-        assert.equal(rMsg.statusCode, 200, rMsg.body);
-        assert.equal(rMsg.json().content[0].text, "CLOUD_OK");
-
-        const rResp = await app.inject({ method: "POST", url: "/v1/responses", payload: { model: "gemini-4-argon-high", input: [{ type: "message", role: "user", content: [{ type: "input_text", text: "hi" }] }] } });
-        assert.equal(rResp.statusCode, 200, rResp.body);
-        assert.equal(rResp.json().output_text, "CLOUD_OK");
-
-        // Streaming + activity quota route
-        const rStream = await app.inject({ method: "POST", url: "/v1/chat/completions", payload: { model: "gemini-4-argon-high", messages: [{ role: "user", content: "hi" }], stream: true } });
-        assert.equal(rStream.statusCode, 200, rStream.body);
-        assert.ok(rStream.body.includes("CLOUD_OK"));
-        const balRes = await app.inject({ method: "POST", url: "/api/channels/antigravity/activities/get_balance/run", payload: { accountId: agyId } });
-        assert.equal(balRes.statusCode, 200, balRes.body);
-        const bal = balRes.json().result;
-        assert.equal(bal.success, true, bal.message);
-        assert.match(bal.message, /剩余 50%/);
-
-        // Error classification & cooldown
-        assert.equal(classifyCloudCodeError(401, { error: { message: "UNAUTHENTICATED" } }), "token_expired");
-        assert.equal(classifyCloudCodeError(429, { error: { status: "RESOURCE_EXHAUSTED", message: "quota" } }), "quota_limited");
-        assert.equal(classifyCloudCodeError(400, { error: { message: "API key not valid" } }), "fatal");
-        assert.equal(classifyCloudCodeError(503, { error: { message: "UNAVAILABLE" } }), "upstream_error");
-        assert.ok(cloudCodeCooldownMs(429, { error: { message: "Resource exhausted, retry after 30s" } }, {}) > 0);
-    } finally {
-        await app.close();
-        await new Promise((r) => mockSrv.close(r));
-        if (prevAllowLocal !== undefined) process.env.ALLOW_LOCAL_PROXY = prevAllowLocal;
-        else delete process.env.ALLOW_LOCAL_PROXY;
-    }
-
-    // 7. Billing, renewal, scheduler, importer, catalogs, version-sync & UI parity
-    assert.ok(CHANNEL_BILLING_PROFILES.gemini && CHANNEL_BILLING_PROFILES.antigravity);
-    assert.equal(evaluateAccountRenewal({ channelId: "antigravity", credentials: { accessToken: accessTok, refreshToken: "1//rt" } }).badge, "可续期·Google");
-    assert.equal(evaluateAccountRenewal({ channelId: "antigravity", credentials: { accessToken: accessTok } }).status, "missing_material");
-    assert.equal(shouldProactivelyRefreshAccount("antigravity", { credentials: { accessToken: accessTok, refreshToken: "1//rt", expiresAt: Date.now() + 60_000 } }), true);
-    assert.equal(shouldProactivelyRefreshAccount("antigravity", { credentials: { accessToken: accessTok, refreshToken: "1//rt", expiresAt: Date.now() + 3600_000 } }), false);
-    assert.equal(classifyLegacyAccountChannel({ provider: "agy" }), "antigravity");
-    assert.equal(classifyLegacyAccountChannel({ endpoint: "https://daily-cloudcode-pa.googleapis.com/v1internal" }), "antigravity");
-    assert.ok(ANTIGRAVITY_DEFAULT_MODELS.length >= 20);
-    assert.ok(BUILTIN_CLIENT_CATALOG.some((c) => c.key === "codex" && c.channelId === "codex"));
-    assert.ok(BUILTIN_CLIENT_CATALOG.some((c) => c.key === "gemini" && c.channelId === "gemini"));
-    assert.ok(BUILTIN_CLIENT_CATALOG.some((c) => c.key === "antigravity" && c.channelId === "antigravity"));
-
-    const mainJs = fsMod.readFileSync(new URL("../dist/web/assets/index-BFEKiyvp.js", import.meta.url), "utf8");
-    assert.ok(mainJs.includes('gemini:{icon:"GM"') && mainJs.includes('antigravity:{icon:"AG"'), "index bundle missing gemini/antigravity branding badges");
-    assert.ok(mainJs.includes('r.channelMeta.id==="gemini"?(E(),R("div",{key:790}'), "index bundle missing gemini web manual token form");
-    assert.ok(mainJs.includes('r.channelMeta.id==="antigravity"?(E(),R("div",{key:788}'), "index bundle missing antigravity manual token form");
-    assert.ok(mainJs.includes("antigravity\\/|agy\\/"), "index bundle missing antigravity prefix in normalizeModelKey");
 });
 
 test("89. v1.11.1: Remaining deep-audit hardening — protocol-sync header/key/pending/push accounting, update restart health gate & compare truncation, async online backups, watch scheduler guard & password minimum", async () => {
@@ -13982,11 +9458,6 @@ test("90. v1.11.2: Deep-audit fixes — gateway pre-chat refresh single-flight, 
         resolveCodexTokenUrl,
     } = await import("../dist/channels/codex/auth.js");
     const {
-        resolveCloudCodeEndpoint,
-        resolveGoogleTokenUrl,
-        ensureCloudCodeReady,
-    } = await import("../dist/channels/cloudcode-shared/core.js");
-    const {
         refreshAllClientVersions,
         resetDynamicClientVersions,
         isProbeSupportedClient,
@@ -14058,20 +9529,15 @@ test("90. v1.11.2: Deep-audit fixes — gateway pre-chat refresh single-flight, 
             assert.equal(resolveCodexTokenUrl({ tokenUrl: "http://auth.openai.com/oauth/token" }), "https://auth.openai.com/oauth/token");
             assert.equal(resolveCodexTokenUrl({ tokenUrl: "http://127.0.0.1:9999/oauth/token" }), "https://auth.openai.com/oauth/token");
             assert.equal(resolveCodexTokenUrl({ tokenUrl: "https://auth.openai.com/oauth/token" }), "https://auth.openai.com/oauth/token");
-            assert.equal(resolveCloudCodeEndpoint({ endpoint: "http://cloudcode-pa.googleapis.com" }, "gemini"), "https://cloudcode-pa.googleapis.com");
-            assert.equal(resolveCloudCodeEndpoint({ endpoint: "http://127.0.0.1:9999" }, "antigravity"), "https://cloudcode-pa.googleapis.com");
-            assert.equal(resolveCloudCodeEndpoint({ endpoint: "https://daily-cloudcode-pa.googleapis.com" }, "antigravity"), "https://daily-cloudcode-pa.googleapis.com");
-            assert.equal(resolveGoogleTokenUrl({ tokenUrl: "http://oauth2.googleapis.com/token" }), "https://oauth2.googleapis.com/token");
-            assert.equal(resolveGoogleTokenUrl({ tokenUrl: "https://oauth2.googleapis.com/token" }), "https://oauth2.googleapis.com/token");
         } finally {
             process.env.NODE_ENV = prevNodeEnv;
         }
     }
 
-    // 3. Codex 8-day lastRefresh rule (scheduler + pod ensureReadyForChat) & CloudCode JWT exp derivation
+    // 3. Codex proactive lastRefresh rule (scheduler + pod ensureReadyForChat)
     {
-        const farExpTok = mkJwt({ exp: nowSec + 3600 });
-        assert.equal(shouldProactivelyRefreshAccount("codex", { credentials: { accessToken: farExpTok, refreshToken: "rt_1", lastRefresh: Date.now() - 9 * 86400_000 } }), true, "stale lastRefresh (>8d) must trigger refresh");
+        const farExpTok = mkJwt({ exp: nowSec + 3 * 86400 });
+        assert.equal(shouldProactivelyRefreshAccount("codex", { credentials: { accessToken: farExpTok, refreshToken: "rt_1", lastRefresh: Date.now() - 9 * 86400_000 } }), true, "stale lastRefresh (>7d) must trigger refresh");
         assert.equal(shouldProactivelyRefreshAccount("codex", { credentials: { accessToken: farExpTok, refreshToken: "rt_1", lastRefresh: Date.now() - 86400_000 } }), false, "recent lastRefresh must not refresh");
         assert.equal(shouldProactivelyRefreshAccount("codex", { credentials: { accessToken: farExpTok, refreshToken: "rt_1", last_refresh: Date.now() - 9 * 86400_000 } }), true, "snake_case last_refresh must be honored");
 
@@ -14094,86 +9560,36 @@ test("90. v1.11.2: Deep-audit fixes — gateway pre-chat refresh single-flight, 
         const jwtExpRes = await pod.ensureReadyForChat({ id: "cx1", credentials: { accessToken: oldAccessTok, refreshToken: "rt_pod_old" } });
         assert.equal(podCalls, 1, "near-expiry JWT exp (no expiresAt field) must trigger refresh");
         assert.equal(jwtExpRes.accessToken, farExpTok);
-
-        // CloudCode: derive expiry from access JWT exp when expiresAt is absent
-        const tokenCalls = [];
-        const ccTransport = {
-            async requestJson(_acc, opts) {
-                tokenCalls.push(opts.url);
-                return { status: 200, data: { access_token: farExpTok, expires_in: 3599 } };
-            },
-        };
-        const refreshed = await ensureCloudCodeReady(ccTransport, {
-            id: "g1",
-            credentials: { accessToken: oldAccessTok, refreshToken: "1//rt", projectId: "proj-1", clientId: "cid", clientSecret: "csec" },
-        }, "gemini");
-        assert.equal(tokenCalls.length, 1, "JWT exp within 5 min must trigger refresh even without expiresAt");
-        assert.equal(tokenCalls[0], "https://oauth2.googleapis.com/token");
-        assert.equal(refreshed.accessToken, farExpTok);
-        tokenCalls.length = 0;
-        const notNeeded = await ensureCloudCodeReady(ccTransport, {
-            id: "g2",
-            credentials: { accessToken: farExpTok, refreshToken: "1//rt", projectId: "proj-1", clientId: "cid", clientSecret: "csec" },
-        }, "gemini");
-        assert.equal(notNeeded, null);
-        assert.equal(tokenCalls.length, 0);
     }
 
-    // 4. Antigravity probe skip (no permanent failure) + codex/gemini registry probes
+    // 4. All 14 active probe-supported clients succeed cleanly in mock
     {
         resetDynamicClientVersions();
-        const probeFetcher = async (url, init) => {
+        const probeFetcher = async (url) => {
             if (url.includes("@openai/codex/latest")) return { ok: true, json: async () => ({ version: "0.181.0" }) };
-            if (url.includes("@google/gemini-cli/latest")) return { ok: true, json: async () => ({ version: "0.74.1" }) };
-            if (url.includes("xiaohuanxiong.com")) return { ok: false, status: 307, headers: { get: () => "https://cdn.example/RaccoonWork-1.3.6-win.exe" } };
+            if (url.includes("xiaohuanxiong.com")) return { ok: false, status: 307, headers: { get: () => "https://cdn.example/RaccoonWork-1.3.9-win.exe" } };
             if (url.includes("workbuddy.cn")) return { ok: true, json: async () => ({ version: "5.13.2" }) };
             if (url.includes("workbuddy.ai")) return { ok: true, json: async () => ({ version: "5.13.4" }) };
-            if (url.includes("autoglm.aminer.cn")) return { ok: true, text: async () => "version: 2.9.0\n" };
-            if (url.includes("autoglm-public-oss.z.ai")) return { ok: true, text: async () => "version: 2.9.1\n" };
-            if (url.includes("marketplace.visualstudio.com")) {
-                const bodyStr = String(init?.body || "");
-                const v = bodyStr.includes("GitHub.copilot-chat") ? "0.48.1" : bodyStr.includes("saoudrizwan.claude-dev") ? "4.1.30" : "26.11.400";
-                return { ok: true, json: async () => ({ results: [{ extensions: [{ versions: [{ version: v }] }] }] }) };
-            }
             if (url.includes("pypi.org/pypi/modelscope")) return { ok: true, json: async () => ({ info: { version: "1.40.3" } }) };
-            if (url.includes("pypi.org/pypi/kimi-cli")) return { ok: true, json: async () => ({ info: { version: "1.52.0" } }) };
-            if (url.includes("qodercli")) return { ok: true, json: async () => ({ version: "1.2.6" }) };
-            if (url.includes("anomalyco/opencode")) return { ok: false, status: 302, headers: { get: () => "https://github.com/anomalyco/opencode/releases/tag/v2.6.7" } };
-            if (url.includes("zcode.z.ai")) return { ok: true, text: async () => "version: 4.2.1\npath: https://cdn.example/zcode.exe\n" };
-            if (url.includes("doubao.com")) return { ok: true, text: async () => '<script>window._ROUTER_DATA = {"loaderData":{"chat_layout":{"chat_layout":{"pc_version":"3.51.4"}}}};</script>' };
-            if (url.includes("phanthy-dev")) return { ok: true, json: async () => ({ version: "2.56.3" }) };
+            if (url.includes("qodercli")) return { ok: true, json: async () => ({ version: "1.2.9" }) };
+            if (url.includes("zcode.z.ai")) return { ok: true, text: async () => "version: 4.2.4\npath: https://cdn.example/zcode.exe\n" };
+            if (url.includes("doubao.com")) return { ok: true, text: async () => '<script>window._ROUTER_DATA = {"loaderData":{"chat_layout":{"chat_layout":{"pc_version":"3.52.2"}}}};</script>' };
+            if (url.includes("phanthy-dev")) return { ok: true, json: async () => ({ version: "2.56.4" }) };
             if (url.includes("phanthy-code-launcher")) return { ok: true, json: async () => ({ version: "0.4.4" }) };
             if (url.includes("chrome-for-testing")) return { ok: true, json: async () => ({ channels: { Stable: { version: "159.0.8154.112" } } }) };
-            if (url.includes("download.desktop.kiro.dev")) return { ok: true, json: async () => ({ currentRelease: "1.7.76" }) };
-            if (url.includes("api.trae.ai")) return { ok: true, json: async () => ({ data: { manifest: { win32: { versions: [{ version: "3.6.38" }] } } } }) };
-            if (url.includes("loomyad.xunfei.cn")) return { ok: true, json: async () => ({ data: { version: "2.0.2" } }) };
+            if (url.includes("api.trae.ai")) return { ok: true, json: async () => ({ data: { manifest: { win32: { versions: [{ version: "3.6.46" }] } } } }) };
             if (url.includes("/openai/latest")) return { ok: true, json: async () => ({ version: "7.82.1" }) };
-            if (url.includes("@ai-sdk/provider-utils/latest")) return { ok: true, json: async () => ({ version: "5.0.99" }) };
-            if (url.includes("/droid/latest")) return { ok: true, json: async () => ({ version: "1.42.0" }) };
-            if (url.includes("opencode-opendesign-auth/latest")) return { ok: true, json: async () => ({ version: "0.1.4" }) };
             if (url.includes("muse-code/channels/muse-stable")) return { ok: true, json: async () => ({ version: "1.5.5-R11585.1" }) };
             throw new Error("unexpected url " + url);
         };
-        assert.equal(isProbeSupportedClient("antigravity"), false);
-        assert.equal(isProbeSupportedClient("gemini"), false);
-        assert.deepEqual([...NO_PROBE_CLIENT_KEYS].sort(), ["antigravity", "gemini"]);
+        assert.deepEqual([...NO_PROBE_CLIENT_KEYS], []);
         assert.equal(isProbeSupportedClient("codex"), true);
-        assert.equal(isProbeSupportedClient("geminiCli"), true);
         const sync = await refreshAllClientVersions({ force: true, apply: false, fetcher: probeFetcher });
-        assert.equal(sync.results.antigravity.skipped, "no_probe_source");
-        assert.equal(sync.results.antigravity.ok, true);
-        assert.equal(sync.results.gemini.skipped, "no_probe_source");
-        assert.equal(sync.results.gemini.ok, true);
-        assert.equal(sync.skippedCount, 2);
-        assert.deepEqual([...sync.skippedKeys].sort(), ["antigravity", "gemini"]);
-        assert.equal(sync.failCount, 0, "all probe-supported clients must succeed in mock");
+        assert.equal(sync.skippedCount, 0);
+        assert.equal(sync.failCount, 0, "all 14 probe-supported clients must succeed in mock");
         assert.equal(sync.results.codex.discovered, "0.181.0");
-        assert.equal(sync.results.geminiCli.discovered, "0.74.1");
-        assert.equal(sync.clients.antigravity.lastError, null, "skipped antigravity must not record a probe error");
-        assert.equal(sync.clients.gemini.lastError, null, "skipped gemini web must not record a probe error");
         resetDynamicClientVersions();
 
-        // Watch manager surfaces skipped state without a probe failure
         const tmpDir = fsMod.mkdtempSync(pathMod.join(osMod.tmpdir(), "cph-watch-v1112-"));
         const db = createDatabase(":memory:");
         const mgr = new DisguiseWatchManager({ db, rootDir: pathMod.resolve(pathMod.dirname(new URL(import.meta.url).pathname), ".."), downloadsRoot: tmpDir });
@@ -14181,15 +9597,7 @@ test("90. v1.11.2: Deep-audit fixes — gateway pre-chat refresh single-flight, 
             mgr.saveConfig({ enabled: false, downloadEnabled: false, auditEnabled: false, notifyWebhook: false });
             const res = await mgr.runCheck({ trigger: "manual", fetcher: probeFetcher });
             assert.equal(res.ok, true);
-            assert.equal(res.state.latest.antigravity.skipped, "no_probe_source");
-            assert.equal(res.state.latest.antigravity.ok, true);
-            assert.equal(res.state.latest.antigravity.error, null);
-            assert.equal(res.state.latest.gemini.skipped, "no_probe_source");
-            assert.equal(res.state.latest.gemini.ok, true);
-            assert.equal(res.state.latest.gemini.error, null);
-            assert.equal(res.sync.skippedCount, 2);
             assert.equal(res.sync.failCount, 0);
-            assert.equal(res.state.lastCheckSummary.skippedCount, 2);
         } finally {
             resetDynamicClientVersions();
             mgr.stopSchedule();
@@ -14198,33 +9606,19 @@ test("90. v1.11.2: Deep-audit fixes — gateway pre-chat refresh single-flight, 
         }
     }
 
-    // 5. resolveArtifactUrl for codex / gemini / antigravity (stubbed fetch, no network)
+    // 5. resolveArtifactUrl for codex & bad versions (stubbed fetch, no network)
     {
         const origFetch = globalThis.fetch;
         try {
-            const calls = [];
-            globalThis.fetch = async (url, init) => {
-                calls.push(String(url));
+            globalThis.fetch = async (url) => {
                 if (String(url).includes("registry.npmmirror.com/@openai/codex/0.169.0-linux-x64")) {
                     return new Response(JSON.stringify({ dist: { tarball: "https://registry.npmmirror.com/@openai/codex/-/codex-0.169.0-linux-x64.tgz", integrity: "sha512-abc" } }), { status: 200, headers: { "content-type": "application/json" } });
-                }
-                if (String(url).includes("registry.npmmirror.com/@google/gemini-cli/0.74.0")) {
-                    return new Response("nope", { status: 404 });
-                }
-                if (String(url).includes("registry.npmjs.org/@google/gemini-cli/0.74.0")) {
-                    return new Response(JSON.stringify({ dist: { tarball: "https://registry.npmjs.org/@google/gemini-cli/-/gemini-cli-0.74.0.tgz" } }), { status: 200, headers: { "content-type": "application/json" } });
                 }
                 return new Response("not found", { status: 404 });
             };
             const codexRes = await resolveArtifactUrl("codex", "0.169.0");
             assert.equal(codexRes.url, "https://registry.npmmirror.com/@openai/codex/-/codex-0.169.0-linux-x64.tgz");
             assert.equal(codexRes.integrity, "sha512-abc");
-            const gemRes = await resolveArtifactUrl("gemini", "1.0.0");
-            assert.match(gemRes.skipped, /no public distribution URL/, "gemini web has no downloadable artifact");
-            const gemCliRes = await resolveArtifactUrl("geminiCli", "0.74.0");
-            assert.equal(gemCliRes.url, "https://registry.npmjs.org/@google/gemini-cli/-/gemini-cli-0.74.0.tgz", "geminiCli must fall back to npmjs when npmmirror 404s");
-            const agyRes = await resolveArtifactUrl("antigravity", "1.5.32");
-            assert.match(agyRes.skipped, /no public distribution URL/);
             const badRes = await resolveArtifactUrl("codex", "../evil");
             assert.equal(badRes.skipped, "invalid version");
         } finally {
@@ -14308,30 +9702,6 @@ test("90. v1.11.2: Deep-audit fixes — gateway pre-chat refresh single-flight, 
         assert.equal(creds.accountId, "acc_new_123", "token-only PATCH must preserve accountId");
         assert.equal(creds.planType, "pro", "token-only PATCH must preserve planType");
 
-        // 6b. Antigravity PATCH: new sessionJson replaces tokens, preserves projectId/clientId/clientSecret/endpoint
-        const gr = await app.inject({
-            method: "POST",
-            url: "/api/channels/antigravity/accounts",
-            payload: { name: "AgyPatch", proxyMode: "direct", credentials: { access_token: oldAccessTok, refresh_token: "rt_g_old", expiry_date: Date.now() + 3600_000, projectId: "proj-keep", clientId: "cid-keep", clientSecret: "csec-keep", endpoint: base } },
-        });
-        assert.equal(gr.statusCode, 200, gr.body);
-        const gemAccId = gr.json().account.id;
-        const gPatch = await app.inject({
-            method: "PATCH",
-            url: `/api/channels/antigravity/accounts/${gemAccId}`,
-            payload: { credentials: { sessionJson: JSON.stringify({ access_token: newAccessTok, refresh_token: "rt_g_new", expiry_date: Date.now() + 7200_000, email: "gnew@example.com" }) } },
-        });
-        assert.equal(gPatch.statusCode, 200, gPatch.body);
-        const gExp = await app.inject({ method: "GET", url: `/api/channels/antigravity/accounts/${gemAccId}/export-credential` });
-        const gCreds = gExp.json().bundle.account.credentials;
-        assert.equal(gCreds.accessToken, newAccessTok);
-        assert.equal(gCreds.refreshToken, "rt_g_new");
-        assert.equal(gCreds.email, "gnew@example.com");
-        assert.equal(gCreds.projectId, "proj-keep", "projectId must survive sessionJson replacement");
-        assert.equal(gCreds.clientId, "cid-keep", "clientId override must survive sessionJson replacement");
-        assert.equal(gCreds.clientSecret, "csec-keep", "clientSecret override must survive sessionJson replacement");
-        assert.equal(gCreds.endpoint, base, "endpoint must survive sessionJson replacement");
-
         // 6c. Newly created manual model keeps capabilities.manual and survives remote catalog sync prune
         const mRes = await app.inject({ method: "POST", url: "/api/channels/codex/models", payload: { modelId: "my-custom-model", displayName: "My Custom" } });
         assert.equal(mRes.statusCode, 200, mRes.body);
@@ -14385,977 +9755,6 @@ test("90. v1.11.2: Deep-audit fixes — gateway pre-chat refresh single-flight, 
         assert.ok(proJs.includes("无公开源"), "watch panel must label skipped clients as 无公开源");
         assert.ok(proJs.includes("无公开源跳过"), "watch panel notify must surface skipped count");
     }
-});
-
-test("91. v1.11.3: Gemini Web (gemini.google.com) client reverse proxy — cookie session parse, RotateCookies, /app init tokens, StreamGenerate request (99 slots) + frame parser, GetUserStatus dynamic models, quota/usage, error codes, 3-protocol gateway E2E, PATCH cookie replacement, single-flight init & UI parity", async () => {
-    const fsMod = await import("node:fs");
-    const {
-        createGeminiChannel,
-        GEMINI_WEB_DEFAULT_MODELS,
-        GEMINI_DEFAULT_MODELS,
-        GEMINI_WEB_ORIGIN,
-        GEMINI_WEB_RPC,
-        parseGeminiWebSessionInput,
-        buildGeminiWebTokenCredentials,
-        normalizeGeminiWebCookieString,
-        mergeGeminiWebSetCookies,
-        extractCookieValue,
-        extractGeminiWebInitTokens,
-        GeminiWebFrameParser,
-        parseGeminiWebResponseItems,
-        extractGeminiWebRpcResults,
-        buildGeminiWebGenerateRequest,
-        buildGeminiWebModelHeader,
-        buildGeminiWebToolTurn,
-        computeGeminiWebCapacity,
-        parseGeminiWebAvailableModel,
-        resolveGeminiWebModel,
-        classifyGeminiWebError,
-        geminiWebCooldownMs,
-        resolveGeminiWebEndpoint,
-        resolveGeminiWebRotateUrl,
-        fetchGeminiWebUserStatus,
-        fetchGeminiWebUsageInfo,
-        fetchGeminiWebQuota,
-        buildGeminiWebQuotaUpdate,
-        initGeminiWebSession,
-        rotateGeminiWebCookies,
-        ensureGeminiWebReady,
-        refreshGeminiWebCredentials,
-    } = await import("../dist/channels/gemini/index.js");
-    const { parseUpstreamStreamToCanonical } = await import("../dist/core/protocol/stream-translator.js");
-    const { CHANNEL_BILLING_PROFILES } = await import("../dist/db/repos/credit-token-ratios.js");
-    const { CLIENT_VERSION_DEFAULTS, NO_PROBE_CLIENT_KEYS, isProbeSupportedClient } = await import("../dist/core/disguise/version-sync.js");
-    const { evaluateAccountRenewal } = await import("../dist/db/repos/account-repo.js");
-    const { shouldProactivelyRefreshAccount } = await import("../dist/core/scheduler/channel-scheduler.js");
-    const { classifyLegacyAccountChannel } = await import("../dist/core/importer/legacy-importer.js");
-    const { BUILTIN_CLIENT_CATALOG } = await import("../dist/core/disguise/protocol-sync-manager.js");
-    const { resolveArtifactUrl } = await import("../dist/core/disguise/disguise-audit.js");
-    const { AccountTransport } = await import("../dist/core/egress/account-transport.js");
-
-    // 1. Cookie / credential parsing across all accepted shapes
-    const psid = "g.a000-test-psid-value";
-    const psidts = "sidts-test-value";
-    const rawCookie = `__Secure-1PSID=${psid}; __Secure-1PSIDTS=${psidts}; SID=abc; NID=xyz`;
-    const fromStr = parseGeminiWebSessionInput(rawCookie);
-    assert.equal(fromStr.hasSession, true);
-    assert.equal(extractCookieValue(fromStr.credentials.cookieHeader, "__Secure-1PSID"), psid);
-    assert.equal(extractCookieValue(fromStr.credentials.cookieHeader, "__Secure-1PSIDTS"), psidts);
-    assert.equal(fromStr.credentials.language, "en-US");
-    const fromJsonArr = parseGeminiWebSessionInput(JSON.stringify([
-        { name: "__Secure-1PSID", value: psid, domain: ".google.com", path: "/" },
-        { name: "__Secure-1PSIDTS", value: psidts, domain: ".google.com", path: "/" },
-        { name: "evil", value: "x", domain: ".evil.com", path: "/" },
-        { name: "NID", value: "n", domain: ".google.com", path: "/" },
-    ]));
-    assert.equal(fromJsonArr.hasSession, true);
-    assert.equal(extractCookieValue(fromJsonArr.credentials.cookieHeader, "__Secure-1PSID"), psid);
-    assert.ok(!fromJsonArr.credentials.cookieHeader.includes("evil"));
-    const fromObj = parseGeminiWebSessionInput({ cookieHeader: "Cookie: __Secure-1PSID=quoted; __Secure-1PSIDTS=t", language: "zh-CN", email: "web@example.com" });
-    assert.equal(extractCookieValue(fromObj.credentials.cookieHeader, "__Secure-1PSID"), "quoted");
-    assert.equal(fromObj.credentials.language, "zh-CN");
-    assert.equal(fromObj.credentials.email, "web@example.com");
-    const fromNested = parseGeminiWebSessionInput({ sessionJson: JSON.stringify({ cookies: [{ name: "__Secure-1PSID", value: "nested-psid" }] }) });
-    assert.equal(extractCookieValue(fromNested.credentials.cookieHeader, "__Secure-1PSID"), "nested-psid");
-    assert.equal(parseGeminiWebSessionInput("no-cookie-here").hasSession, false);
-    const tokCreds = buildGeminiWebTokenCredentials({ cookieHeader: rawCookie, language: "ja" });
-    assert.equal(tokCreds.hasSession, true);
-    assert.equal(tokCreds.credentials.language, "ja");
-    assert.equal(normalizeGeminiWebCookieString([{ name: "__Secure-1PSID", value: "a" }]), "__Secure-1PSID=a");
-    // Set-Cookie merge must not let an expired deletion wipe a valid auth cookie
-    const merged = mergeGeminiWebSetCookies(rawCookie, ["__Secure-1PSIDTS=new-ts; Path=/; Max-Age=3600", "__Secure-1PSID=; Max-Age=0", "NID=2; Path=/"]);
-    assert.equal(extractCookieValue(merged, "__Secure-1PSID"), psid, "valid auth cookie must survive Max-Age=0 cleanup");
-    assert.equal(extractCookieValue(merged, "__Secure-1PSIDTS"), "new-ts");
-
-    // 2. Endpoint allow-list (https-only, foreign hosts fail closed outside tests)
-    assert.equal(resolveGeminiWebEndpoint({}), "https://gemini.google.com");
-    assert.equal(resolveGeminiWebEndpoint({ endpoint: "https://evil.example.com" }), "https://gemini.google.com");
-    assert.equal(resolveGeminiWebEndpoint({ endpoint: "http://gemini.google.com" }), "https://gemini.google.com");
-    assert.equal(resolveGeminiWebEndpoint({ endpoint: "http://127.0.0.1:9999" }), "http://127.0.0.1:9999", "localhost allowed in test env");
-    assert.equal(resolveGeminiWebRotateUrl({ rotateUrl: "https://evil.example.com/rot" }), "https://accounts.google.com/RotateCookies");
-    assert.equal(resolveGeminiWebRotateUrl({ rotateUrl: "http://127.0.0.1:9999/rot" }), "http://127.0.0.1:9999/rot");
-
-    // 3. /app init tokens extraction
-    const initHtml = `<html><script>window.WIZ_global_data = {"SNlM0e":"AT-TOKEN-1","cfb2h":"boq_gemini-web_20261216.07_p0","FdrFJe":"-123456789","TuX5cc":"en-US","qKIAYe":"feeds/mcudyrk2a4khkz"};</script></html>`;
-    const tokens = extractGeminiWebInitTokens(initHtml);
-    assert.deepEqual(tokens, { at: "AT-TOKEN-1", bl: "boq_gemini-web_20261216.07_p0", fsid: "-123456789", language: "en-US", pushId: "feeds/mcudyrk2a4khkz" });
-    assert.equal(extractGeminiWebInitTokens("<html>no tokens</html>"), null);
-
-    // 4. StreamGenerate request builder: 81-element inner list, model headers, session uuid, URL params, form body
-    const gen = buildGeminiWebGenerateRequest({ cookieHeader: rawCookie, at: "AT-1", bl: "bl-1", fsid: "-99", language: "en-US" }, {
-        prompt: "hello",
-        model: {
-            modelId: "gemini-flash",
-            upstreamId: "fbb127bbb056c959",
-            modelNumber: 1,
-            capacity: 1,
-            capacityField: 12,
-            modelHeader: buildGeminiWebModelHeader("fbb127bbb056c959", "1", 1),
-        },
-        reqid: 11111,
-        uuid: "11111111-2222-3333-4444-555555555555",
-    });
-    assert.match(gen.url, /^https:\/\/gemini\.google\.com\/_\/BardChatUi\/data\/assistant\.lamda\.BardFrontendService\/StreamGenerate\?hl=en-US&_reqid=11111&rt=c&bl=bl-1&f\.sid=-99$/);
-    assert.equal(gen.inner.length, 99);
-    assert.equal(gen.inner[0][0], "hello");
-    assert.equal(gen.inner[1][0], "en-US");
-    assert.equal(gen.inner[7], 1, "streaming flag must be set");
-    assert.equal(gen.inner[79], 1, "model number must be mirrored from header");
-    assert.equal(gen.inner[80], 1);
-    assert.equal(gen.inner[59], "11111111-2222-3333-4444-555555555555");
-    assert.equal(gen.headers.Origin, "https://gemini.google.com");
-    assert.equal(gen.headers["X-Same-Domain"], "1");
-    assert.match(gen.headers["x-goog-ext-525005358-jspb"], /^\["11111111-2222-3333-4444-555555555555",1\]$/);
-    const mh = JSON.parse(gen.headers["x-goog-ext-525001261-jspb"]);
-    assert.equal(mh[4], "fbb127bbb056c959");
-    assert.equal(mh[11], 1);
-    assert.equal(mh[mh.length - 2], 1);
-    assert.equal(typeof mh[mh.length - 1], "string");
-    assert.ok(gen.headers.Cookie.includes(`__Secure-1PSID=${psid}`));
-    const form = new URLSearchParams(gen.body);
-    assert.equal(form.get("at"), "AT-1");
-    const parsedFreq = JSON.parse(form.get("f.req"));
-    assert.equal(parsedFreq[0], null);
-    assert.equal(JSON.parse(parsedFreq[1])[0][0], "hello");
-    const extGen = buildGeminiWebGenerateRequest({ cookieHeader: rawCookie, at: "AT-1" }, { prompt: "x", model: { upstreamId: "fbb127bbb056c959", modelNumber: 1, modelHeader: buildGeminiWebModelHeader("fbb127bbb056c959", "1", 1) }, extendedThinking: true });
-    assert.equal(extGen.inner[80], 2);
-    // Tool turn prompt injection
-    const toolTurn = buildGeminiWebToolTurn({
-        messages: [{ role: "user", content: "weather?" }],
-        tools: [{ type: "function", function: { name: "get_weather", description: "d", parameters: { type: "object" } } }],
-    });
-    assert.equal(toolTurn.active, true);
-    assert.ok(toolTurn.prompt.includes(toolTurn.marker));
-    assert.ok(toolTurn.prompt.includes("get_weather"));
-    assert.equal(buildGeminiWebToolTurn({ messages: [{ role: "user", content: "hi" }] }).active, false);
-
-    // 5. Frame parser: length-prefixed UTF-16 frames, )]}' prefix, incremental chunking, RPC extraction
-    const frameItem = ["wrb.fr", null, JSON.stringify([null, ["c_1", "r_1"], null, null, [["rc_1", ["Hello."], null, null, null, null, null, null, [2], "en"]]])];
-    const frameJson = JSON.stringify([frameItem]);
-    const wire = `)]}'\n\n${frameJson.length}\n${frameJson}\n`;
-    const parser = new GeminiWebFrameParser();
-    const half = Math.floor(wire.length / 2);
-    const f1 = parser.feed(wire.slice(0, half));
-    const f2 = parser.feed(wire.slice(half));
-    const allFrames = [...f1, ...f2, ...parser.flush()];
-    assert.equal(allFrames.length, 1);
-    assert.equal(allFrames[0][0], "wrb.fr");
-    const rpcBody = JSON.stringify([null, null, null, null, null, null, null, null, null, null, null, null, null, null, 1000, [["cf41b0e0dd7d53e5", "Auto", "desc", [], 1, null, null, null, null, 6, "Auto", "Auto", "Auto"]]]);
-    const rpcFrame = JSON.stringify([["wrb.fr", "otAQ7b", rpcBody]]);
-    const rpcWire = `)]}'\n\n${rpcFrame.length}\n${rpcFrame}\n`;
-    assert.equal(parseGeminiWebResponseItems(rpcWire).length, 1);
-    const rpcRes = extractGeminiWebRpcResults(rpcWire, "otAQ7b");
-    assert.equal(rpcRes.rejected, false);
-    assert.equal(rpcRes.results[0][14], 1000);
-    const rejectedWire = `${JSON.stringify([["wrb.fr", "otAQ7b", null, null, null, [7]]]).length}\n${JSON.stringify([["wrb.fr", "otAQ7b", null, null, null, [7]]])}`;
-    assert.equal(extractGeminiWebRpcResults(rejectedWire, "otAQ7b").rejected, true);
-
-    // 6. Stream translator: text deltas, thoughts, artifacts cleanup, completion, error codes, tool-turn parsing
-    async function* chunksOf(arr) { for (const x of arr) yield x; }
-    const mkInner = (text, extra = {}) => { const c = ["rc_1", [text], null, null, null, null, null, null, [extra.indicator ?? 2], "en"]; while (c.length < 37) c.push(null); c[37] = extra.thoughts ? [[extra.thoughts]] : null; return JSON.stringify([null, ["c_1", "r_1"], null, null, [c]]); };
-    const mkFrame = (inner) => { const j = JSON.stringify([["wrb.fr", null, inner]]); return `${j.length}\n${j}\n`; };
-    const streamEv = async (chunks) => { const out = []; for await (const ev of parseUpstreamStreamToCanonical("gemini-web", chunks)) out.push(ev); return out; };
-    const ev1 = await streamEv(chunksOf([`)]}'\n\n${mkFrame(mkInner("Hel", { indicator: 1 }))}${mkFrame(mkInner("Hello.", { indicator: 2 }))}`]));
-    assert.deepEqual(ev1.filter((e) => e.type === "text").map((e) => e.text).join(""), "Hello.");
-    assert.ok(ev1.some((e) => e.type === "finish" && e.reason === "stop"));
-    const ev2 = await streamEv(chunksOf([mkFrame(mkInner("Answer", { thoughts: "think", indicator: 2 }))]));
-    assert.ok(ev2.some((e) => e.type === "reasoning" && e.text === "think"));
-    assert.ok(ev2.some((e) => e.type === "text" && e.text === "Answer"));
-    const evErr = await streamEv(chunksOf([`${JSON.stringify([["wrb.fr", null, null, null, null, [null, null, [[null, [1037]]]]]]).length}\n${JSON.stringify([["wrb.fr", null, null, null, null, [null, null, [[null, [1037]]]]]])}`]));
-    assert.ok(evErr.some((e) => e.type === "error" && /1037/.test(e.message) && e.statusCode === 429));
-    const evTool = await streamEv(chunksOf([mkFrame(mkInner(JSON.stringify({ cph_tool_calls_x: [{ name: "get_weather", arguments: { city: "BJ" } }] }), { indicator: 2 }))]));
-    // toolTurn is only active when the caller opts in; without it the raw text passes through.
-    assert.ok(evTool.some((e) => e.type === "text"));
-    const toolMarker = "cph_tool_calls_abc";
-    const toolInner = JSON.stringify([null, ["c_1", "r_1"], null, null, [["rc_1", [JSON.stringify({ [toolMarker]: [{ name: "get_weather", arguments: { city: "BJ" } }] })], null, null, null, null, null, null, [2], "en"]]]);
-    const evTool2 = [];
-    for await (const ev of parseUpstreamStreamToCanonical("gemini-web", chunksOf([mkFrame(toolInner)]), { toolTurn: { active: true, marker: toolMarker, names: ["get_weather"], forced: false, parallel: true } })) evTool2.push(ev);
-    assert.ok(evTool2.some((e) => e.type === "tool_call" && e.name === "get_weather" && JSON.parse(e.argumentsDelta).city === "BJ"));
-    assert.ok(evTool2.some((e) => e.type === "finish" && e.reason === "tool_calls"));
-
-    // 7. Model discovery / capacity / resolution
-    const capFree = computeGeminiWebCapacity([9, 38], [2, 140]);
-    assert.deepEqual(capFree, { capacity: 1, capacityField: 12 });
-    assert.deepEqual(computeGeminiWebCapacity([16], []), { capacity: 3, capacityField: 12 });
-    assert.deepEqual(computeGeminiWebCapacity([], [115]), { capacity: 4, capacityField: 12 });
-    assert.deepEqual(computeGeminiWebCapacity([21], []), { capacity: 1, capacityField: 13 });
-    const autoModel = parseGeminiWebAvailableModel(["cf41b0e0dd7d53e5", "Auto", "Adapts to your needs", [], 1, null, null, null, null, 6, "Auto", "Auto", "Auto"], capFree);
-    assert.equal(autoModel.modelId, "gemini-auto");
-    assert.equal(autoModel.upstreamId, "cf41b0e0dd7d53e5");
-    assert.equal(autoModel.modelNumber, 6);
-    assert.ok(autoModel.aliases.includes("gemini/gemini-auto"));
-    const flashModel = parseGeminiWebAvailableModel(["fbb127bbb056c959", "Flash", "Fast", [], 1, null, null, null, null, 1, "Flash", "Gemini Flash", "Fast"], capFree);
-    assert.equal(flashModel.displayName, "Gemini Flash");
-    assert.equal(flashModel.modelNumber, 1);
-    const resolved = resolveGeminiWebModel("gemini-flash", [autoModel, flashModel]);
-    assert.equal(resolved.upstreamId, "fbb127bbb056c959");
-    assert.equal(resolveGeminiWebModel("unknown-model", [autoModel, flashModel], { allowDefault: true }), null);
-    assert.equal(GEMINI_WEB_DEFAULT_MODELS.length >= 4, true);
-    assert.equal(GEMINI_DEFAULT_MODELS, GEMINI_WEB_DEFAULT_MODELS);
-
-    // 8. Error classification & cooldown
-    assert.equal(classifyGeminiWebError(401, ""), "token_expired");
-    assert.equal(classifyGeminiWebError(403, "forbidden"), "token_expired");
-    assert.equal(classifyGeminiWebError(200, { error_code: 1037 }), "quota_limited");
-    assert.equal(classifyGeminiWebError(200, "usage_limit"), "quota_limited");
-    assert.equal(classifyGeminiWebError(200, "1013 temporary error"), "transient");
-    assert.equal(classifyGeminiWebError(200, "1060 temporarily blocked"), "fatal");
-    assert.equal(classifyGeminiWebError(400, "model header invalid 1052"), "fatal");
-    assert.equal(classifyGeminiWebError(200, "safety blocked"), "content_blocked");
-    assert.equal(classifyGeminiWebError(503, "unavailable"), "upstream_error");
-    assert.equal(classifyGeminiWebError(429, ""), "quota_limited");
-    assert.ok(geminiWebCooldownMs(429, "1037 usage limit", {}) >= 30 * 60_000);
-    assert.ok(geminiWebCooldownMs(401, "", {}) > 0);
-
-    // 9. Mock upstream E2E: large headers (/app ~30KB), init tokens, RotateCookies, StreamGenerate, batchexecute RPCs, 3-protocol gateway, activity
-    const http = await import("node:http");
-    let lastReq = null;
-    let initCalls = 0;
-    let rotateCalls = 0;
-    let streamCalls = 0;
-    let rpcCalls = [];
-    const BIG_HEADER = "a".repeat(36000);
-    const mockSrv = http.createServer((req, res) => {
-        const chunks = [];
-        req.on("data", (c) => chunks.push(c));
-        req.on("end", () => {
-            const raw = Buffer.concat(chunks).toString("utf8");
-            const json = (code, obj, extraHeaders = {}) => { res.writeHead(code, { "Content-Type": "application/json", ...extraHeaders }); res.end(JSON.stringify(obj)); };
-            lastReq = { url: req.url, method: req.method, headers: req.headers, rawBody: raw };
-            const u = new URL(req.url, "http://127.0.0.1");
-            if (u.pathname === "/app") {
-                initCalls++;
-                res.writeHead(200, { "Content-Type": "text/html", "Set-Cookie": ["__Secure-1PSIDTS=rotated-ts-1; Path=/; Secure; HttpOnly"], "X-Pad": BIG_HEADER });
-                res.end(`<html><script>window.WIZ_global_data = {"SNlM0e":"AT-MOCK-1","cfb2h":"boq_gemini-web_20261217.01_p0","FdrFJe":"-777777","TuX5cc":"en-US","qKIAYe":"feeds/mcudyrk2a4khkz","Ylro7b":"pctx-mock-1"};</script></html>`);
-                return;
-            }
-            if (u.pathname === "/RotateCookies") {
-                rotateCalls++;
-                assert.equal(raw, '[000,"-0000000000000000000"]');
-                json(200, {}, { "Set-Cookie": ["__Secure-1PSIDTS=rotated-ts-2; Path=/; Secure; HttpOnly"] });
-                return;
-            }
-            if (u.pathname.endsWith("/StreamGenerate")) {
-                streamCalls++;
-                const form = new URLSearchParams(raw);
-                assert.equal(form.get("at"), "AT-MOCK-1");
-                const fReq = JSON.parse(form.get("f.req"));
-                const inner = JSON.parse(fReq[1]);
-                assert.equal(inner.length, 99);
-                assert.equal(u.searchParams.get("bl"), "boq_gemini-web_20261217.01_p0");
-                assert.equal(u.searchParams.get("f.sid"), "-777777");
-                assert.match(req.headers["x-goog-ext-525005358-jspb"], /^\["[0-9A-F-]{36}",1\]$/);
-                const mkInner = (text, ind) => JSON.stringify([null, ["c_mock", "r_mock"], null, null, [["rc_mock", [text], null, null, null, null, null, null, [ind], "en"]]]);
-                const mkFrame = (innerStr) => { const j = JSON.stringify([["wrb.fr", null, innerStr]]); return `${j.length}\n${j}\n`; };
-                res.writeHead(200, { "Content-Type": "application/json", "Connection": "close" });
-                res.write(`)]}'\n\n${mkFrame(mkInner("GEM", 1))}`);
-                res.write(mkFrame(mkInner("GEMINI_WEB_OK", 2)));
-                res.end();
-                return;
-            }
-            if (u.pathname.endsWith("/batchexecute")) {
-                const form = new URLSearchParams(raw);
-                const fReq = JSON.parse(form.get("f.req"));
-                const rpcid = fReq[0][0][0];
-                rpcCalls.push({ rpcid, sourcePath: u.searchParams.get("source-path"), at: form.get("at") });
-                const wrap = (id, bodyObj) => { const j = JSON.stringify([["wrb.fr", id, JSON.stringify(bodyObj)]]); return `${j.length}\n${j}\n`; };
-                if (rpcid === "otAQ7b") {
-                    const body = [];
-                    body[14] = 1000;
-                    body[15] = [
-                        ["cf41b0e0dd7d53e5", "Auto", "Adapts to your needs", [], 1, null, null, null, null, 6, "Auto", "Auto", "Auto"],
-                        ["fbb127bbb056c959", "Flash", "Fast", [], 1, null, null, null, null, 1, "Flash", "Gemini Flash", "Fast"],
-                    ];
-                    body[16] = [9, 38];
-                    body[17] = [2, 140];
-                    res.writeHead(200, { "Content-Type": "application/json" });
-                    res.end(`)]}'\n\n${wrap("otAQ7b", body)}`);
-                    return;
-                }
-                if (rpcid === "qpEbW") {
-                    const body = [[[[11, 11, 0, 1], null, 25, [Math.floor(Date.now() / 1000) + 3600], 100, 75]]];
-                    res.writeHead(200, { "Content-Type": "application/json" });
-                    res.end(`)]}'\n\n${wrap("qpEbW", body)}`);
-                    return;
-                }
-                if (rpcid === "jSf9Qc") {
-                    const body = [2, [[100, 0.2, 1, [[Math.floor(Date.now() / 1000) + 7200]]], [50, 0.5, 2, [[Math.floor(Date.now() / 1000) + 86400]]]], false];
-                    res.writeHead(200, { "Content-Type": "application/json" });
-                    res.end(`)]}'\n\n${wrap("jSf9Qc", body)}`);
-                    return;
-                }
-                res.writeHead(200, { "Content-Type": "application/json" });
-                res.end(`)]}'\n\n${wrap(rpcid, [])}`);
-                return;
-            }
-            return json(404, { error: "not_found" });
-        });
-    });
-    await new Promise((r) => mockSrv.listen(0, "127.0.0.1", r));
-    const base = `http://127.0.0.1:${mockSrv.address().port}`;
-    const prevAllowLocal = process.env.ALLOW_LOCAL_PROXY;
-    process.env.ALLOW_LOCAL_PROXY = "true";
-    const app = await buildApp({ dbPath: ":memory:", disableScheduler: true });
-    try {
-        // 9a. AccountTransport must honor maxHeaderSize for the ~30KB /app response headers
-        const tr = new AccountTransport({ resolveProxy: () => null });
-        const accountStub = { id: "tr1", proxyMode: "direct" };
-        let defaultOverflowed = false;
-        try {
-            await tr.requestJson(accountStub, { method: "GET", url: `${base}/app`, timeoutMs: 5000 });
-        } catch (err) {
-            defaultOverflowed = /overflow|Parse Error/i.test(String(err?.message || err?.code || ""));
-        }
-        assert.equal(defaultOverflowed, true, "default 16KB header limit must overflow on ~30KB /app headers (regression guard for maxHeaderSize)");
-        const bigRes = await tr.requestJson(accountStub, { method: "GET", url: `${base}/app`, maxHeaderSize: 131072, timeoutMs: 5000 });
-        assert.equal(bigRes.status, 200);
-        assert.ok(bigRes.rawText.includes("SNlM0e"));
-
-        // 9b. Direct pod helpers against mock upstream
-        const mockAccount = { id: "gw1", name: "GemMock", proxyMode: "direct", credentials: { cookieHeader: rawCookie, endpoint: base, rotateUrl: `${base}/RotateCookies`, uploadUrl: `${base}/upload`, language: "en-US" } };
-        const pod = createGeminiChannel(tr);
-        initCalls = 0;
-        rotateCalls = 0;
-        const readyCreds = await ensureGeminiWebReady(tr, mockAccount);
-        assert.equal(initCalls, 1);
-        assert.equal(readyCreds.at, "AT-MOCK-1");
-        assert.equal(readyCreds.bl, "boq_gemini-web_20261217.01_p0");
-        assert.equal(readyCreds.fsid, "-777777");
-        assert.ok(["rotated-ts-1", "rotated-ts-2"].includes(extractCookieValue(readyCreds.cookieHeader, "__Secure-1PSIDTS")), "rotated __Secure-1PSIDTS must be persisted");
-        assert.equal(rotateCalls, 1, "ensureReadyForChat must rotate __Secure-1PSIDTS before /app init");
-        const refreshed = await refreshGeminiWebCredentials(tr, { ...mockAccount, credentials: { ...mockAccount.credentials, ...readyCreds } });
-        assert.equal(refreshed.credentials.at, "AT-MOCK-1");
-        assert.ok(rotateCalls >= 1);
-        const statusRes = await fetchGeminiWebUserStatus(tr, mockAccount, { ...mockAccount.credentials, ...readyCreds });
-        assert.equal(statusRes.statusCode, 1000);
-        assert.equal(statusRes.models.length, 2);
-        const usageRes = await fetchGeminiWebUsageInfo(tr, mockAccount, { ...mockAccount.credentials, ...readyCreds });
-        assert.equal(usageRes.usage.tierLabel, "PRO");
-        assert.equal(usageRes.usage.current_5h.usagePercentage, 20);
-        assert.equal(usageRes.usage.weekly.usagePercentage, 50);
-        assert.equal(rpcCalls.find((c) => c.rpcid === "jSf9Qc").sourcePath, "/usage");
-        const quotaRes = await fetchGeminiWebQuota(tr, mockAccount, { ...mockAccount.credentials, ...readyCreds });
-        assert.ok(Object.keys(quotaRes.quotas).length >= 1);
-        const qu = buildGeminiWebQuotaUpdate(usageRes.usage, quotaRes.quotas);
-        assert.equal(qu.remainKnown, true);
-        assert.equal(qu.remain, 50, "min remaining across usage windows and quotas");
-        assert.ok(qu.packages.length >= 2);
-        const syncModels = await pod.syncModels({ ...mockAccount, credentials: { ...mockAccount.credentials, ...readyCreds } });
-        assert.equal(syncModels.length, 3); // 2 dynamic chat models + 1 curated imagen-3 image model
-        assert.equal(syncModels[0].modelId, "gemini-auto");
-        assert.equal(syncModels[1].upstreamId, "fbb127bbb056c959");
-        assert.equal(syncModels[1].capabilities.geminiWeb.hexId, "fbb127bbb056c959");
-        assert.equal(syncModels[2].modelId, "imagen-3");
-
-        // 9c. Admin API E2E: create account from cookie, PATCH with new cookie JSON, 3-protocol gateway, activity, single-flight init
-        const cr = await app.inject({ method: "POST", url: "/api/channels/gemini/accounts", payload: { name: "GemWeb", proxyMode: "direct", credentials: { cookieHeader: rawCookie, endpoint: base, rotateUrl: `${base}/RotateCookies`, uploadUrl: `${base}/upload` } } });
-        assert.equal(cr.statusCode, 200, cr.body);
-        const gemId = cr.json().account.id;
-        assert.ok(String(cr.json().account.credentialsSummary.cookieHeader || "").includes("****"));
-        const badCreate = await app.inject({ method: "POST", url: "/api/channels/gemini/accounts", payload: { name: "Bad", proxyMode: "direct", credentials: { cookieHeader: "foo=bar" } } });
-        assert.equal(badCreate.statusCode, 400);
-        const patch = await app.inject({ method: "PATCH", url: `/api/channels/gemini/accounts/${gemId}`, payload: { credentials: { cookieHeader: JSON.stringify([{ name: "__Secure-1PSID", value: "patched-psid" }, { name: "__Secure-1PSIDTS", value: "patched-ts" }]) } } });
-        assert.equal(patch.statusCode, 200, patch.body);
-        const expRes = await app.inject({ method: "GET", url: `/api/channels/gemini/accounts/${gemId}/export-credential` });
-        const expCreds = expRes.json().bundle.account.credentials;
-        assert.equal(extractCookieValue(expCreds.cookieHeader, "__Secure-1PSID"), "patched-psid");
-        assert.equal(expCreds.endpoint, base, "endpoint must survive cookie replacement");
-        assert.equal(expCreds.rotateUrl, `${base}/RotateCookies`, "rotateUrl must survive cookie replacement");
-        // Restore original psid for mock assertions
-        await app.inject({ method: "PATCH", url: `/api/channels/gemini/accounts/${gemId}`, payload: { credentials: { cookieHeader: rawCookie } } });
-        await app.inject({ method: "POST", url: "/api/global-router/routes", payload: { unifiedModel: "gemini-flash", displayName: "Gemini Flash", enabled: true, targets: [{ channelId: "gemini", accountId: gemId, upstreamModel: "gemini-flash", priority: 1, enabled: true }] } });
-        // RotateCookies freshness guard skips the first rotation within 30 minutes of lastRotateAt; clear the
-        // stored timestamps so the pre-chat ensureReadyForChat performs one rotation + one /app init.
-        await app.inject({ method: "PATCH", url: `/api/channels/gemini/accounts/${gemId}`, payload: { credentials: { lastInitAt: 0, lastRotateAt: 0 } } });
-        initCalls = 0;
-        rotateCalls = 0;
-        streamCalls = 0;
-        const [rChat, rChat2] = await Promise.all([
-            app.inject({ method: "POST", url: "/v1/chat/completions", payload: { model: "gemini-flash", messages: [{ role: "user", content: "hi" }], stream: false } }),
-            app.inject({ method: "POST", url: "/v1/chat/completions", payload: { model: "gemini-flash", messages: [{ role: "user", content: "hi" }], stream: false } }),
-        ]);
-        assert.equal(rChat.statusCode, 200, rChat.body);
-        assert.equal(rChat2.statusCode, 200, rChat2.body);
-        assert.equal(rChat.json().choices[0].message.content, "GEMINI_WEB_OK");
-        assert.equal(rChat2.json().choices[0].message.content, "GEMINI_WEB_OK");
-        assert.equal(initCalls, 1, "concurrent pre-chat /app init must single-flight");
-        assert.equal(rotateCalls, 1, "concurrent pre-chat rotation must single-flight");
-        assert.equal(streamCalls, 2);
-        assert.equal(lastReq.method, "POST");
-        assert.match(lastReq.headers["user-agent"], /Chrome\/159\.0\.0\.0/);
-        const rMsg = await app.inject({ method: "POST", url: "/v1/messages", payload: { model: "gemini-flash", max_tokens: 100, messages: [{ role: "user", content: "hi" }] } });
-        assert.equal(rMsg.statusCode, 200, rMsg.body);
-        assert.equal(rMsg.json().content[0].text, "GEMINI_WEB_OK");
-        const rResp = await app.inject({ method: "POST", url: "/v1/responses", payload: { model: "gemini-flash", input: [{ type: "message", role: "user", content: [{ type: "input_text", text: "hi" }] }] } });
-        assert.equal(rResp.statusCode, 200, rResp.body);
-        assert.equal(rResp.json().output_text, "GEMINI_WEB_OK");
-        const rStream = await app.inject({ method: "POST", url: "/v1/chat/completions", payload: { model: "gemini-flash", messages: [{ role: "user", content: "hi" }], stream: true } });
-        assert.equal(rStream.statusCode, 200, rStream.body);
-        const streamText = rStream.body.split("\n").filter((l) => l.startsWith("data: ") && !l.includes("[DONE]")).map((l) => { try { return JSON.parse(l.slice(6)).choices?.[0]?.delta?.content || ""; } catch { return ""; } }).join("");
-        assert.equal(streamText, "GEMINI_WEB_OK", "streamed SSE deltas must reassemble to the full text");
-        const balRes = await app.inject({ method: "POST", url: "/api/channels/gemini/activities/get_balance/run", payload: { accountId: gemId } });
-        assert.equal(balRes.statusCode, 200, balRes.body);
-        const bal = balRes.json().result;
-        assert.equal(bal.success, true, bal.message);
-        assert.match(bal.message, /Gemini Web/);
-        assert.match(bal.message, /剩余/);
-
-        // 9d. Error path: StreamGenerate 401 triggers refreshCredentials (RotateCookies + /app) and retry
-        let failOnce = true;
-        const authSrv = http.createServer((req, res) => {
-            const chunks = []; req.on("data", (c) => chunks.push(c));
-            req.on("end", () => {
-                const raw = Buffer.concat(chunks).toString("utf8");
-                const u = new URL(req.url, "http://127.0.0.1");
-                if (u.pathname === "/app") {
-                    res.writeHead(200, { "Content-Type": "text/html" });
-                    res.end(`<html>"SNlM0e":"AT-2" "cfb2h":"bl2" "FdrFJe":"-2" "TuX5cc":"en-US" "qKIAYe":"feeds/x"</html>`);
-                    return;
-                }
-                if (u.pathname === "/RotateCookies") { res.writeHead(200, { "Content-Type": "application/json" }); res.end("{}"); return; }
-                if (u.pathname.endsWith("/StreamGenerate")) {
-                    if (failOnce) {
-                        failOnce = false;
-                        res.writeHead(401, { "Content-Type": "application/json" });
-                        res.end(JSON.stringify({ error: "UNAUTHENTICATED" }));
-                        return;
-                    }
-                    const inner = JSON.stringify([null, ["c", "r"], null, null, [["rc", ["RETRY_OK"], null, null, null, null, null, null, [2], "en"]]]);
-                    const j = JSON.stringify([["wrb.fr", null, inner]]);
-                    res.writeHead(200, { "Content-Type": "application/json" });
-                    res.end(`${j.length}\n${j}\n`);
-                    return;
-                }
-                res.writeHead(404); res.end("{}");
-            });
-        });
-        await new Promise((r) => authSrv.listen(0, "127.0.0.1", r));
-        const authBase = `http://127.0.0.1:${authSrv.address().port}`;
-        const cr3 = await app.inject({ method: "POST", url: "/api/channels/gemini/accounts", payload: { name: "GemRetry", proxyMode: "direct", credentials: { cookieHeader: rawCookie, endpoint: authBase, rotateUrl: `${authBase}/RotateCookies` } } });
-        const retryId = cr3.json().account.id;
-        await app.inject({ method: "POST", url: "/api/global-router/routes", payload: { unifiedModel: "gemini-retry", displayName: "Gemini Retry", enabled: true, targets: [{ channelId: "gemini", accountId: retryId, upstreamModel: "gemini-auto", priority: 1, enabled: true }] } });
-        const rr = await app.inject({ method: "POST", url: "/v1/chat/completions", payload: { model: "gemini-retry", messages: [{ role: "user", content: "hi" }], stream: false } });
-        assert.equal(rr.statusCode, 200, rr.body);
-        assert.equal(rr.json().choices[0].message.content, "RETRY_OK");
-        await new Promise((r) => authSrv.close(r));
-    } finally {
-        await app.close();
-        await new Promise((r) => mockSrv.close(r));
-        if (prevAllowLocal !== undefined) process.env.ALLOW_LOCAL_PROXY = prevAllowLocal;
-        else delete process.env.ALLOW_LOCAL_PROXY;
-    }
-
-    // 10. Billing, renewal, scheduler, importer, catalogs, disguise metadata & UI parity
-    assert.ok(CHANNEL_BILLING_PROFILES.gemini && /网页客户端/.test(CHANNEL_BILLING_PROFILES.gemini.note));
-    assert.equal(evaluateAccountRenewal({ channelId: "gemini", credentials: { cookieHeader: rawCookie } }).badge, "Cookie 会话");
-    assert.equal(evaluateAccountRenewal({ channelId: "gemini", credentials: {} }).status, "missing_material");
-    assert.equal(shouldProactivelyRefreshAccount("gemini", { credentials: { cookieHeader: rawCookie, lastRotateAt: Date.now() - 31 * 60_000, lastInitAt: Date.now() } }), true);
-    assert.equal(shouldProactivelyRefreshAccount("gemini", { credentials: { cookieHeader: rawCookie, lastRotateAt: Date.now() - 5 * 60_000, lastInitAt: Date.now() - 5 * 60_000 } }), false);
-    assert.equal(classifyLegacyAccountChannel({ provider: "gemini" }), "gemini");
-    assert.equal(classifyLegacyAccountChannel({ provider: "gemini-web" }), "gemini");
-    assert.equal(classifyLegacyAccountChannel({ endpoint: "https://gemini.google.com/app" }), "gemini");
-    assert.equal(classifyLegacyAccountChannel({ endpoint: "https://cloudcode-pa.googleapis.com/v1internal" }), null);
-    assert.equal(CLIENT_VERSION_DEFAULTS.geminiCli.version, "0.74.1");
-    assert.equal(NO_PROBE_CLIENT_KEYS.includes("gemini"), true);
-    assert.equal(isProbeSupportedClient("gemini"), false);
-    assert.equal(isProbeSupportedClient("geminiCli"), true);
-    assert.ok(BUILTIN_CLIENT_CATALOG.some((c) => c.key === "gemini" && c.channelId === "gemini" && c.autoProbe === false));
-    assert.match((await resolveArtifactUrl("gemini", "1.0.0")).skipped, /no public distribution URL/);
-
-    const mainJs = fsMod.readFileSync(new URL("../dist/web/assets/index-BFEKiyvp.js", import.meta.url), "utf8");
-    assert.ok(mainJs.includes('r.channelMeta.id==="gemini"?(E(),R("div",{key:790}'), "gemini web manual token form missing");
-    assert.ok(mainJs.includes("Gemini 网页 Cookie（需含 __Secure-1PSID"), "gemini web login form label missing");
-    assert.ok(mainJs.includes('r.channelMeta.id==="antigravity"?(E(),R("div",{key:788}'), "antigravity manual token form missing");
-    assert.ok(mainJs.includes("language:\"\""), "loginForm language field missing");
-    const accountsTab = fsMod.readFileSync(new URL("../web/src/components/AccountsTab.vue", import.meta.url), "utf8");
-    assert.ok(accountsTab.includes("channelMeta.id === 'gemini'") && accountsTab.includes("Gemini 网页 Cookie"));
-});
-
-test("92. v1.11.4: Gemini Web reference parity — SAPISIDHASH auth, subset RotateCookies + 429 backoff, XSRF self-heal, 99-slot request with mode/think header split & no-hang/tool slots, two-step upload + attachments + context file, Set-Cookie absorption, quota kind 6/Workspace 1007/extra quota/abuse, resync & cleanup & UI markup, 1061/1100/1155/inner[31] classification", async () => {
-    const http = await import("node:http");
-    const cryptoMod = await import("node:crypto");
-    const { createGeminiChannel } = await import("../dist/channels/gemini/index.js");
-    const {
-        buildGeminiWebSapisidHash,
-        geminiWebCookieSubset,
-        geminiWebCookieIdentity,
-        absorbGeminiWebSetCookies,
-        resolveGeminiWebThinkWire,
-        detectGeminiWebMime,
-        buildGeminiWebGenerateRequest,
-        buildGeminiWebModelHeader,
-        buildGeminiWebAttachmentRefs,
-        buildGeminiWebContextFilePrompt,
-        applyGeminiWebMode8Slots,
-        applyGeminiWebNoHangSlots,
-        parseGeminiWebUsageInfo,
-        parseGeminiWebTier,
-        parseGeminiWebRotateRetryAfterMs,
-        fetchGeminiWebUsageInfo,
-        fetchGeminiWebExtraQuota,
-        fetchGeminiWebAbuseStatus,
-        buildGeminiWebQuotaUpdate,
-        hasGeminiWebBardErrorCode,
-        extractGeminiWebUpstreamModel,
-        classifyGeminiWebError,
-        initGeminiWebSession,
-        ensureGeminiWebReady,
-        rotateGeminiWebCookies,
-        extractCookieValue,
-        GEMINI_WEB_TIER_WORKSPACE,
-        GEMINI_WEB_MAX_PROMPT_BYTES,
-    } = await import("../dist/channels/gemini-web-shared/core.js");
-    const { parseUpstreamStreamToCanonical } = await import("../dist/core/protocol/stream-translator.js");
-    const { AccountTransport } = await import("../dist/core/egress/account-transport.js");
-
-    // 1. Auth/cookie helpers
-    const cookie = "__Secure-1PSID=psid-1; __Secure-1PSIDTS=ts-1; SAPISID=sapisid-abc; SIDCC=scc; NID=nid";
-    const auth = buildGeminiWebSapisidHash(cookie, 1700000000000);
-    const expectHash = cryptoMod.createHash("sha1").update("1700000000 sapisid-abc https://gemini.google.com").digest("hex");
-    assert.equal(auth, `SAPISIDHASH 1700000000_${expectHash}`);
-    assert.equal(buildGeminiWebSapisidHash("NID=x"), "");
-    assert.equal(geminiWebCookieSubset(cookie, ["__Secure-1PSID", "__Secure-1PSIDTS"]), "__Secure-1PSID=psid-1; __Secure-1PSIDTS=ts-1");
-    assert.equal(geminiWebCookieIdentity(cookie), "sapisid-abc|psid-1");
-    // Set-Cookie absorption rotates non-identity cookies but rejects account swaps
-    const abs = absorbGeminiWebSetCookies(cookie, ["__Secure-1PSIDTS=ts-2; Path=/", "SIDCC=newcc; Path=/"]);
-    assert.ok(abs && abs.cookieHeader.includes("__Secure-1PSIDTS=ts-2") && abs.cookieHeader.includes("SIDCC=newcc"));
-    assert.equal(absorbGeminiWebSetCookies(cookie, ["__Secure-1PSID=other-psid; Path=/"]), null, "identity cookie swap must be rejected");
-    assert.equal(absorbGeminiWebSetCookies(cookie, ["__Secure-1PSIDTS=ts-1; Path=/"]), null, "no-op returns null");
-    assert.equal(resolveGeminiWebThinkWire({ reasoning_effort: "high" }), 2);
-    assert.equal(resolveGeminiWebThinkWire({ reasoning_effort: "medium" }), 4);
-    assert.equal(resolveGeminiWebThinkWire({ reasoning_effort: "none" }), 1);
-    assert.equal(resolveGeminiWebThinkWire({}, { modelId: "gemini-x-thinking" }), 2);
-    assert.equal(resolveGeminiWebThinkWire({ reasoning_effort: "low" }, { extendedThinking: true }), 1);
-    assert.equal(detectGeminiWebMime(Buffer.from([0x89, 0x50, 0x4e, 0x47, 1, 2, 3, 4])), "image/png");
-    assert.equal(detectGeminiWebMime(Buffer.from("%PDF-1.7")), "application/pdf");
-    assert.equal(detectGeminiWebMime(Buffer.from("plain"), "application/octet-stream"), "application/octet-stream");
-
-    // 2. Request builder: 99 slots, header mode/think/uuid split, no-hang matrix, anon mode, tools, attachments
-    const modelFlash = { modelId: "gemini-flash", upstreamId: "fbb127bbb056c959", modelNumber: 1, mode: 1, anonMode: 6, capacity: 1, capacityField: 12 };
-    const credsBase = { cookieHeader: cookie, at: "AT-1", bl: "boq_gemini-web-uiserver_20261007.01_p0", fsid: "-9", language: "en-US" };
-    const g1 = buildGeminiWebGenerateRequest(credsBase, { prompt: "hi", model: modelFlash, tier: 2, thinkWire: 1, uuid: "AAAA-1111", headerUuid: "BBBB-2222" });
-    assert.equal(g1.inner.length, 99);
-    assert.equal(g1.inner[79], 1);
-    assert.equal(g1.inner[80], 1);
-    assert.equal(g1.inner[49], 40, "paid signed-in mode 1 normal think gets no-hang slot 40");
-    assert.equal(g1.inner[96], 0);
-    assert.equal(g1.inner[6][0], 1);
-    assert.equal(g1.inner[55], null);
-    const h1 = JSON.parse(g1.headers["x-goog-ext-525001261-jspb"]);
-    assert.equal(h1[4], "fbb127bbb056c959");
-    assert.equal(h1[11], 1);
-    assert.equal(h1[14], 1);
-    assert.equal(h1[15], 1);
-    assert.equal(h1[16], "BBBB-2222", "header uuid is separate from inner[59]");
-    assert.equal(g1.inner[59], "AAAA-1111");
-    assert.equal(g1.headers["x-goog-ext-525005358-jspb"], '["AAAA-1111",1]');
-    assert.match(g1.headers.Authorization, /^SAPISIDHASH \d+_[0-9a-f]{40}$/);
-    assert.equal(g1.headers["X-Goog-AuthUser"], "0");
-    assert.equal(g1.headers.Referer, "https://gemini.google.com/app");
-    assert.equal(g1.headers["x-goog-ext-73010990-jspb"], "[0,0,0]");
-    // Free account: no 49; think=2 adds 96=1 and header slot 15=2 while no-hang is skipped
-    const g2 = buildGeminiWebGenerateRequest(credsBase, { prompt: "hi", model: modelFlash, tier: 1, thinkWire: 2, temporary: true });
-    assert.equal(g2.inner[49], null);
-    assert.equal(g2.inner[80], 2);
-    assert.equal(g2.inner[96], 1);
-    assert.equal(g2.inner[45], 1, "temporary chat on signed-in");
-    assert.equal(JSON.parse(g2.headers["x-goog-ext-525001261-jspb"])[15], 2);
-    // Workspace: mode 3 gets 49=0 instead of 40
-    const modelPro = { modelId: "gemini-pro", upstreamId: "e6fa609c3fa255c0", modelNumber: 3, mode: 3, capacity: 1, capacityField: 12 };
-    const g3 = buildGeminiWebGenerateRequest(credsBase, { prompt: "hi", model: modelPro, tier: GEMINI_WEB_TIER_WORKSPACE });
-    assert.equal(g3.inner[49], 0);
-    const g3b = buildGeminiWebGenerateRequest(credsBase, { prompt: "hi", model: modelPro, tier: 2 });
-    assert.equal(g3b.inner[49], 40);
-    // Mode 8 slot set
-    const inner8 = new Array(99).fill(null);
-    applyGeminiWebMode8Slots(inner8);
-    assert.equal(inner8[6][0], 1); assert.deepEqual(inner8[30], []); assert.equal(inner8[49], 40);
-    assert.equal(inner8[68], 2); assert.equal(inner8[83], 1); assert.equal(inner8[91], 1); assert.equal(inner8[96], 1); assert.equal(inner8[98], 1);
-    // Anonymous uses anon mode and never sends 45/49/tier slots
-    const gAnon = buildGeminiWebGenerateRequest({ at: "AT-GUEST", bl: "bl" }, { prompt: "hi", model: modelFlash, tier: 2, temporary: true });
-    assert.equal(gAnon.inner[79], 6);
-    assert.equal(gAnon.inner[49], null);
-    assert.equal(gAnon.inner[45], null);
-    assert.equal(gAnon.headers.Authorization, undefined);
-    // Media tool / aspect / attachment refs
-    const gTool = buildGeminiWebGenerateRequest(credsBase, { prompt: "draw", model: modelFlash, tool: 14, toolOption: 64 });
-    assert.equal(gTool.inner[49], 14);
-    assert.deepEqual(gTool.inner[55], [[64]]);
-    const gVid = buildGeminiWebGenerateRequest(credsBase, { prompt: "vid", model: modelFlash, tool: 2, videoAspect: 17 });
-    assert.deepEqual(gVid.inner[55], [[17]]);
-    const refs = buildGeminiWebAttachmentRefs([{ ref: "/contrib_service/ttl_1d/a", name: "a.png", kind: 1, mime: "image/png" }, { ref: "/x", name: "f.txt" }]);
-    assert.deepEqual(refs[0], [["/contrib_service/ttl_1d/a", 1, null, "image/png"], "a.png", null, null, null, null, null, null, [0]]);
-    assert.equal(refs[1][0][1], 3);
-    assert.equal(refs[1][0][3], "text/plain");
-    const gAtt = buildGeminiWebGenerateRequest(credsBase, { prompt: "see", model: modelFlash, reqFileData: refs });
-    assert.equal(gAtt.inner[0][3], refs);
-    // Context-file prompt
-    assert.ok(buildGeminiWebContextFilePrompt("hello").includes("message.txt"));
-    assert.ok(buildGeminiWebContextFilePrompt("hello").includes("hello"));
-    const huge = "x".repeat(20000);
-    assert.ok(buildGeminiWebContextFilePrompt(huge).includes("read it from there"));
-
-    // 3. Usage / quota parsing
-    const nowSec = Math.floor(Date.now() / 1000);
-    const usageBody = [2, [[100, 0.2, 1, [[nowSec + 3600]]], [50, 0.5, 2, [[nowSec + 86400]]], [15, 0, 6, null, null, [[nowSec + 86400]], 15]], false];
-    const parsedUsage = parseGeminiWebUsageInfo(usageBody).usage;
-    assert.equal(parsedUsage.tierLabel, "PRO");
-    assert.equal(parsedUsage.ai_credits_remaining, 15);
-    assert.equal(parsedUsage.overageCredits.kind, 6);
-    assert.equal(parsedUsage.buckets.length, 3);
-    const wrapRpc = (rpcid, body, extra = "") => {
-        const j = `[["wrb.fr","${rpcid}",${JSON.stringify(JSON.stringify(body))}]]`;
-        return `)]}'\n\n${j.length}\n${j}\n${extra}`;
-    };
-    assert.equal(parseGeminiWebTier(wrapRpc("jSf9Qc", usageBody)), 2);
-    const wsBody = `["er",null,null,null,[[["BardErrorInfo",[1007]]]]]`;
-    assert.equal(parseGeminiWebTier(wrapRpc("jSf9Qc", null, wsBody)), GEMINI_WEB_TIER_WORKSPACE);
-    assert.equal(parseGeminiWebRotateRetryAfterMs(`)]}'\n\n[["identity.hfcr",600],["di",12]]`), 600000);
-    assert.equal(parseGeminiWebRotateRetryAfterMs("garbage"), 600000);
-    const qu = buildGeminiWebQuotaUpdate(parsedUsage, {});
-    assert.ok(qu.packages.some((p) => /AI Credits/.test(p.name)));
-    assert.equal(qu.remain, 50);
-    const wsQu = buildGeminiWebQuotaUpdate({ workspace: true, tierLabel: "WORKSPACE" }, {});
-    assert.equal(wsQu.remainKnown, false);
-    assert.match(wsQu.planName, /WORKSPACE/);
-
-    // 4. Error classification & BardErrorInfo helpers
-    assert.equal(classifyGeminiWebError(200, { error_code: 1061 }), "fatal");
-    assert.equal(classifyGeminiWebError(403, { error_code: 1061 }), "fatal");
-    assert.equal(classifyGeminiWebError(200, "BardErrorInfo\\\",[1100]"), "content_blocked");
-    assert.equal(classifyGeminiWebError(200, "1155 empty response"), "transient");
-    assert.equal(classifyGeminiWebError(400, `[["er",null,null,400,[[{"48448350":["xsrf",1]}]]]]`), "token_expired");
-    assert.equal(hasGeminiWebBardErrorCode('x "BardErrorInfo\\",[1096] y "BardErrorInfo\\",[1061]', 1061), true);
-    assert.equal(hasGeminiWebBardErrorCode('x "BardErrorInfo\\",[1096]', 1061), false);
-    assert.equal(extractGeminiWebUpstreamModel('\\"fbb127bbb056c959\\",null,null,\\"4 Hydrogen\\",true'), "4 Hydrogen");
-
-    // 5. Stream translator: resync after rewrite, citations, code artifacts, UI markup, placeholders, failure reply, upstream model
-    async function* chunksOf(arr) { for (const x of arr) yield x; }
-    const mkInner = (text, extra = {}) => {
-        const c = ["rc_1", [text], null, null, null, null, null, null, [extra.indicator ?? 2], "en"];
-        while (c.length < 43) c.push(null);
-        c[37] = extra.thoughts ? [[extra.thoughts]] : null;
-        if (extra.model) c[42] = extra.model;
-        const inner = [null, ["c_1", "r_1"], null, null, [c]];
-        while (inner.length < 32) inner.push(null);
-        if (extra.fail) inner[31] = true;
-        return JSON.stringify(inner);
-    };
-    const mkFrame = (inner) => { const j = JSON.stringify([["wrb.fr", null, inner]]); return `${j.length}\n${j}\n`; };
-    const streamEv = async (chunks, opts) => { const out = []; for await (const ev of parseUpstreamStreamToCanonical("gemini-web", chunks, opts)) out.push(ev); return out; };
-    const textOf = (evs) => evs.filter((e) => e.type === "text").map((e) => e.text).join("");
-    // Rewrite resync (#135/#137): previously sent truncated text is replaced, remaining content still delivered
-    const rw1 = await streamEv(chunksOf([mkFrame(mkInner("第一步运行 `x. ", { indicator: 1 }))]));
-    assert.equal(textOf(rw1), "第一步运行 `x.");
-    const rw2 = await streamEv(chunksOf([mkFrame(mkInner("第一步运行 `x. ", { indicator: 1 })), mkFrame(mkInner("第一步运行 `x.` 然后看输出。", { indicator: 2 }))]));
-    assert.equal(textOf(rw2), "第一步运行 `x.` 然后看输出。");
-    // Citation stripping outside fences, kept inside code fences
-    const citeEv = await streamEv(chunksOf([mkFrame(mkInner("Hello [cite: 1] world [cite_start]ok[cite_end]\n```\nlet a=[cite: 2]\n```", { indicator: 2 }))]));
-    assert.equal(textOf(citeEv), "Hello  world ok\n```\nlet a=[cite: 2]\n```");
-    // Code artifacts stripped; artifact-only reply falls back to normal fence
-    const artEv = await streamEv(chunksOf([mkFrame(mkInner("before\n```python?code_reference&code_event_index=0\nprint(1)\n```\nafter", { indicator: 2 }))]));
-    assert.equal(textOf(artEv), "before\nafter");
-    const artOnly = await streamEv(chunksOf([mkFrame(mkInner("```python?code_reference&code_event_index=0\nprint(1)\n```", { indicator: 2 }))]));
-    assert.match(textOf(artOnly), /```python[\s\S]*print\(1\)/);
-    // Placeholders removed
-    const phEv = await streamEv(chunksOf([mkFrame(mkInner("A http://googleusercontent.com/image_generation_content/0_1\nB http://googleusercontent.com/action_card_content/2\nC", { indicator: 2 }))]));
-    assert.equal(textOf(phEv), "A B C");
-    // UI markup -> Markdown
-    const seqEv = await streamEv(chunksOf([mkFrame(mkInner('<Sequence>\n<Step title="One" subtitle="s1">\nBody A\n</Step>\n<Step title="Two">\nBody B\n</Step>\n</Sequence>', { indicator: 2 }))]));
-    assert.equal(textOf(seqEv), "**1. One** — s1\n\nBody A\n\n**2. Two**\n\nBody B");
-    const tplEv = await streamEv(chunksOf([mkFrame(mkInner('<TemplateWidget header_title="List" templateName="checklist">\n```json\n{"items":[{"label":"a","checked":true},{"label":"b","sublines":["x"]}]}\n```\n</TemplateWidget>', { indicator: 2 }))]));
-    assert.equal(textOf(tplEv), "**List**\n\n- [x] a\n- [ ] b — x");
-    const followEv = await streamEv(chunksOf([mkFrame(mkInner('Pick:\n<FollowUp label="More" query="more"/>\nNext', { indicator: 2 }))]));
-    assert.equal(textOf(followEv), "Pick:\nMore\nNext");
-    // Streaming UI tag held until closed: prefixes stay stable (no partial tag leakage before the next frame)
-    {
-        let releaseGate;
-        const gate = new Promise((r) => { releaseGate = r; });
-        async function* slowChunks() {
-            yield mkFrame(mkInner("Hi\n<Sequence>\n<Step title=\"A\">\nbody", { indicator: 1 }));
-            await gate;
-            yield mkFrame(mkInner("Hi\n<Sequence>\n<Step title=\"A\">\nbody\n</Step>\n</Sequence>", { indicator: 2 }));
-        }
-        const slowIt = parseUpstreamStreamToCanonical("gemini-web", slowChunks())[Symbol.asyncIterator]();
-        const firstEv = await slowIt.next();
-        assert.equal(firstEv.value.type, "text");
-        assert.equal(firstEv.value.text, "Hi", "open UI block must be held until its closing tag arrives");
-        const pendingNext = slowIt.next();
-        const raced = await Promise.race([pendingNext.then((v) => ({ v })), new Promise((r) => setTimeout(() => r("waiting"), 5))]);
-        assert.equal(raced, "waiting", "parser must wait for the closing frame while holding incomplete markup");
-        releaseGate();
-        const rest = [await pendingNext];
-        for (let nx = await slowIt.next(); !nx.done; nx = await slowIt.next()) rest.push(nx);
-        const slowText = [firstEv, ...rest].map((x) => x.value).filter((e) => e && e.type === "text").map((e) => e.text).join("");
-        assert.equal(slowText, "Hi\n**1. A**\n\nbody");
-    }
-    // Trailing unstable link trimmed while streaming, released on final
-    const linkEv = await streamEv(chunksOf([mkFrame(mkInner("See https://exa", { indicator: 1 })), mkFrame(mkInner("See https://example.com/x", { indicator: 2 }))]));
-    assert.equal(textOf(linkEv), "See https://example.com/x");
-    // Failure reply (inner[31]) surfaces as error before emitting text
-    const failEv = await streamEv(chunksOf([mkFrame(mkInner("I seem to be encountering an error", { fail: true }))]));
-    assert.ok(failEv.some((e) => e.type === "error" && e.statusCode === 503));
-    assert.equal(textOf(failEv), "");
-    // Upstream reported model detection
-    let reported = "";
-    await streamEv(chunksOf([mkFrame(mkInner("hi", { model: "4 Hydrogen" }))]), { onUpstreamModel: (m) => { reported = m; } });
-    assert.equal(reported, "4 Hydrogen");
-
-    // 6. Mock upstream E2E: subset rotation + headers, XSRF self-heal, upload flow, Set-Cookie absorption, tier/usage/extra/abuse
-    const calls = [];
-    let streamAttempt = 0;
-    let xsrf = "AT-1";
-    let uploadStage = 0;
-    const mockSrv = http.createServer((req, res) => {
-        const chunks = [];
-        req.on("data", (c) => chunks.push(c));
-        req.on("end", () => {
-            const raw = Buffer.concat(chunks).toString("utf8");
-            const u = new URL(req.url, "http://127.0.0.1");
-            calls.push({ path: u.pathname, method: req.method, headers: req.headers, raw, query: u.searchParams });
-            const json = (code, obj, extra = {}) => { res.writeHead(code, { "Content-Type": "application/json", ...extra }); res.end(JSON.stringify(obj)); };
-            if (u.pathname === "/app") {
-                res.writeHead(200, { "Content-Type": "text/html", "Set-Cookie": ["SIDCC=app-cc; Path=/"] });
-                res.end(`<html>"SNlM0e":"${xsrf}":"cfb2h":"boq_gemini-web-uiserver_20261007.01_p0" "FdrFJe":"-777" "TuX5cc":"en-US" "qKIAYe":"feeds/mock" "Ylro7b":"pctx-mock"</html>`);
-                return;
-            }
-            if (u.pathname === "/RotateCookies") {
-                assert.equal(req.headers.cookie.replace(/__Secure-1PSID=[^;]+/, "__Secure-1PSID=X").replace(/__Secure-1PSIDTS=[^;]+/, "__Secure-1PSIDTS=Y"), "__Secure-1PSID=X; __Secure-1PSIDTS=Y", "RotateCookies must send only PSID+PSIDTS subset");
-                assert.equal(req.headers.accept, "*/*");
-                assert.equal(req.headers["sec-fetch-mode"], "cors");
-                assert.equal(req.headers.origin, "https://accounts.google.com");
-                assert.equal(raw, '[000,"-0000000000000000000"]');
-                if (process.env.MOCK_ROTATE_429 === "1") {
-                    res.writeHead(429, { "Content-Type": "application/json" });
-                    res.end(`)]}'\n\n[["identity.hfcr",600],["di",12]]`);
-                    return;
-                }
-                json(200, {}, { "Set-Cookie": ["__Secure-1PSIDTS=ts-rotated; Path=/; Secure"] });
-                return;
-            }
-            if (u.pathname === "/upload-start") {
-                uploadStage = 1;
-                assert.match(req.headers["content-type"], /x-www-form-urlencoded/);
-                assert.equal(req.headers["x-goog-upload-command"], "start");
-                assert.equal(req.headers["x-goog-upload-protocol"], "resumable");
-                assert.equal(req.headers["push-id"], "feeds/mock");
-                assert.equal(req.headers["x-client-pctx"], "pctx-mock");
-                assert.match(raw, /^File name: /);
-                res.writeHead(200, { "x-goog-upload-url": `http://127.0.0.1:${mockSrv.address().port}/upload-finalize`, "Content-Type": "text/plain" });
-                res.end("");
-                return;
-            }
-            if (u.pathname === "/upload-finalize") {
-                assert.equal(req.headers["x-goog-upload-command"], "upload, finalize");
-                assert.equal(req.headers["x-goog-upload-offset"], "0");
-                res.writeHead(200, { "Content-Type": "text/plain" });
-                res.end("/contrib_service/ttl_1d/mock-ref");
-                return;
-            }
-            if (u.pathname.endsWith("/StreamGenerate")) {
-                streamAttempt++;
-                const form = new URLSearchParams(raw);
-                assert.match(req.headers.authorization || "", /^SAPISIDHASH \d+_[0-9a-f]{40}$/, "StreamGenerate must carry SAPISIDHASH");
-                assert.equal(req.headers["x-goog-authuser"], "0");
-                assert.equal(req.headers["user-agent"].includes("Mozilla/5.0"), true);
-                // XSRF self-heal: first attempt gets HTTP 400 xsrf, gateway refreshing credentials then retries with AT-2
-                if (streamAttempt === 1) {
-                    json(400, `[["er",null,null,400,[[{"48448350":["xsrf",1]}]]]]`);
-                    xsrf = "AT-2";
-                    return;
-                }
-                assert.equal(form.get("at"), "AT-2", "retry after XSRF heal must use refreshed token");
-                const inner = JSON.parse(JSON.parse(form.get("f.req"))[1]);
-                assert.equal(inner.length, 99);
-                const mh = JSON.parse(req.headers["x-goog-ext-525001261-jspb"]);
-                assert.equal(mh[14], inner[79]);
-                assert.equal(mh[15], inner[80]);
-                assert.equal(typeof mh[16], "string");
-                if (inner[0][3]) {
-                    assert.equal(Array.isArray(inner[0][3]), true);
-                    assert.equal(inner[0][3][0][0][0], "/contrib_service/ttl_1d/mock-ref");
-                    assert.equal(inner[0][3][0][0][1], 1);
-                }
-                const mk = (text, ind) => JSON.stringify([null, ["c_e2e", "r_e2e"], null, null, [["rc_e2e", [text], null, null, null, null, null, null, [ind], "en"]]]);
-                const fr = (s) => { const j = JSON.stringify([["wrb.fr", null, s]]); return `${j.length}\n${j}\n`; };
-                res.writeHead(200, { "Content-Type": "application/json", "Set-Cookie": ["__Secure-1PSIDTS=ts-from-stream; Path=/; Secure"] });
-                res.end(`)]}'\n\n${fr(mk("E2E_ATTACH_OK", 2))}`);
-                return;
-            }
-            if (u.pathname.endsWith("/batchexecute")) {
-                const form = new URLSearchParams(raw);
-                const fReq = JSON.parse(form.get("f.req"));
-                const rpcid = fReq[0][0][0];
-                const wrap = (id, bodyObj) => { const j = `[["wrb.fr","${id}",${JSON.stringify(JSON.stringify(bodyObj))}]]`; return `)]}'\n\n${j.length}\n${j}\n`; };
-                if (rpcid === "otAQ7b") {
-                    const body = [];
-                    body[14] = 1000;
-                    body[15] = [["fbb127bbb056c959", "Flash", "Fast", [], 1, null, null, null, null, 1, "Flash", "Gemini Flash", "Fast"]];
-                    body[16] = [9, 38]; body[17] = [2, 140];
-                    res.writeHead(200, { "Content-Type": "application/json" }); res.end(wrap("otAQ7b", body)); return;
-                }
-                if (rpcid === "jSf9Qc") {
-                    res.writeHead(200, { "Content-Type": "application/json" }); res.end(wrap("jSf9Qc", usageBody)); return;
-                }
-                if (rpcid === "aPya6c") {
-                    res.writeHead(200, { "Content-Type": "application/json" }); res.end(wrap("aPya6c", [false, 0.25, [nowSec + 3600]])); return;
-                }
-                if (rpcid === "GPRiHf") {
-                    res.writeHead(200, { "Content-Type": "application/json" }); res.end(wrap("GPRiHf", [[], [null, 2000000, null, [null, "signal-x"]]])); return;
-                }
-                res.writeHead(200, { "Content-Type": "application/json" }); res.end(wrap(rpcid, [])); return;
-            }
-            res.writeHead(404); res.end("{}");
-        });
-    });
-    await new Promise((r) => mockSrv.listen(0, "127.0.0.1", r));
-    const base = `http://127.0.0.1:${mockSrv.address().port}`;
-    const prevAllowLocal = process.env.ALLOW_LOCAL_PROXY;
-    process.env.ALLOW_LOCAL_PROXY = "true";
-    const app = await buildApp({ dbPath: ":memory:", disableScheduler: true });
-    try {
-        const tr = new AccountTransport({ resolveProxy: () => null });
-        const acc = { id: "p1", name: "P", proxyMode: "direct", credentials: { cookieHeader: "__Secure-1PSID=psid-e2e; __Secure-1PSIDTS=ts-e2e; SAPISID=sap-e2e; SIDCC=old", endpoint: base, rotateUrl: `${base}/RotateCookies`, uploadUrl: `${base}/upload`, language: "en-US" } };
-        // ensureGeminiWebReady: rotation uses subset + full headers, /app returns tokens+pctx, absorbs cookies
-        const ready = await ensureGeminiWebReady(tr, acc);
-        assert.equal(ready.at, "AT-1");
-        assert.equal(ready.pctx, "pctx-mock");
-        assert.equal(ready.pushId, "feeds/mock");
-        assert.equal(ready.bl, "boq_gemini-web-uiserver_20261007.01_p0");
-        assert.equal(extractCookieValue(ready.cookieHeader, "__Secure-1PSIDTS"), "ts-rotated");
-        assert.ok(ready.cookieHeader.includes("SIDCC=app-cc"));
-        assert.ok(ready.lastRotateAttemptAt > 0);
-        // XSRF error detection + validation
-        const appRes = await initGeminiWebSession(tr, acc, ready);
-        assert.equal(appRes.tokens.at, "AT-1");
-        // Extra quota / abuse / usage helpers
-        const credsFull = { ...acc.credentials, ...ready };
-        const usageFull = await fetchGeminiWebUsageInfo(tr, acc, credsFull);
-        assert.equal(usageFull.usage.ai_credits_remaining, 15);
-        const extra = await fetchGeminiWebExtraQuota(tr, acc, credsFull);
-        assert.equal(extra.extra.is_blocked, false);
-        assert.equal(extra.extra.usage_percentage, 25);
-        const abuse = await fetchGeminiWebAbuseStatus(tr, acc, credsFull);
-        assert.equal(abuse.abuse.is_clean, false);
-        assert.equal(abuse.abuse.status_code, 2);
-        assert.equal(abuse.abuse.signal, "signal-x");
-        // RotateCookies 429 backoff parsing via ensure (mock 429 path not enabled here; parse helper covered above)
-
-        // Gateway E2E: XSRF 400 self-heal -> refresh (RotateCookies + /app) -> retry; attachments via two-step upload; cookie absorption persisted
-        const pod = createGeminiChannel(tr);
-        const prep = await pod.prepareChatRequest({ id: "prep", credentials: credsFull }, {
-            model: "gemini-flash", upstreamModel: "gemini-flash", stream: true,
-            body: { messages: [{ role: "user", content: [{ type: "text", text: "look" }, { type: "image_url", image_url: { url: "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==" } }] }] },
-        });
-        assert.equal(prep.headers.Authorization.startsWith("SAPISIDHASH "), true);
-        assert.match(prep.disguiseReport, /attachments=1/);
-        const prepInner = JSON.parse(JSON.parse(new URLSearchParams(prep.body).get("f.req"))[1]);
-        assert.equal(prepInner[0][3][0][0][0], "/contrib_service/ttl_1d/mock-ref");
-
-        const cr = await app.inject({ method: "POST", url: "/api/channels/gemini/accounts", payload: { name: "Parity", proxyMode: "direct", credentials: { cookieHeader: "__Secure-1PSID=psid-e2e; __Secure-1PSIDTS=ts-e2e; SAPISID=sap-e2e; SIDCC=old", endpoint: base, rotateUrl: `${base}/RotateCookies`, uploadUrl: `${base}/upload` } } });
-        assert.equal(cr.statusCode, 200, cr.body);
-        const gemId = cr.json().account.id;
-        await app.inject({ method: "POST", url: "/api/global-router/routes", payload: { unifiedModel: "gemini-parity", displayName: "GP", enabled: true, targets: [{ channelId: "gemini", accountId: gemId, upstreamModel: "gemini-flash", priority: 1, enabled: true }] } });
-        await app.inject({ method: "PATCH", url: `/api/channels/gemini/accounts/${gemId}`, payload: { credentials: { lastInitAt: 0, lastRotateAt: 0 } } });
-        const r = await app.inject({ method: "POST", url: "/v1/chat/completions", payload: { model: "gemini-parity", messages: [{ role: "user", content: [{ type: "text", text: "look" }, { type: "image_url", image_url: { url: "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==" } }] }], stream: false } });
-        assert.equal(r.statusCode, 200, r.body);
-        assert.equal(r.json().choices[0].message.content, "E2E_ATTACH_OK");
-        assert.ok(calls.some((c) => c.path === "/upload-start"), "two-step upload start must be called");
-        assert.ok(calls.some((c) => c.path === "/upload-finalize"), "two-step upload finalize must be called");
-        assert.ok(streamAttempt >= 2, "XSRF 400 must self-heal and retry");
-        const exp = await app.inject({ method: "GET", url: `/api/channels/gemini/accounts/${gemId}/export-credential` });
-        assert.equal(extractCookieValue(exp.json().bundle.account.credentials.cookieHeader, "__Secure-1PSIDTS"), "ts-from-stream", "Set-Cookie absorption from StreamGenerate must persist to the account");
-
-        // Long prompt (>128KB) with signed-in cookie: converted to message.txt attachment + short instruction
-        const bigText = "A".repeat(GEMINI_WEB_MAX_PROMPT_BYTES + 2000);
-        const prepBig = await pod.prepareChatRequest({ id: "prep-big", credentials: credsFull }, {
-            model: "gemini-flash", upstreamModel: "gemini-flash", stream: true,
-            body: { messages: [{ role: "user", content: bigText }] },
-        });
-        const bigForm = new URLSearchParams(prepBig.body);
-        const bigInner = JSON.parse(JSON.parse(bigForm.get("f.req"))[1]);
-        assert.ok(typeof bigInner[0][0] === "string" && bigInner[0][0].length < 500, "long prompt must be replaced by a short instruction");
-        assert.equal(bigInner[0][3][0][1], "message.txt");
-        assert.equal(bigInner[0][3][0][0][1], 3);
-        assert.ok(Buffer.byteLength(bigForm.get("f.req"), "utf8") < 5000, "request body must shrink below the 130KB upstream limit");
-    } finally {
-        await app.close();
-        await new Promise((r) => mockSrv.close(r));
-        if (prevAllowLocal !== undefined) process.env.ALLOW_LOCAL_PROXY = prevAllowLocal;
-        else delete process.env.ALLOW_LOCAL_PROXY;
-    }
-});
-
-test('94. Monitor renders server settings, preserves edits across refresh and isolates role saves', async (t) => {
-    const { create_SettingsDisguiseWatchPanel } = await import('../dist/web/assets/cph-pro-views.js');
-    const doc = new EventTarget();
-    let mount, unmount;
-    const patch = [];
-    const runtime = {
-        vue: {
-            defineComponent: component => component,
-            ref: value => ({ value }),
-            computed: fn => ({ get value() { return fn(); } }),
-            createVNode: (tag, props, children) => ({ tag, props: props || {}, children }),
-            normalizeClass: value => value,
-            onMounted: cb => { mount = cb; },
-            onUnmounted: cb => { unmount = cb; },
-        },
-        async apiFetch(path, options) {
-            const watch = path.includes('disguise-watch');
-            const config = watch ? { intervalMin: 120, enabled: true } : { nodeName: 'saved' };
-            if (options?.method === 'PATCH') {
-                const changes = JSON.parse(options.body);
-                patch.push(changes);
-                Object.assign(config, changes);
-            }
-            return { config, state: {}, snapshot: { clients: {} } };
-        },
-    };
-    const prev = { document: globalThis.document, __CPH_RUNTIME__: globalThis.__CPH_RUNTIME__ };
-    t.after(() => {
-        unmount?.();
-        for (const [k, v] of Object.entries(prev)) {
-            if (v === undefined) delete globalThis[k];
-            else globalThis[k] = v;
-        }
-    });
-    globalThis.document = doc;
-    globalThis.__CPH_RUNTIME__ = runtime;
-    const render = create_SettingsDisguiseWatchPanel().setup({}, { emit() {} });
-    function nodes(v) {
-        if (Array.isArray(v)) return v.flatMap(nodes);
-        return v?.tag ? [v, ...nodes(v.children)] : [];
-    }
-    const find = (tag, predicate) => nodes(render()).find(v => v.tag === tag && predicate(v));
-    const click = label => find('button', v => v.children === label).props.onClick();
-    const tick = () => new Promise(resolve => setImmediate(resolve));
-    mount();
-    await tick();
-    const openEntry = label => find('button', v => v.props['aria-label'] === label).props.onClick();
-    openEntry('上游对接');
-    assert.ok(find('div', v => v.props['data-role'] === 'up'));
-    openEntry('下游推送');
-    assert.ok(find('div', v => v.props['data-role'] === 'down'));
-    openEntry('自动更新');
-    assert.deepEqual(patch, [], 'navigation must not enable roles or change scheduling');
-    click('巡检设置');
-    const interval = () => find('select', () => true).props;
-    assert.equal(interval().value, '120');
-    interval().onChange({ target: { value: '15' } });
-    doc.dispatchEvent(new Event('visibilitychange'));
-    await tick();
-    assert.equal(interval().value, '15');
-    await click('保存监控配置');
-    click('协议同步');
-    const node = () => find('input', v => v.props.placeholder?.includes('main-node')).props;
-    node().onInput({ target: { value: 'unsaved' } });
-    const roles = nodes(render()).filter(v => v.props.type === 'checkbox');
-    await roles[1].props.onChange({ target: { checked: true } });
-    assert.equal(node().value, 'unsaved');
-    assert.deepEqual(patch, [{ intervalMin: 15 }, { receiverEnabled: true }]);
-    click('放弃未保存修改');
-    assert.equal(node().value, 'saved');
 });
 
 test('97. Version health reports use aggregate samples, explicit opt-in, and no write tools', async () => {
@@ -15542,166 +9941,11 @@ test('101. Global router canonical keys and labels cover every channel (gemini w
     const app = await buildApp({ dbPath: ':memory:', disableScheduler: true });
     try {
         const j = (await app.inject({ method: 'GET', url: '/api/global-router/routes' })).json();
-        assert.equal(j.channelModels.gemini.find((m) => m.modelId === 'gemini-pro').canonicalKey, 'gemini-pro');
+        assert.ok(j.channelModels.codex.length > 0 && j.channelModels.codex.every((m) => typeof m.canonicalKey === 'string'));
         assert.ok(j.routes.every((x) => typeof x.canonicalKey === 'string'));
         const src = fsMod.readFileSync(new URL('../web/overlays/cph-router-pro.js', import.meta.url), 'utf8');
         assert.ok(src.includes('modelOptionLabel(m)') && !src.includes('}, m.upstreamId || m.modelId)))'), 'target dropdown must show readable labels');
     } finally { await app.close(); }
-});
-
-
-test('102. Account-dependent catalogs (Gemini Web) union every enabled account on model sync instead of the first account only', async () => {
-    const fsMod = await import('node:fs');
-    const syncSrc = fsMod.readFileSync(new URL('../dist/routes/admin-channels.js', import.meta.url), 'utf8');
-    assert.ok(syncSrc.includes('pod.meta.unionModelSync === true) && !requestedAccountId'), 'sync must honor unionModelSync');
-    const { CHANNEL_IDS } = await import('../dist/types/channel.js');
-    const { createChannelRegistry } = await import('../dist/channels/registry.js');
-    const registry = createChannelRegistry({});
-    assert.deepEqual(CHANNEL_IDS.filter((cid) => registry[cid].meta.unionModelSync === true), ['gemini']);
-    const app = await buildApp({ dbPath: ':memory:', disableScheduler: true });
-    try {
-        assert.equal((await app.inject({ method: 'GET', url: '/api/channels/gemini/models' })).json().models.length, 7);
-    } finally { await app.close(); }
-});
-
-
-test("103. Comprehensive Disguise Upgrade — 24-client probes, dynamic Kiro/Trae/Loomy/Kimi/ModelScope/OpenCode/AWS-Quick headers, ASAR/shared-core analyzer extraction, ProtocolWatch snapshot/durable-rollback linkage & AutoClaw 2.9+ 404 checkin fallback", async () => {
-    const fsMod = await import("node:fs");
-    const osMod = await import("node:os");
-    const pathMod = await import("node:path");
-    const { CLIENT_VERSION_DEFAULTS, setDynamicClientVersion, resetDynamicClientVersions, getDynamicClientVersion, getClientVersionSnapshot } = await import("../dist/core/disguise/version-sync.js");
-    const { runDisguiseAudit } = await import("../dist/core/disguise/disguise-audit.js");
-    const { extractArtifactSignals, collectExistingDisguise, detectExtractorTools } = await import("../dist/core/disguise/disguise-ai-analyzer.js");
-    const { ProtocolSyncManager } = await import("../dist/core/disguise/protocol-sync-manager.js");
-    const { ProtocolWatchManager } = await import("../dist/core/disguise/protocol-watch-manager.js");
-    const { buildKiroHeaders, getKiroIdeVersion } = await import("../dist/channels/kiro/index.js");
-    const { buildTraeSoloHeaders, buildTraeUgHeaders, getTraeIdeVersion } = await import("../dist/channels/trae/index.js");
-    const { buildLoomyClientHeader, buildLoomyDesktopUserAgent, getLoomyAppVersion } = await import("../dist/channels/loomy/index.js");
-    const { buildKimiWorkGatewayHeaders, buildKimiRefreshHeaders } = await import("../dist/channels/kimi-work/index.js");
-    const { getModelScopeSdkUa } = await import("../dist/channels/modelscope-shared/core.js");
-    const { openCodeV1ModelUserAgent } = await import("../dist/channels/opencode/index.js");
-    const { getQuickAppVersion } = await import("../dist/channels/aws-quick/oauth.js");
-    const { createAutoClawChannel } = await import("../dist/channels/autoclaw-shared/core.js");
-    const { createDatabase } = await import("../dist/db/index.js");
-
-    // 1. Full 29-client audit baseline is 0 FAIL / 0 WARN
-    resetDynamicClientVersions();
-    const hubRoot = pathMod.resolve(pathMod.dirname(new URL(import.meta.url).pathname), "..");
-    const audit = runDisguiseAudit({ hubDir: hubRoot, snapshot: getClientVersionSnapshot(), previousVersions: {} });
-    assert.equal(audit.versionRows.length, 29);
-    assert.equal(audit.summary.fail, 0, JSON.stringify(audit.findings));
-    assert.equal(audit.summary.warn, 0, JSON.stringify(audit.findings));
-
-    // 2. All newly wired dynamic channels reflect runtime upgrades immediately
-    try {
-        setDynamicClientVersion("kiro", "1.8.0");
-        assert.equal(getKiroIdeVersion(), "1.8.0");
-        assert.ok(buildKiroHeaders({ credentials: {} }, "tok")["User-Agent"].includes("KiroIDE-1.8.0-"));
-
-        setDynamicClientVersion("trae", "3.7.0");
-        assert.equal(getTraeIdeVersion(), "3.7.0");
-        assert.equal(buildTraeSoloHeaders({ accessToken: "t" }, false)["X-Ide-Version"], "3.7.0");
-        assert.equal(buildTraeSoloHeaders({ accessToken: "t" }, false)["User-Agent"], "Trae/3.7.0");
-        assert.ok(buildTraeUgHeaders("t")["User-Agent"].includes("Trae/3.7.0"));
-
-        setDynamicClientVersion("loomy", "2.1.0");
-        assert.equal(getLoomyAppVersion(), "2.1.0");
-        assert.equal(buildLoomyClientHeader(), "loomy-desktop/2.1.0");
-        assert.ok(buildLoomyDesktopUserAgent().includes("Loomy/2.1.0"));
-
-        setDynamicClientVersion("kimiCodeCli", "1.60.0");
-        setDynamicClientVersion("kimiWork", "3.3.0");
-        assert.equal(buildKimiWorkGatewayHeaders("d1", "n1")["User-Agent"], "kimi-code-cli/1.60.0");
-        assert.equal(buildKimiRefreshHeaders()["x-msh-version"], "3.3.0");
-        assert.ok(buildKimiRefreshHeaders()["User-Agent"].includes("kimi-desktop/3.3.0"));
-
-        setDynamicClientVersion("openaiJs", "7.90.0");
-        assert.equal(getModelScopeSdkUa(), "OpenAI/JS 7.90.0");
-
-        setDynamicClientVersion("aiSdkUtils", "5.1.0");
-        assert.ok(openCodeV1ModelUserAgent("openai-chat").includes("ai-sdk/provider-utils/5.1.0"));
-
-        setDynamicClientVersion("awsQuick", "1.3.0");
-        assert.equal(getQuickAppVersion(), "1.3.0");
-    } finally {
-        resetDynamicClientVersions();
-    }
-
-    // 3. Synthetic pure-JS ASAR extraction + shared-core existing disguise collection
-    const tmpDir = fsMod.mkdtempSync(pathMod.join(osMod.tmpdir(), "cph-asar-test-"));
-    try {
-        const jsPayload = Buffer.from("const headers = { 'User-Agent': 'WorkBuddy/5.14.0 CLI/2.190.0', 'X-Custom-Ver': '5.14.0' }; const url = 'https://copilot.tencent.com/v2/chat';", "utf8");
-        const headerObj = { files: { "main.js": { size: jsPayload.length, offset: "0" } } };
-        const jsonBuf = Buffer.from(JSON.stringify(headerObj), "utf8");
-        const alignedJsonLen = Math.ceil(jsonBuf.length / 4) * 4;
-        const pad = Buffer.alloc(alignedJsonLen - jsonBuf.length);
-        const headerSize = 8 + alignedJsonLen;
-        const pickle = Buffer.alloc(16);
-        pickle.writeUInt32LE(4, 0);
-        pickle.writeUInt32LE(headerSize, 4);
-        pickle.writeUInt32LE(headerSize - 4, 8);
-        pickle.writeUInt32LE(jsonBuf.length, 12);
-        const asarFile = pathMod.join(tmpDir, "app.asar");
-        fsMod.writeFileSync(asarFile, Buffer.concat([pickle, jsonBuf, pad, jsPayload]));
-
-        const sig = await extractArtifactSignals(asarFile, { key: "workbuddyCn", version: "5.14.0" });
-        assert.equal(sig.available, true);
-        assert.equal(sig.fileType, "asar");
-        assert.equal(sig.scannedFiles, 1);
-        assert.ok(sig.runtimeVersions.includes("CLI/2.190.0"));
-        assert.ok(sig.userAgents.some((u) => u.includes("WorkBuddy/5.14.0")));
-        assert.ok(sig.headers.some((h) => h.includes("X-Custom-Ver")));
-        assert.ok(sig.endpoints.some((e) => e.includes("copilot.tencent.com")));
-
-        const exQoder = collectExistingDisguise({ rootDir: hubRoot, key: "qoder" });
-        assert.ok(exQoder.sourceSnippets.length > 0, "qoder must collect snippets from qoder-shared");
-        const exAutoClaw = collectExistingDisguise({ rootDir: hubRoot, key: "autoclawCn" });
-        assert.ok(exAutoClaw.sourceSnippets.length > 0, "autoclawCn must collect snippets from autoclaw-shared");
-        const tools = detectExtractorTools();
-        assert.equal(typeof tools.unzip, "boolean");
-        assert.equal(typeof tools.sevenZip, "boolean");
-    } finally {
-        fsMod.rmSync(tmpDir, { recursive: true, force: true });
-    }
-
-    // 4. ProtocolWatch configPackage snapshot & durable rollback via onRollbackVersion
-    const db = createDatabase(":memory:");
-    try {
-        resetDynamicClientVersions();
-        const ps = new ProtocolSyncManager({ db });
-        const pw = new ProtocolWatchManager({
-            db,
-            onRollbackVersion: (k, v) => ps.upsertClientProtocol({ key: k, version: v, allowDowngrade: true }, { source: "protocol-watch-rollback" }),
-        });
-        pw.recordDeploySnapshot("pre-deploy:qoder");
-        ps.upsertClientProtocol({ key: "qoder", version: "1.9.9" }, { source: "disguise-deploy" });
-        pw.recordDeploySnapshot("post-deploy:qoder@1.9.9");
-        assert.equal(getDynamicClientVersion("qoder"), "1.9.9");
-        pw.performAction({ action: "rollback" });
-        assert.equal(getDynamicClientVersion("qoder"), CLIENT_VERSION_DEFAULTS.qoder.version);
-        // Verify rollback persisted in ProtocolSyncManager across fresh reload!
-        const ps2 = new ProtocolSyncManager({ db });
-        assert.equal(ps2.getStatus().clients.find((c) => c.key === "qoder").version, CLIENT_VERSION_DEFAULTS.qoder.version);
-    } finally {
-        resetDynamicClientVersions();
-        db.close();
-    }
-
-    // 5. AutoClaw 2.9+ checkin gracefully falls back on HTTP 404 from sunset autoclaw-task-complete
-    const seenUrls = [];
-    const mockAcTransport = {
-        async requestJson(_acc, req) {
-            seenUrls.push(req.url);
-            if (req.url.includes("autoclaw-task-complete")) return { status: 404, headers: {}, data: {}, rawText: "404 page not found" };
-            if (req.url.includes("/userapi/v1/user-info")) return { status: 200, headers: {}, data: { code: 0, data: {} }, rawText: "{}" };
-            if (req.url.includes("ledgers_std")) return { status: 200, headers: {}, data: { code: 0, data: { items: [] } }, rawText: "{}" };
-            return { status: 200, headers: {}, data: { code: 0, data: {} }, rawText: "{}" };
-        },
-    };
-    const acPod = createAutoClawChannel(mockAcTransport, "cn");
-    const chk = await acPod.executeActivity("checkin", { id: "ac-1", credentials: { accessToken: "jwt-1" }, fingerprint: {} });
-    assert.equal(chk.success, true, "AutoClaw 2.9+ 404 checkin must gracefully fall back to login-activity flow");
-    assert.ok(seenUrls.some((u) => u.includes("/userapi/v1/user-info")));
 });
 
 
@@ -16181,7 +10425,7 @@ test("106. Functional Disconnection Audit Fixes — live AccountTransport activi
 
 test("107. Full OpenAI/GPT multimodal & ecosystem compatibility: Responses image_generation/web_search, Chat/Gemini images+audio, multipart edits, streaming images, audio/embeddings/moderations/rerank/videos/files, custom-api auto protocol & Codex vision", async () => {
     const { parseOpenAiSseStream, parseOpenAiResponsesSseStream, parseGeminiSseStream } = await import("../dist/core/protocol/stream-translator.js");
-    const { openAiChatToGeminiBody } = await import("../dist/channels/opencode/index.js");
+    const { openAiChatToGeminiBody } = await import("../dist/core/protocol/canonical.js");
     const { CODEX_DEFAULT_MODELS } = await import("../dist/channels/codex/index.js");
     const { openAiChatToResponsesBody } = await import("../dist/channels/codex/body.js");
 
@@ -16580,133 +10824,6 @@ test("107. Full OpenAI/GPT multimodal & ecosystem compatibility: Responses image
     }
 });
 
-test("108. Magpie 11-Channel Reverse-Proxy Expansion (Muse Code, GitHub Copilot, MiniMax Code CN/Intl, MoBook, Meoo, BailuCode, OpenDesign, Cline, Factory, Nous)", async () => {
-    const fsMod = await import("node:fs");
-    const httpMod = await import("node:http");
-    const newChannels = [
-        "muse",
-        "github-copilot",
-        "minimax-code-cn",
-        "minimax-code-intl",
-        "mobook",
-        "meoo",
-        "bailucode",
-        "opendesign",
-        "cline",
-        "factory",
-        "nous",
-    ];
-
-    // 1. Web bundle brand badges, userCode UI, canonical prefixes & no key:791
-    const mainJs = fsMod.readFileSync(new URL("../dist/web/assets/index-BFEKiyvp.js", import.meta.url), "utf8");
-    const routerProJs = fsMod.readFileSync(new URL("../dist/web/assets/cph-router-pro.js", import.meta.url), "utf8");
-    for (const cid of newChannels) {
-        assert.ok(mainJs.includes(`${cid}:`) || mainJs.includes(`"${cid}":`), `main bundle missing brand badge for ${cid}`);
-        assert.ok(mainJs.includes(`${cid}\\/`), `main bundle missing canonical prefix for ${cid}`);
-        assert.ok(routerProJs.includes(`'${cid}/'`), `cph-router-pro missing canonical prefix for ${cid}`);
-    }
-    assert.ok(mainJs.includes("cph-ucode") && mainJs.includes("magpie-tok"), "main bundle missing device userCode box or magpie token form");
-    assert.ok(!mainJs.includes("key:791"), "duplicate dead token branch key:791 must not exist");
-
-    // 2. Live Fastify server + Mock Muse Responses SSE upstream
-    const prevAllowLocal = process.env.ALLOW_LOCAL_UPSTREAM;
-    process.env.ALLOW_LOCAL_UPSTREAM = "true";
-    const seenMuseHeaders = [];
-    const seenMuseBodies = [];
-    const mockSrv = httpMod.createServer((req, res) => {
-        const chunks = [];
-        req.on("data", (c) => chunks.push(c));
-        req.on("end", () => {
-            const raw = Buffer.concat(chunks).toString("utf8");
-            if (req.url === "/v1/responses") {
-                seenMuseHeaders.push(req.headers);
-                seenMuseBodies.push(JSON.parse(raw));
-                res.writeHead(200, { "Content-Type": "text/event-stream; charset=utf-8" });
-                res.write(`event: response.created\ndata: ${JSON.stringify({ type: "response.created", response: { id: "resp_muse_1", model: "muse-spark-1.3-contributor" } })}\n\n`);
-                res.write(`event: response.output_text.delta\ndata: ${JSON.stringify({ type: "response.output_text.delta", delta: "Hello from Meta Muse!" })}\n\n`);
-                res.write(`event: response.completed\ndata: ${JSON.stringify({ type: "response.completed", response: { id: "resp_muse_1", status: "completed", usage: { input_tokens: 12, output_tokens: 6 } } })}\n\n`);
-                res.end();
-                return;
-            }
-            if (req.url === "/muse-code/models") {
-                res.writeHead(200, { "Content-Type": "application/json" });
-                res.end(JSON.stringify({
-                    data: [
-                        { id: "muse-wonder-1.0", metadata: { "muse-code": { name: "Muse Wonder 1.0", modalities: { input: ["text", "image"], output: ["text"] }, limit: { context: 1007997, output: 128000 } } } },
-                    ],
-                }));
-                return;
-            }
-            res.writeHead(404);
-            res.end("not found");
-        });
-    });
-    await new Promise((r) => mockSrv.listen(0, "127.0.0.1", r));
-    const mockPort = mockSrv.address().port;
-    const app = await buildApp({ dbPath: ":memory:", disableScheduler: true });
-    try {
-        // Overview lists all 41 channels including all 11 Magpie pods + jimeng + muse-ai with loginModes & defaultModels
-        const ov = await app.inject({ method: "GET", url: "/api/global/overview" });
-        assert.equal(ov.statusCode, 200);
-        const chans = ov.json().channels;
-        assert.equal(chans.length, 41);
-        for (const cid of newChannels) {
-            const c = chans.find((x) => x.channelId === cid);
-            assert.ok(c, `overview missing channel ${cid}`);
-            const metaRes = await app.inject({ method: "GET", url: `/api/channels/${cid}` });
-            assert.equal(metaRes.statusCode, 200, `overview failed for ${cid}`);
-            const meta = metaRes.json().meta;
-            assert.ok(Array.isArray(meta.loginModes) && meta.loginModes.length >= 1, `${cid} missing loginModes`);
-            assert.ok(Array.isArray(meta.defaultModels) && meta.defaultModels.length >= 1, `${cid} missing defaultModels`);
-        }
-
-        // Create Muse account pointing at local mock upstream and send OpenAI Chat completion through /muse/v1/chat/completions
-        const addRes = await app.inject({
-            method: "POST",
-            url: "/api/channels/muse/accounts",
-            payload: {
-                name: "Muse-Mock",
-                proxyMode: "direct",
-                credentials: {
-                    apiKey: "LLM|555|testkey",
-                    baseUrl: `http://127.0.0.1:${mockPort}/v1`,
-                },
-            },
-        });
-        assert.equal(addRes.statusCode, 200, addRes.body);
-
-        const chatRes = await app.inject({
-            method: "POST",
-            url: "/muse/v1/chat/completions",
-            payload: {
-                model: "muse-spark-1.3-contributor",
-                stream: false,
-                messages: [{ role: "user", content: "hi muse" }],
-            },
-        });
-        assert.equal(chatRes.statusCode, 200, chatRes.body);
-        const cj = chatRes.json();
-        assert.equal(cj.choices?.[0]?.message?.content, "Hello from Meta Muse!");
-        assert.equal(seenMuseHeaders.length, 1);
-        assert.equal(seenMuseHeaders[0]["x-api-version"], "1.0.0");
-        assert.equal(seenMuseHeaders[0]["x-client-id"], "tbh:cli");
-        assert.equal(seenMuseHeaders[0]["x-tbh-contributor-mode"], "1");
-        assert.equal(seenMuseBodies[0].model, "muse-spark-1.3-contributor");
-        assert.ok(Array.isArray(seenMuseBodies[0].include) && seenMuseBodies[0].include.includes("reasoning.encrypted_content"));
-
-        // Model sync on Muse works against mock /muse-code/models
-        const syncRes = await app.inject({ method: "POST", url: "/api/channels/muse/models/sync", payload: {} });
-        assert.equal(syncRes.statusCode, 200, syncRes.body);
-        assert.ok(syncRes.json().syncedCount >= 1 || syncRes.json().models?.length >= 1);
-    } finally {
-        await app.close();
-        mockSrv.closeAllConnections?.();
-        await new Promise((r) => mockSrv.close(r));
-        if (prevAllowLocal !== undefined) process.env.ALLOW_LOCAL_UPSTREAM = prevAllowLocal;
-        else delete process.env.ALLOW_LOCAL_UPSTREAM;
-    }
-});
-
 test("109. Default-On Auto-Update & Disguise-Watch Policy, PhanthyWork 0.0.0 URL Fallback & Synced Official Baselines (v1.24.1)", async () => {
     const { DisguiseWatchManager } = await import("../dist/core/disguise/disguise-watch-manager.js");
     const { SystemUpdateManager } = await import("../dist/core/system/update-manager.js");
@@ -16756,14 +10873,15 @@ test("109. Default-On Auto-Update & Disguise-Watch Policy, PhanthyWork 0.0.0 URL
         db.close();
     }
 
-    // 2. Synced 2026-12-28 official client baselines & PhanthyWork paused-manifest 0.0.0 URL fallback
+    // 2. Synced official client baselines & PhanthyWork paused-manifest 0.0.0 URL fallback
     assert.equal(CLIENT_VERSION_DEFAULTS.codex.version, "0.180.0");
     assert.equal(CLIENT_VERSION_DEFAULTS.openaiJs.version, "7.82.1");
-    assert.equal(CLIENT_VERSION_DEFAULTS.qoder.version, "1.2.6");
-    assert.equal(CLIENT_VERSION_DEFAULTS.aiSdkUtils.version, "5.0.99");
+    assert.equal(CLIENT_VERSION_DEFAULTS.qoder.version, "1.2.9");
     assert.equal(CLIENT_VERSION_DEFAULTS.workbuddyIntl.version, "5.13.4");
-    assert.equal(CLIENT_VERSION_DEFAULTS.doubao.version, "3.51.4");
-    assert.equal(CLIENT_VERSION_DEFAULTS.phanthyWork.version, "2.56.3");
+    assert.equal(CLIENT_VERSION_DEFAULTS.doubao.version, "3.52.2");
+    assert.equal(CLIENT_VERSION_DEFAULTS.phanthyWork.version, "2.56.4");
+    assert.equal(CLIENT_VERSION_DEFAULTS.raccoon.version, "1.3.9");
+    assert.equal(CLIENT_VERSION_DEFAULTS.zcode.version, "4.2.4");
 
     resetDynamicClientVersions();
     try {
@@ -16775,12 +10893,12 @@ test("109. Default-On Auto-Update & Disguise-Watch Policy, PhanthyWork 0.0.0 URL
                 ok: true,
                 json: async () => ({
                     version: "0.0.0",
-                    url: "https://agi-phanthy-dev-1252788780.cos.ap-beijing.myqcloud.com/releases/work/windows-x64/PhanthyWork-2.56.4-windows-x64-resigned.exe",
+                    url: "https://agi-phanthy-dev-1252788780.cos.ap-beijing.myqcloud.com/releases/work/windows-x64/PhanthyWork-2.56.5-windows-x64-resigned.exe",
                 }),
             }),
         });
         assert.equal(res.results.phanthyWork.ok, true);
-        assert.equal(res.results.phanthyWork.discovered, "2.56.4");
+        assert.equal(res.results.phanthyWork.discovered, "2.56.5");
     } finally {
         resetDynamicClientVersions();
     }
@@ -16876,21 +10994,18 @@ test("111. Check-in & Activity Full-Day Fault Tolerance — Chinese Timeout/5xx 
     assert.ok(actJs.includes("全天容错策略"), "cph-activities-v2.js missing full-day fault-tolerance banner");
 });
 
-test("112. Protocol Hot-Patch Engine, 28-Client Probes, Extractor Grammar Filtering, Multi-Account Canary & Incident Self-Healing (v1.27.0)", async () => {
+test("112. Protocol Hot-Patch Engine, 14-Client Probes, Extractor Grammar Filtering, Multi-Account Canary & Incident Self-Healing (v1.27.0)", async () => {
     const fsMod = await import("node:fs");
     const { createDatabase } = await import("../dist/db/index.js");
     const { ProtocolSyncManager, applyRuntimeProtocolOverrides, getDynamicRuntimeVersion } = await import("../dist/core/disguise/protocol-sync-manager.js");
     const { ProtocolWatchManager, classifyFailure, classifyActivityFailure } = await import("../dist/core/disguise/protocol-watch-manager.js");
     const { CLIENT_VERSION_DEFAULTS, resetDynamicClientVersions } = await import("../dist/core/disguise/version-sync.js");
-    const { buildAutoClawDesktopUa } = await import("../dist/channels/autoclaw-shared/core.js");
     const { getWorkBuddyChatUa } = await import("../dist/channels/workbuddy-shared/disguise.js");
-    const { openCodeV1ModelUserAgent } = await import("../dist/channels/opencode/index.js");
-    const { buildCopilotClientHeaders } = await import("../dist/channels/github-copilot/index.js");
-    const { getOpenDesignUa } = await import("../dist/channels/opendesign/index.js");
+    const { getRaccoonDesktopUa } = await import("../dist/channels/raccoon/index.js");
     const { buildMuseHeaders, createMuseChannel } = await import("../dist/channels/muse/index.js");
 
-    assert.equal(Object.keys(CLIENT_VERSION_DEFAULTS).length, 29);
-    assert.ok(CLIENT_VERSION_DEFAULTS.githubCopilot && CLIENT_VERSION_DEFAULTS.cline && CLIENT_VERSION_DEFAULTS.factory && CLIENT_VERSION_DEFAULTS.opendesign && CLIENT_VERSION_DEFAULTS.muse);
+    assert.equal(Object.keys(CLIENT_VERSION_DEFAULTS).length, 14);
+    assert.ok(CLIENT_VERSION_DEFAULTS.workbuddyCn && CLIENT_VERSION_DEFAULTS.workbuddyIntl && CLIENT_VERSION_DEFAULTS.raccoon && CLIENT_VERSION_DEFAULTS.zcode && CLIENT_VERSION_DEFAULTS.muse);
 
     // 1. Full runtime protocol hot-patch: runtimeVersions + removeHeaders + pathRewrites + queryParams + bodyDefaults + atomic rollback
     const db = createDatabase(":memory:");
@@ -16903,50 +11018,44 @@ test("112. Protocol Hot-Patch Engine, 28-Client Probes, Extractor Grammar Filter
             getOverridesSnapshot: () => ps.getClientOverridesSnapshot(),
             onRollbackOverrides: (snap, k) => ps.restoreClientOverridesSnapshot(snap, k),
         });
-        pw.recordDeploySnapshot("pre-deploy:autoclawCn");
+        pw.recordDeploySnapshot("pre-deploy:raccoon");
         ps.upsertClientProtocol({
-            key: "autoclawCn",
-            version: "2.11.0",
+            key: "raccoon",
+            version: "1.4.0",
             headers: { "X-Client-Ver": "{{version}}", "X-Electron": "{{runtime.electron}}" },
             removeHeaders: ["X-Deprecated-Flag", "Authorization"],
             runtimeVersions: { chrome: "155.0.8000.10", electron: "46.1.0" },
-            pathRewrites: [{ from: "/v1/chat", to: "/v2/chat" }, { from: "https://evil.com/x", to: "/y" }],
+            pathRewrites: [{ from: "/api/web/llm/v2", to: "/api/web/llm/v3" }, { from: "https://evil.com/x", to: "/y" }],
             queryParams: { api_ver: "{{version}}", token: "blocked" },
             bodyDefaults: { client_ver: "{{version}}", messages: "blocked" },
         }, { source: "disguise-ai-upgrade" });
-        pw.recordDeploySnapshot("post-deploy:autoclawCn@2.11.0");
+        pw.recordDeploySnapshot("post-deploy:raccoon@1.4.0");
 
-        assert.equal(getDynamicRuntimeVersion("autoclawCn", "electron", ""), "46.1.0");
-        assert.ok(buildAutoClawDesktopUa("cn").includes("AutoClaw/2.11.0 Chrome/155.0.8000.10 Electron/46.1.0"));
+        assert.equal(getDynamicRuntimeVersion("raccoon", "electron", ""), "46.1.0");
+        assert.ok(Buffer.from(getRaccoonDesktopUa(), "latin1").toString("utf8").includes("商汤小浣熊/1.4.0 Chrome/155.0.8000.10 Electron/46.1.0"));
 
         const req = {
-            url: "https://autoglm-acceleration-api.zhipuai.cn/v1/chat/completions",
+            url: "https://xiaohuanxiong.com/api/web/llm/v2/chat/completions",
             headers: { Authorization: "Bearer secret", "X-Deprecated-Flag": "1" },
-            body: { model: "glm-5.3", messages: [{ role: "user", content: "hi" }] },
+            body: { model: "sn-glm-5-3", messages: [{ role: "user", content: "hi" }] },
         };
-        applyRuntimeProtocolOverrides("autoclaw-cn", req);
-        assert.equal(req.url, "https://autoglm-acceleration-api.zhipuai.cn/v2/chat/completions?api_ver=2.11.0");
-        assert.equal(req.headers["X-Client-Ver"], "2.11.0");
+        applyRuntimeProtocolOverrides("raccoon", req);
+        assert.equal(req.url, "https://xiaohuanxiong.com/api/web/llm/v3/chat/completions?api_ver=1.4.0");
+        assert.equal(req.headers["X-Client-Ver"], "1.4.0");
         assert.equal(req.headers["X-Electron"], "46.1.0");
         assert.equal(req.headers["X-Deprecated-Flag"], undefined);
         assert.equal(req.headers.Authorization, "Bearer secret", "forbidden auth header must never be removed");
-        assert.equal(req.body.client_ver, "2.11.0");
+        assert.equal(req.body.client_ver, "1.4.0");
         assert.ok(Array.isArray(req.body.messages), "forbidden messages field must never be overwritten");
 
         // Atomic rollback reverts runtimeVersions, pathRewrites, headers and version cleanly
-        assert.equal(pw.rollbackCanary("autoclawCn", "2.11.0").rolledBack, true);
-        assert.equal(getDynamicRuntimeVersion("autoclawCn", "electron", "44.7.0"), "44.7.0");
-        assert.ok(buildAutoClawDesktopUa("cn").includes("Electron/44.7.0"));
+        assert.equal(pw.rollbackCanary("raccoon", "1.4.0").rolledBack, true);
+        assert.equal(getDynamicRuntimeVersion("raccoon", "electron", "41.0.1"), "41.0.1");
+        assert.ok(Buffer.from(getRaccoonDesktopUa(), "latin1").toString("utf8").includes("Electron/41.0.1"));
 
-        // WorkBuddy / OpenCode / Copilot / OpenDesign dynamic runtimes & versions
+        // WorkBuddy dynamic runtimes & versions
         ps.upsertClientProtocol({ key: "workbuddyCn", version: "5.14.0", runtimeVersions: { cli: "2.200.0" } }, { source: "disguise-ai-upgrade" });
         assert.ok(getWorkBuddyChatUa("cn").includes("WorkBuddy/5.14.0 WorkBuddy/5.14.0 CLI/2.200.0"));
-        ps.upsertClientProtocol({ key: "opencode", version: "2.8.0", runtimeVersions: { bun: "1.5.0" } }, { source: "disguise-ai-upgrade" });
-        assert.ok(openCodeV1ModelUserAgent("openai-chat").includes("opencode/2.8.0") && openCodeV1ModelUserAgent("openai-chat").includes("runtime/bun/1.5.0"));
-        ps.upsertClientProtocol({ key: "githubCopilot", version: "0.49.0", runtimeVersions: { vscode: "1.145.0" } }, { source: "disguise-ai-upgrade" });
-        assert.equal(buildCopilotClientHeaders()["Editor-Version"], "vscode/1.145.0");
-        ps.upsertClientProtocol({ key: "opendesign", version: "0.2.0" }, { source: "disguise-deploy" });
-        assert.equal(getOpenDesignUa(), "opencode-opendesign-auth/0.2.0");
 
         // Meta Muse Code dynamic version + api_version hot-patch + standard executeActivity(activityId, account) contract
         ps.upsertClientProtocol({ key: "muse", version: "1.6.0", runtimeVersions: { api_version: "1.1.0" } }, { source: "disguise-ai-upgrade" });
@@ -17111,24 +11220,17 @@ test("113. Complete Image & Video Generation Pipeline — Google Veo LRO, /v1/vi
     assert.ok(proJs2.includes("OpenAI 生视频") && proJs2.includes("刷新视频状态"), "cph-pro-views.js missing custom-api media test support");
 });
 
-test("114. Built-in Image & Video Models Catalog — Jimeng 40th Pod, Doubao Seedream/Seedance block_type=2074, ModelScope AIGC Preservation & Media Studio Channel Strip (v1.29.0)", async () => {
+test("114. Built-in Image & Video Models Catalog — Doubao Seedream/Seedance block_type=2074, Muse Image, ModelScope AIGC Preservation & Media Studio Channel Strip (v1.29.0)", async () => {
     const fsMod = await import("node:fs");
-    const { JIMENG_DEFAULT_MODELS } = await import("../dist/channels/jimeng/index.js");
     const { DOUBAO_DEFAULT_MODELS } = await import("../dist/channels/doubao/index.js");
     const { DOUBAO_WORK_DEFAULT_MODELS } = await import("../dist/channels/doubao-work/index.js");
-    const { GEMINI_WEB_DEFAULT_MODELS } = await import("../dist/channels/gemini/index.js");
-    const { MOBOOK_DEFAULT_MODELS } = await import("../dist/channels/mobook/index.js");
     const { MUSE_DEFAULT_MODELS } = await import("../dist/channels/muse/index.js");
     const { createModelScopeChannel } = await import("../dist/channels/modelscope-shared/core.js");
 
-    assert.ok(JIMENG_DEFAULT_MODELS.some((m) => m.modelId === "jimeng-4.0" && m.capabilities.imageGeneration));
-    assert.ok(JIMENG_DEFAULT_MODELS.some((m) => m.modelId === "jimeng-video-3.0" && m.capabilities.videoGeneration));
     assert.ok(DOUBAO_DEFAULT_MODELS.some((m) => m.modelId === "doubao-seedream" && m.capabilities.imageGeneration));
     assert.ok(DOUBAO_DEFAULT_MODELS.some((m) => m.modelId === "doubao-seedance" && m.capabilities.videoGeneration));
     assert.ok(DOUBAO_WORK_DEFAULT_MODELS.some((m) => m.modelId === "doubao-work-seedream" && m.capabilities.imageGeneration));
     assert.ok(DOUBAO_WORK_DEFAULT_MODELS.some((m) => m.modelId === "doubao-work-seedance" && m.capabilities.videoGeneration));
-    assert.ok(GEMINI_WEB_DEFAULT_MODELS.some((m) => m.modelId === "imagen-3" && m.capabilities.imageGeneration));
-    assert.ok(MOBOOK_DEFAULT_MODELS.some((m) => m.modelId === "mobook-image" && m.capabilities.imageGeneration));
     assert.ok(MUSE_DEFAULT_MODELS.some((m) => m.modelId === "muse-image" && m.capabilities.imageGeneration && m.capabilities.imageEditing));
 
     // ModelScope syncModels retains curated AIGC catalog even when /v1/models omits them
@@ -17140,7 +11242,7 @@ test("114. Built-in Image & Video Models Catalog — Jimeng 40th Pod, Doubao See
     // Media Studio & Custom API presets UI parity
     const mediaJs = fsMod.readFileSync(new URL("../dist/web/assets/cph-media-studio.js", import.meta.url), "utf8");
     const proJs = fsMod.readFileSync(new URL("../dist/web/assets/cph-pro-views.js", import.meta.url), "utf8");
-    assert.ok(mediaJs.includes("MEDIA_CHANNEL_DEFS") && mediaJs.includes("即梦 AI") && mediaJs.includes("支持生图/生视频的渠道"), "cph-media-studio.js missing media channel readiness strip");
+    assert.ok(mediaJs.includes("MEDIA_CHANNEL_DEFS") && mediaJs.includes("Muse.ai") && mediaJs.includes("支持生图/生视频的渠道"), "cph-media-studio.js missing media channel readiness strip");
     assert.ok(proJs.includes("OpenAI 生图/Sora") && proJs.includes("火山方舟 Seedream/Seedance"), "cph-pro-views.js missing media provider presets");
 });
 
@@ -17426,4 +11528,101 @@ test("118. ZCode 4.2.4 Gift Claim Overhaul — Multi-Window Non-Lockout, sgp Tra
     const av2Js = fsMod.readFileSync(new URL("../dist/web/assets/cph-activities-v2.js", import.meta.url), "utf8");
     assert.ok(mainBundle.includes("startTracelessVerification") && mainBundle.includes("T006"), "index-BFEKiyvp.js missing Aliyun traceless & T006 terminal pass");
     assert.ok(av2Js.includes("ZCode 礼包直领与验证池") && av2Js.includes("solveZCodeCaptchaLoop") && av2Js.includes("claimZCodeDirect"), "cph-activities-v2.js missing ZCode gift direct-claim panel");
+});
+
+test("119. v1.34.0: 17-Channel Core Slim-Down, Muse/Muse.ai Usability Fixes, WorkBuddy/Raccoon Rolling Renewal & ZCode Activity Drift Guard", async () => {
+    const fsMod = await import("node:fs");
+    const { CHANNEL_IDS } = await import("../dist/types/channel.js");
+    const { CLIENT_VERSION_DEFAULTS } = await import("../dist/core/disguise/version-sync.js");
+    const { createMuseChannel } = await import("../dist/channels/muse/index.js");
+    const { createMuseAiChannel } = await import("../dist/channels/muse-ai/index.js");
+    const { createWorkBuddyIntlChannel } = await import("../dist/channels/workbuddy-intl/index.js");
+    const { createRaccoonChannel } = await import("../dist/channels/raccoon/index.js");
+    const { shouldProactivelyRefreshAccount } = await import("../dist/core/scheduler/channel-scheduler.js");
+    const { evaluateAccountRenewal } = await import("../dist/db/repos/account-repo.js");
+    const { verifyDeployedClient } = await import("../dist/core/disguise/canary-verifier.js");
+    const { createDatabase } = await import("../dist/db/index.js");
+
+    // 1. Exactly 17 active core channels & 14 live-probeable client disguises
+    assert.equal(CHANNEL_IDS.length, 17);
+    assert.equal(Object.keys(CLIENT_VERSION_DEFAULTS).length, 14);
+    for (const dead of ["autoclaw-cn", "codearts", "opencode", "loomy", "kiro", "bohrium", "jimeng", "github-copilot", "meoo", "gemini"]) {
+        assert.ok(!CHANNEL_IDS.includes(dead), `retired channel ${dead} must not be registered`);
+    }
+
+    // 2. Muse refreshCredentials wraps { credentials } and get_balance returns updatedCredentials
+    const musePod = createMuseChannel({
+        requestJson: async () => ({ status: 200, data: { api_key: "LLM|99|ok", subs_tier_name: "Pro", is_subs_active: true, subs_usage: { window: { used_percent: 10, window_duration_mins: 300 } } } }),
+    });
+    const mRef = await musePod.refreshCredentials({ id: "m1", credentials: { accessToken: "dca:tok" } });
+    assert.equal(mRef?.credentials?.apiKey, "LLM|99|ok");
+    const mBal = await musePod.executeActivity("get_balance", { id: "m1", credentials: { accessToken: "dca:tok" } });
+    assert.equal(mBal.success, true);
+    assert.equal(mBal.updatedCredentials?.apiKey, "LLM|99|ok");
+
+    // 3. Muse.ai refreshCredentials rotates hatch_sess Cookie and browser login uses https://muse.ai/ (not 401 /login)
+    const museAiPod = createMuseAiChannel({
+        requestJson: async () => ({
+            status: 200,
+            headers: { "set-cookie": ["hatch_sess=rotated_smoke; Path=/"] },
+            data: { status: "assigned", vm_id: "vm_smoke", vm_state: "RUNNING", endpoint_url: "wss://vm_smoke.metaaivm.com/" },
+        }),
+    });
+    const maRef = await museAiPod.refreshCredentials({ id: "ma1", credentials: { cookieHeader: "hatch_sess=old_smoke" } });
+    assert.ok(maRef?.credentials?.cookieHeader.includes("hatch_sess=rotated_smoke"));
+    const loginSrc = fsMod.readFileSync(new URL("../dist/core/auth/remote-login-manager.js", import.meta.url), "utf8");
+    assert.ok(!loginSrc.includes("${MUSE_AI_ORIGIN}/login"), "Muse.ai browser login must open https://muse.ai/ instead of 401 /login");
+
+    // 4. WorkBuddy & Raccoon rolling renewal + transient 502 retryable throw + honest expiringSoon badge
+    const now = Date.now();
+    assert.equal(shouldProactivelyRefreshAccount("workbuddy-intl", { credentials: { accessToken: "a", refreshToken: "r", expiresAt: now + 4 * 86400_000, refreshedAt: now - 3600_000 } }, now), true);
+    assert.equal(shouldProactivelyRefreshAccount("raccoon", { credentials: { accessToken: "a", refreshToken: "r", expiresAt: now + 6 * 86400_000, refreshedAt: now - 3600_000 } }, now), true);
+    const wbIntl = createWorkBuddyIntlChannel({ requestJson: async () => ({ status: 502, data: {}, rawText: "502" }) });
+    await assert.rejects(() => wbIntl.refreshCredentials({ id: "w1", credentials: { accessToken: "a", refreshToken: "r", uid: "u" } }), /502/);
+    const rcPod = createRaccoonChannel({ requestJson: async () => ({ status: 503, data: {}, rawText: "503" }) });
+    await assert.rejects(() => rcPod.refreshCredentials({ id: "r1", credentials: { accessToken: "a", refreshToken: "r" } }), /503/);
+    const ev = evaluateAccountRenewal({ channelId: "raccoon", credentials: { accessToken: "a", refreshToken: "r", expiresAt: now + 2 * 86400_000 } });
+    assert.equal(ev.expiringSoon, true);
+    assert.equal(ev.renewable, true);
+
+    // 5. Canary verifier catches previewActivities activity/gift endpoint regressions (404/400)
+    const canaryBad = await verifyDeployedClient({
+        key: "zcode",
+        version: CLIENT_VERSION_DEFAULTS.zcode.version,
+        registry: {
+            "zcode-cn": {
+                meta: { activities: [{ id: "get_balance", category: "quota" }] },
+                executeActivity: async () => ({ success: true, message: "balance ok" }),
+                previewActivities: async () => ({ ok: false, error: "HTTP 404 /api/v1/marketing/touch not found" }),
+            },
+            "zcode-intl": { meta: { activities: [] } },
+        },
+        accountRepo: { listByChannel: (cid) => (cid === "zcode-cn" ? [{ id: "z1", name: "Z1", enabled: true }] : []) },
+    });
+    assert.equal(canaryBad.status, "failed", "canary must fail when read-only previewActivities detects 404/400 endpoint drift");
+
+    // 6. Boot sanitizer prunes retired-channel targets from global_model_routes cleanly
+    const tmpDir = fsMod.mkdtempSync(path.join(os.tmpdir(), "cph-boot-prune-"));
+    const dbFile = path.join(tmpDir, "prune.db");
+    try {
+        const db = createDatabase(dbFile);
+        const nowMs = Date.now();
+        db.prepare(`INSERT INTO global_model_routes (id, unified_model, display_name, aliases_json, strategy, sticky_ttl_sec, queue_timeout_ms, enabled, targets_json, created_at, updated_at) VALUES (?, ?, ?, '[]', 'channel-then-expiry', 1800, 3000, 1, ?, ?, ?)`)
+            .run("r-prune-1", "test-prune-model", "Prune", JSON.stringify([
+                { channelId: "autoclaw-cn", upstreamModel: "old", priority: 1, enabled: true },
+                { channelId: "workbuddy-cn", upstreamModel: "deepseek-v4.1-flash", priority: 2, enabled: true },
+            ]), nowMs, nowMs);
+        db.close();
+        const app = await buildApp({ dbPath: dbFile, disableScheduler: true });
+        try {
+            const routes = (await app.inject({ method: "GET", url: "/api/global-router/routes" })).json().routes;
+            const pruned = routes.find((r) => r.unifiedModel === "test-prune-model");
+            assert.equal(pruned.targets.length, 1);
+            assert.equal(pruned.targets[0].channelId, "workbuddy-cn");
+        } finally {
+            await app.close();
+        }
+    } finally {
+        fsMod.rmSync(tmpDir, { recursive: true, force: true });
+    }
 });

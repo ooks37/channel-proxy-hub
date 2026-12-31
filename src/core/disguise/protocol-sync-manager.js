@@ -72,54 +72,32 @@ function pickHigherVersion(a, b) {
 export const BUILTIN_CLIENT_CATALOG = Object.freeze([
     { key: 'workbuddyCn', label: 'WorkBuddy 国内版', channelId: 'workbuddy-cn', version: CLIENT_VERSION_DEFAULTS.workbuddyCn.version, autoProbe: true },
     { key: 'workbuddyIntl', label: 'WorkBuddy 国际版', channelId: 'workbuddy-intl', version: CLIENT_VERSION_DEFAULTS.workbuddyIntl.version, autoProbe: true },
-    { key: 'autoclawCn', label: 'AutoClaw 国内版', channelId: 'autoclaw-cn', version: CLIENT_VERSION_DEFAULTS.autoclawCn.version, autoProbe: true },
-    { key: 'autoclawIntl', label: 'AutoClaw 国际版', channelId: 'autoclaw-intl', version: CLIENT_VERSION_DEFAULTS.autoclawIntl.version, autoProbe: true },
     { key: 'raccoon', label: 'Raccoon 商汤小浣熊', channelId: 'raccoon', version: CLIENT_VERSION_DEFAULTS.raccoon.version, autoProbe: true },
-    { key: 'codearts', label: 'CodeArts 华为云码道', channelId: 'codearts', version: CLIENT_VERSION_DEFAULTS.codearts.version, autoProbe: true },
-    { key: 'modelscopeSdk', label: 'ModelScope 魔搭 SDK', channelId: 'modelscope-cn', channelIds: ['modelscope-cn', 'modelscope-intl'], version: CLIENT_VERSION_DEFAULTS.modelscopeSdk.version, autoProbe: true },
+    { key: 'modelscopeSdk', label: 'ModelScope 魔搭 SDK', channelId: 'modelscope-cn', version: CLIENT_VERSION_DEFAULTS.modelscopeSdk.version, autoProbe: true },
     { key: 'qoder', label: 'Qoder CLI', channelId: 'qoder-cn', channelIds: ['qoder-cn', 'qoder-intl'], version: CLIENT_VERSION_DEFAULTS.qoder.version, autoProbe: true },
-    { key: 'opencode', label: 'OpenCode CLI', channelId: 'opencode', version: CLIENT_VERSION_DEFAULTS.opencode.version, autoProbe: true },
     { key: 'zcode', label: 'ZCode Desktop', channelId: 'zcode-cn', channelIds: ['zcode-cn', 'zcode-intl'], version: CLIENT_VERSION_DEFAULTS.zcode.version, autoProbe: true },
     { key: 'doubao', label: '豆包 / 豆包工作 PC', channelId: 'doubao', channelIds: ['doubao', 'doubao-work'], version: CLIENT_VERSION_DEFAULTS.doubao.version, autoProbe: true },
     { key: 'phanthyWork', label: 'PhanthyWork 桌面端', channelId: 'phanthy-work', version: CLIENT_VERSION_DEFAULTS.phanthyWork.version, autoProbe: true },
     { key: 'phanthyLauncher', label: 'Phanthy Code Launcher', channelId: 'phanthy-work', version: CLIENT_VERSION_DEFAULTS.phanthyLauncher.version, autoProbe: true },
     { key: 'chrome', label: 'Chrome Stable', channelId: '*', version: CLIENT_VERSION_DEFAULTS.chrome.version, autoProbe: true },
-    // Extended built-in clients so every channel in channel-proxy-hub can be managed & synced
     { key: 'trae', label: 'Trae 国际 IDE', channelId: 'trae', version: CLIENT_VERSION_DEFAULTS.trae.version, autoProbe: true },
-    { key: 'loomy', label: '讯飞 Loomy 桌面端', channelId: 'loomy', version: CLIENT_VERSION_DEFAULTS.loomy.version, autoProbe: true },
-    { key: 'officeace', label: '果办 OfficeAce', channelId: 'officeace', version: '1.0.0', autoProbe: false },
-    { key: 'stepcode', label: '阶跃星辰 StepCode', channelId: 'stepcode', version: '1.0.1', autoProbe: false },
-    { key: 'kimiWork', label: 'Kimi Work 桌面端', channelId: 'kimi-work', version: '3.2.20', autoProbe: false },
-    { key: 'kimiCodeCli', label: 'Kimi Code CLI', channelId: 'kimi-work', version: CLIENT_VERSION_DEFAULTS.kimiCodeCli.version, autoProbe: true },
-    { key: 'kiro', label: 'AWS Kiro IDE', channelId: 'kiro', version: CLIENT_VERSION_DEFAULTS.kiro.version, autoProbe: true },
     { key: 'awsQuick', label: 'Amazon Quick Suite', channelId: 'aws-quick', version: '1.2.4660', autoProbe: false },
-    { key: 'bohrium', label: 'Bohrium 玻尔·科学空间', channelId: 'bohrium', version: '1.0.0', autoProbe: false },
-    { key: 'openaiJs', label: 'OpenAI JS SDK (ModelScope)', channelId: 'modelscope-cn', channelIds: ['modelscope-cn', 'modelscope-intl'], version: CLIENT_VERSION_DEFAULTS.openaiJs.version, autoProbe: true },
-    { key: 'aiSdkUtils', label: 'AI SDK Provider Utils (OpenCode)', channelId: 'opencode', version: CLIENT_VERSION_DEFAULTS.aiSdkUtils.version, autoProbe: true },
+    { key: 'openaiJs', label: 'OpenAI JS SDK (ModelScope)', channelId: 'modelscope-cn', version: CLIENT_VERSION_DEFAULTS.openaiJs.version, autoProbe: true },
     { key: 'codex', label: 'OpenAI Codex CLI', channelId: 'codex', version: CLIENT_VERSION_DEFAULTS.codex.version, autoProbe: true },
-    { key: 'gemini', label: 'Gemini Web (gemini.google.com)', channelId: 'gemini', version: CLIENT_VERSION_DEFAULTS.gemini.version, autoProbe: false },
-    { key: 'geminiCli', label: 'Gemini CLI (CloudCode reference)', channelId: 'antigravity', version: CLIENT_VERSION_DEFAULTS.geminiCli.version, autoProbe: true },
-    { key: 'antigravity', label: 'Antigravity CLI (agy)', channelId: 'antigravity', version: CLIENT_VERSION_DEFAULTS.antigravity.version, autoProbe: false },
-    { key: 'modelscopeIntl', label: 'ModelScope 国际版', channelId: 'modelscope-intl', version: CLIENT_VERSION_DEFAULTS.modelscopeSdk.version, autoProbe: false },
     { key: 'qoderIntl', label: 'Qoder 国际版', channelId: 'qoder-intl', version: CLIENT_VERSION_DEFAULTS.qoder.version, autoProbe: false },
     { key: 'zcodeIntl', label: 'ZCode 国际版', channelId: 'zcode-intl', version: CLIENT_VERSION_DEFAULTS.zcode.version, autoProbe: false },
     { key: 'muse', label: 'Meta Muse Code', channelId: 'muse', version: CLIENT_VERSION_DEFAULTS.muse.version, autoProbe: true },
-    { key: 'githubCopilot', label: 'GitHub Copilot Chat', channelId: 'github-copilot', version: CLIENT_VERSION_DEFAULTS.githubCopilot.version, autoProbe: true },
-    { key: 'minimaxCodeCn', label: 'MiniMax Code 国内版', channelId: 'minimax-code-cn', version: '1.0.0', autoProbe: false },
-    { key: 'minimaxCodeIntl', label: 'MiniMax Code 国际版', channelId: 'minimax-code-intl', version: '1.0.0', autoProbe: false },
-    { key: 'mobook', label: '书灵墨宝 MoBook', channelId: 'mobook', version: '1.0.0', autoProbe: false },
-    { key: 'meoo', label: '秒悟 Meoo', channelId: 'meoo', version: '1.0.0', autoProbe: false },
-    { key: 'bailucode', label: '白鹿 BAILU', channelId: 'bailucode', version: '1.0.0', autoProbe: false },
-    { key: 'opendesign', label: 'Open Design CLI', channelId: 'opendesign', version: CLIENT_VERSION_DEFAULTS.opendesign.version, autoProbe: true },
-    { key: 'cline', label: 'Cline', channelId: 'cline', version: CLIENT_VERSION_DEFAULTS.cline.version, autoProbe: true },
-    { key: 'factory', label: 'Factory Droid CLI', channelId: 'factory', version: CLIENT_VERSION_DEFAULTS.factory.version, autoProbe: true },
-    { key: 'nous', label: 'Nous Portal', channelId: 'nous', version: '1.0.0', autoProbe: false },
-    { key: 'jimeng', label: '即梦 AI (生图/生视频)', channelId: 'jimeng', version: '5.8.0', autoProbe: false },
     { key: 'museAi', label: 'Muse.ai (生图/生视频/对话)', channelId: 'muse-ai', version: '2.0.0', autoProbe: false },
 ]);
 
-// Work is a channel of the same desktop client, not a second release. Never widen a legacy channel-only override.
-const retiredClient = key => key === 'doubaoWork' || key === 'doubao-work';
+const RETIRED_CLIENT_KEYS = new Set([
+    'doubaoWork', 'doubao-work',
+    'autoclawCn', 'autoclawIntl', 'codearts', 'opencode', 'loomy', 'officeace', 'stepcode',
+    'kimiWork', 'kimiCodeCli', 'kiro', 'bohrium', 'aiSdkUtils', 'gemini', 'geminiCli',
+    'antigravity', 'modelscopeIntl', 'githubCopilot', 'minimaxCodeCn', 'minimaxCodeIntl',
+    'mobook', 'meoo', 'bailucode', 'opendesign', 'cline', 'factory', 'nous', 'jimeng',
+]);
+const retiredClient = key => RETIRED_CLIENT_KEYS.has(key);
 const BUILTIN_BY_KEY = new Map(BUILTIN_CLIENT_CATALOG.map((c) => [c.key, c]));
 
 const FORBIDDEN_QUERY_PARAMS = new Set([

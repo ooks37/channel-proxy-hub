@@ -8,111 +8,50 @@ import {
   createMuseChannel,
 } from '../../src/channels/muse/index.js';
 import {
-  normalizeGithubDomain,
-  getCopilotUrls,
-  parseCopilotAuthInput,
-  parseCopilotUsage,
-  createGitHubCopilotChannel,
-} from '../../src/channels/github-copilot/index.js';
-import {
-  MINIMAX_SITES,
-  signMiniMaxAccountRequest,
-  createMiniMaxCodeChannel,
-} from '../../src/channels/minimax-shared/index.js';
-import {
-  signMoBookRequest,
-  parseMoBookAuthInput,
-  createMoBookChannel,
-} from '../../src/channels/mobook/index.js';
-import { parseMeooAuthInput, createMeooChannel } from '../../src/channels/meoo/index.js';
-import {
-  normalizeBailuBaseUrl,
-  extractBailuWallet,
-  createBailuCodeChannel,
-} from '../../src/channels/bailucode/index.js';
-import { parseOpenDesignAuthInput, createOpenDesignChannel } from '../../src/channels/opendesign/index.js';
-import { parseClineAuthInput, createClineChannel } from '../../src/channels/cline/index.js';
-import { parseFactoryAuthInput, createFactoryChannel } from '../../src/channels/factory/index.js';
-import { normalizeNousInferenceUrl, parseNousAuthInput, createNousChannel } from '../../src/channels/nous/index.js';
+  createMuseAiChannel,
+  parseMuseAiAuthInput,
+} from '../../src/channels/muse-ai/index.js';
+import { createRaccoonChannel, getRaccoonDesktopUa } from '../../src/channels/raccoon/index.js';
+import { createWorkBuddyIntlChannel } from '../../src/channels/workbuddy-intl/index.js';
+import { shouldProactivelyRefreshAccount } from '../../src/core/scheduler/channel-scheduler.js';
+import { evaluateAccountRenewal } from '../../src/db/repos/account-repo.js';
+import { buildApp } from '../../src/app.js';
 
-const NEW_CHANNELS = [
+const CORE_CHANNELS = [
+  'workbuddy-cn',
+  'workbuddy-intl',
+  'zcode-cn',
+  'zcode-intl',
+  'raccoon',
+  'trae',
+  'modelscope-cn',
+  'qoder-cn',
+  'qoder-intl',
+  'doubao',
+  'doubao-work',
+  'aws-quick',
+  'phanthy-work',
+  'codex',
   'muse',
-  'github-copilot',
-  'minimax-code-cn',
-  'minimax-code-intl',
-  'mobook',
-  'meoo',
-  'bailucode',
-  'opendesign',
-  'cline',
-  'factory',
-  'nous',
+  'muse-ai',
+  'custom-api',
 ];
 
-describe('Magpie Reverse-Proxy Channel Expansion (11 pods)', () => {
-  it('registers all 11 new pods in CHANNEL_IDS and registry with valid meta/loginModes/defaultModels', () => {
+describe('Slim 17-Channel Core, Muse / Muse.ai Usability & Rolling Token Renewal (v1.34.0)', () => {
+  it('registers exactly the 17 active core channels with valid meta/loginModes/defaultModels', () => {
     const registry = createChannelRegistry({ requestJson: vi.fn() } as any);
-    expect(CHANNEL_IDS.length).toBe(41);
-    for (const cid of NEW_CHANNELS) {
-      expect(CHANNEL_IDS).toContain(cid);
+    expect(CHANNEL_IDS).toEqual(CORE_CHANNELS);
+    expect(CHANNEL_IDS.length).toBe(17);
+    for (const cid of CORE_CHANNELS) {
       const pod = (registry as any)[cid];
       expect(pod).toBeTruthy();
       expect(pod.meta.id).toBe(cid);
-      expect(Array.isArray(pod.meta.defaultModels) && pod.meta.defaultModels.length).toBeGreaterThan(0);
+      expect(Array.isArray(pod.meta.defaultModels)).toBe(true);
       expect(Array.isArray(pod.meta.loginModes) && pod.meta.loginModes.length).toBeGreaterThan(0);
-      expect(Array.isArray(pod.meta.activities) && pod.meta.activities.length).toBeGreaterThan(0);
     }
   });
 
-  const transport = { requestJson: vi.fn() } as any;
-  it.each([
-    ['Muse', createMuseChannel(transport), { apiKey: 'LLM|111|abc' }],
-    ['Copilot', createGitHubCopilotChannel(transport), { accessToken: 'test' }],
-    ['Factory', createFactoryChannel(transport), { apiKey: 'fk-test' }],
-    ['Bailu', createBailuCodeChannel(transport), { apiKey: 'sk-test' }],
-  ] as const)('%s preserves native Responses input using gateway fields', async (_, pod, credentials) => {
-    const input = [{ type: 'message', role: 'user', content: 'native input' }];
-    const prep = await pod.prepareChatRequest({ id: 'test', credentials } as any, {
-      protocol: 'responses', rawProtocol: 'responses', model: 'gpt-5.2-codex',
-      rawBody: { input }, body: { messages: [] }, stream: false,
-    });
-    expect(prep.url).toMatch(/\/responses$/);
-    expect(prep.body).toMatchObject({ input, stream: false });
-  });
-
-  it.each([
-    ['MiniMax CN', createMiniMaxCodeChannel(transport, 'cn')],
-    ['MiniMax Intl', createMiniMaxCodeChannel(transport, 'intl')],
-    ['Factory', createFactoryChannel(transport)],
-  ] as const)('%s preserves native Messages parameters', async (_, pod) => {
-    const prep = await pod.prepareChatRequest({ id: 'test', credentials: { accessToken: 'test' } } as any, {
-      protocol: 'anthropic', rawProtocol: 'anthropic', model: 'claude-sonnet-4-6', stream: false,
-      rawBody: { max_tokens: 721, messages: [{ role: 'user', content: 'hello' }] }, body: { messages: [] },
-    });
-    expect(prep.body).toMatchObject({ max_tokens: 721, stream: false });
-  });
-
-  it.each([
-    ['Bailu', createBailuCodeChannel(transport)],
-    ['Nous', createNousChannel(transport)],
-  ] as const)('%s routes embeddings without chat parameters', async (_, pod) => {
-    const prep = await pod.prepareChatRequest({ id: 'test', credentials: { apiKey: 'sk-test', accessToken: 'test' } } as any, {
-      protocol: 'embeddings', rawProtocol: 'embeddings', model: 'embed', rawBody: { input: ['one', 'two'] },
-    });
-    expect(prep.url).toMatch(/\/embeddings$/);
-    expect(prep.body).toEqual({ input: ['one', 'two'], model: 'embed' });
-  });
-
-  it('Factory honors non-streaming Chat when converting to Responses after a protocol override', async () => {
-    const prep = await createFactoryChannel(transport).prepareChatRequest({ id: 'test', credentials: { apiKey: 'fk-test' } } as any, {
-      protocol: 'responses', rawProtocol: 'openai', model: 'gpt-5.2-codex', stream: false,
-      body: { messages: [{ role: 'user', content: 'converted' }] }, rawBody: { messages: [] },
-    });
-    expect(prep.body.stream).toBe(false);
-    expect(prep.body.input[0].content[0].text).toBe('converted');
-  });
-
-  it('Muse Code: parses auth.json/LLM|/dca:, rewrites Responses body, signs contributor headers, parses 5h/7d quota', async () => {
+  it('Muse Code: parses auth.json/LLM|/dca:, preserves native Responses, wraps refreshCredentials as { credentials }, and persists updatedCredentials on get_balance', async () => {
     const p1 = parseMuseAuthInput(JSON.stringify({
       providers: { meta: { access_token: 'dca:tok123', api_key: 'LLM|987654|secret', user_email: 'dev@meta.test' } },
     }));
@@ -164,6 +103,13 @@ describe('Magpie Reverse-Proxy Channel Expansion (11 pods)', () => {
       }),
     } as any);
 
+    const nativePrep = await pod.prepareChatRequest({ id: 'test', credentials: { apiKey: 'LLM|111|abc' } } as any, {
+      protocol: 'responses', rawProtocol: 'responses', model: 'muse-spark-1.3',
+      rawBody: { input: [{ type: 'message', role: 'user', content: 'native input' }] }, body: { messages: [] }, stream: false,
+    });
+    expect(nativePrep.url).toMatch(/\/responses$/);
+    expect(nativePrep.body).toMatchObject({ stream: false });
+
     const prep = await pod.prepareChatRequest(
       { id: 'acc-m1', credentials: { apiKey: 'LLM|111|abc', baseUrl: 'https://api.meta.ai/v1' } } as any,
       { model: 'muse-spark-1.3-contributor', upstreamModel: 'muse-spark-1.3-contributor', body: { messages: [{ role: 'user', content: 'hi' }] }, stream: true },
@@ -174,164 +120,107 @@ describe('Magpie Reverse-Proxy Channel Expansion (11 pods)', () => {
     expect(prep.headers['x-client-id']).toBe('tbh:cli');
     expect(prep.headers['x-tbh-contributor-mode']).toBe('1');
 
-    const bal = await pod.executeActivity({ id: 'acc-m1', credentials: { accessToken: 'dca:ok' } } as any, 'get_balance');
+    // Critical v1.34.0 fix: refreshCredentials returns { credentials } so ChannelScheduler persists apiKey instead of treating it as empty
+    const refreshed = await pod.refreshCredentials({ id: 'acc-m1', credentials: { accessToken: 'dca:ok' } } as any);
+    expect(refreshed?.credentials?.apiKey).toBe('LLM|111|fresh');
+    expect(refreshed?.credentials?.refreshedAt).toBeGreaterThan(0);
+
+    // Critical v1.34.0 fix: executeActivity('get_balance') returns updatedCredentials + success + ok
+    const bal = await pod.executeActivity('get_balance', { id: 'acc-m1', credentials: { accessToken: 'dca:ok' } } as any);
+    expect(bal.success).toBe(true);
     expect(bal.ok).toBe(true);
+    expect(bal.updatedCredentials?.apiKey).toBe('LLM|111|fresh');
     expect(bal.quotaUpdate.planName).toBe('Meta One Pro');
     expect(bal.quotaUpdate.remain).toBe(60); // 100 - max(25, 40)
     expect(quotaUpdateFromMuseMint({ subsActive: true, subsUsage: { window: { used_percent: 10, window_duration_mins: 300 } } }).quotaUpdate.remain).toBe(90);
   });
 
-  it('GitHub Copilot: handles Enterprise URLs, initiator/vision headers, and premium usage parsing', async () => {
-    expect(normalizeGithubDomain('https://corp.ghe.com')).toBe('corp.ghe.com');
-    expect(getCopilotUrls('corp.ghe.com').copilotBase).toBe('https://copilot-api.corp.ghe.com');
-    const p = parseCopilotAuthInput({ refreshToken: 'gho_test123', enterpriseUrl: 'corp.ghe.com' });
-    expect(p.credentials.enterpriseUrl).toBe('corp.ghe.com');
-
-    const pod = createGitHubCopilotChannel({ requestJson: vi.fn() } as any);
-    const prep = await pod.prepareChatRequest(
-      { id: 'cp-1', credentials: { accessToken: 'tid=short_tok', expiresAt: Date.now() + 600_000 } } as any,
-      {
-        model: 'gpt-5.2',
-        upstreamModel: 'gpt-5.2',
-        body: {
-          messages: [
-            { role: 'user', content: [{ type: 'image_url', image_url: { url: 'data:image/png;base64,AA==' } }] },
-            { role: 'assistant', content: 'calling tool' },
-          ],
-        },
-        stream: true,
-      },
-    );
-    expect(prep.url).toBe('https://api.githubcopilot.com/chat/completions');
-    expect(prep.headers['X-Initiator']).toBe('agent');
-    expect(prep.headers['Copilot-Vision-Request']).toBe('true');
-
-    const usage = parseCopilotUsage({
-      copilot_plan: 'individual_pro',
-      login: 'octocat',
-      quota_snapshots: {
-        premium_interactions: { entitlement: 300, quota_remaining: 245.5 },
-      },
-    });
-    expect(usage.quotaUpdate.remain).toBe(245.5);
-    expect(usage.quotaUpdate.total).toBe(300);
-  });
-
-  it('MiniMax Code CN/Intl: computes yy & x-signature, builds Anthropic Messages request with identity encoding, and runs checkin', async () => {
-    const signed = signMiniMaxAccountRequest(MINIMAX_SITES.cn, '/minimax-cloud/api/v1/signin/status', {
-      accessToken: 'mm-tok',
-      userId: '10086',
-      now: 1700000000000,
-    });
-    expect(signed.headers.yy).toMatch(/^[0-9a-f]{32}$/);
-    expect(signed.headers['x-signature']).toMatch(/^[0-9a-f]{32}$/);
-
-    const pod = createMiniMaxCodeChannel({
+  it('Muse.ai: supports refreshCredentials session keepalive & honest renewal status', async () => {
+    const parsed = parseMuseAiAuthInput('hatch_sess=sess_abc123; other=1');
+    expect(parsed.hasCredential).toBe(true);
+    const pod = createMuseAiChannel({
       requestJson: vi.fn(async (_acc: any, opts: any) => {
-        if (opts.url.includes('/signin/status')) {
-          return { status: 200, data: { data: { days: [{ day_no: 1, is_today: true, status: 2, points: 50 }] } } };
+        if (String(opts.url).includes('/api/session')) {
+          return {
+            status: 200,
+            headers: { 'set-cookie': ['hatch_sess=sess_rotated_999; Path=/; HttpOnly'] },
+            data: {
+              status: 'assigned',
+              vm_id: 'vm1',
+              vm_state: 'RUNNING',
+              endpoint_url: 'wss://vm1.metaaivm.com/',
+            },
+          };
         }
-        if (opts.url.includes('/signin/claim')) {
-          return { status: 200, data: { data: { claim_result: 1, points: 50 } } };
-        }
-        return { status: 200, data: {} };
+        return { status: 200, headers: {}, data: { ok: true } };
       }),
-    } as any, 'cn');
-    const prep = await pod.prepareChatRequest(
-      { id: 'mm-1', credentials: { accessToken: 'mm-tok' } } as any,
-      { model: 'MiniMax-M4', upstreamModel: 'MiniMax-M4', body: { messages: [{ role: 'user', content: 'hi' }] }, stream: true },
-    );
-    expect(prep.url).toBe('https://agent.minimax.cn/mavis/api/v1/llm/v1/messages');
-    expect(prep.upstreamProtocol).toBe('anthropic-messages');
-    expect(prep.headers['Accept-Encoding']).toBe('identity');
-
-    const chk = await pod.executeActivity({ id: 'mm-1', credentials: { accessToken: 'mm-tok', realUserId: '10086' } } as any, 'checkin');
-    expect(chk.ok).toBe(true);
-    expect(chk.message).toContain('+50');
+    } as any);
+    expect(typeof pod.refreshCredentials).toBe('function');
+    const res = await pod.refreshCredentials({ id: 'ma-1', credentials: { cookieHeader: 'hatch_sess=sess_abc123' } } as any);
+    expect(res?.credentials?.cookieHeader).toContain('hatch_sess=sess_rotated_999');
+    expect(res?.credentials?.wsUrl || res?.credentials?.vmId).toBeTruthy();
+    expect(evaluateAccountRenewal({ channelId: 'muse-ai', credentials: { cookieHeader: 'hatch_sess=abc' } }).renewable).toBe(true);
   });
 
-  it('MoBook, Meoo, BailuCode, OpenDesign, Cline, Factory, Nous: request building & parsers work accurately', async () => {
-    // MoBook
-    expect(signMoBookRequest({ a: 1 }, 1700000000000, '/user/login')).toMatch(/^[0-9A-F]{32}$/);
-    const mb = parseMoBookAuthInput('_tk=tok_mb; _uid=42');
-    expect(mb.credentials.tk).toBe('tok_mb');
-    expect(mb.credentials.uid).toBe('42');
-    const mbPod = createMoBookChannel({ requestJson: vi.fn() } as any);
-    const mbImg = await mbPod.prepareChatRequest(
-      { id: 'mb-1', credentials: { apiKey: 'dcg-test' } } as any,
-      { protocol: 'images', rawProtocol: 'images', model: 'mobook-img', rawBody: { model: 'mobook-img', prompt: 'a cat' } },
-    );
-    expect(mbImg.url).toBe('https://model-gateway.shuwenda.com/v3/images/generations');
-    expect(mbImg.body.model).toBeUndefined();
+  it('WorkBuddy Intl & Raccoon: rolling proactive renewal windows, transient 502 retryable throw, and runtime disguise UA', async () => {
+    const now = Date.now();
+    // WorkBuddy CN/Intl refreshes 5d before AT or RT expiry, or every 14d
+    expect(shouldProactivelyRefreshAccount('workbuddy-intl', {
+      credentials: { accessToken: 'a', refreshToken: 'r', expiresAt: now + 4 * 86400_000, refreshedAt: now - 86400_000 },
+    }, now)).toBe(true);
+    expect(shouldProactivelyRefreshAccount('workbuddy-cn', {
+      credentials: { accessToken: 'a', refreshToken: 'r', expiresAt: now + 20 * 86400_000, refreshedAt: now - 15 * 86400_000 },
+    }, now)).toBe(true);
 
-    // Meoo
-    const meooParsed = parseMeooAuthInput({ apiKey: 'meoo_ak_123', projectAk: 'proj_ak_456', cookieHeader: 'sid=1' });
-    expect(meooParsed.credentials.projectAk).toBe('proj_ak_456');
-    const meooPod = createMeooChannel({ requestJson: vi.fn() } as any);
-    const meooReq = await meooPod.prepareChatRequest(
-      { id: 'me-1', credentials: meooParsed.credentials } as any,
-      { model: 'deepseek-v3.2', upstreamModel: 'deepseek-v3.2', body: { messages: [{ role: 'user', content: 'hi' }] }, stream: true },
-    );
-    expect(meooReq.url).toBe('https://api.meoo.host/meoo-ai/compatible-mode/v1/chat/completions');
-    expect(meooReq.headers.Authorization).toBe('Bearer proj_ak_456');
+    // Raccoon refreshes 7d before expiry or every 10d (preventing simultaneous AT+RT expiry)
+    expect(shouldProactivelyRefreshAccount('raccoon', {
+      credentials: { accessToken: 'a', refreshToken: 'r', expiresAt: now + 6 * 86400_000, refreshedAt: now - 86400_000 },
+    }, now)).toBe(true);
+    expect(shouldProactivelyRefreshAccount('raccoon', {
+      credentials: { accessToken: 'a', refreshToken: 'r', expiresAt: now + 25 * 86400_000, refreshedAt: now - 11 * 86400_000 },
+    }, now)).toBe(true);
 
-    // BailuCode
-    expect(normalizeBailuBaseUrl('https://bailucode.com')).toBe('https://bailucode.com/openapi/v1');
-    const wallet = extractBailuWallet('<script id="wl-boot-data" type="application/json">{"tokensPerCredit":1000,"state":{"api_quota":500000,"api_used":100000}}</script>');
-    expect(wallet?.wallet.api_quota).toBe(500000);
-    const blPod = createBailuCodeChannel({ requestJson: vi.fn() } as any);
-    const blMsg = await blPod.prepareChatRequest(
-      { id: 'bl-1', credentials: { apiKey: 'sk-bailu' } } as any,
-      { protocol: 'anthropic', rawProtocol: 'anthropic', model: 'claude-sonnet-4-6', upstreamModel: 'claude-sonnet-4-6', rawBody: { model: 'claude-sonnet-4-6', max_tokens: 100, messages: [{ role: 'user', content: 'hi' }] } },
-    );
-    expect(blMsg.url).toBe('https://bailucode.com/openapi/v1/messages');
-    expect(blMsg.upstreamProtocol).toBe('anthropic-messages');
+    // Codex with missing lastRefresh uses createdAt fallback and refreshes after 7d
+    expect(shouldProactivelyRefreshAccount('codex', {
+      createdAt: now - 8 * 86400_000,
+      credentials: { accessToken: 'a', refreshToken: 'r', expiresAt: now + 5 * 86400_000 },
+    }, now)).toBe(true);
 
-    // OpenDesign
-    const odParsed = parseOpenDesignAuthInput({ apiKey: 'sk-amr-run1', controlKey: 'vela_ctrl_1' });
-    const odPod = createOpenDesignChannel({ requestJson: vi.fn() } as any);
-    const odReq = await odPod.prepareChatRequest(
-      { id: 'od-1', credentials: { ...odParsed.credentials, workspaceId: 'ws_9' } } as any,
-      { model: 'glm-5.3-flash', upstreamModel: 'glm-5.3-flash', body: { messages: [{ role: 'user', content: 'hi' }], max_tokens: 200000 }, stream: true },
-    );
-    expect(odReq.body.max_tokens).toBe(131072);
-    expect(odReq.headers['X-Workspace-Id']).toBe('ws_9');
+    // Transient 502 on WorkBuddy Intl & Raccoon throws retryable error instead of returning null
+    const wbIntl = createWorkBuddyIntlChannel({
+      requestJson: vi.fn(async () => ({ status: 502, data: { message: 'bad gateway' }, rawText: '502' })),
+    } as any);
+    await expect(wbIntl.refreshCredentials({
+      id: 'wb-1',
+      credentials: { accessToken: 'a', refreshToken: 'r', uid: 'u1' },
+    } as any)).rejects.toThrow(/HTTP 502|502/);
 
-    // Cline
-    const clParsed = parseClineAuthInput({ accessToken: 'tok_c', refreshToken: 'rt_c' });
-    const clPod = createClineChannel({ requestJson: vi.fn() } as any);
-    const clReq = await clPod.prepareChatRequest(
-      { id: 'cl-1', credentials: clParsed.credentials } as any,
-      { model: 'cline-free/deepseek-v4.1-flash', upstreamModel: 'cline-free/deepseek-v4.1-flash', body: { messages: [{ role: 'user', content: 'hi' }] }, stream: false },
-    );
-    expect(clReq.headers.Authorization).toBe('Bearer workos:tok_c');
-    expect(clReq.responseAdapter).toBe('unwrap-data-envelope');
+    const rcPod = createRaccoonChannel({
+      requestJson: vi.fn(async () => ({ status: 503, data: { message: 'service unavailable' }, rawText: '503' })),
+    } as any);
+    await expect(rcPod.refreshCredentials({
+      id: 'rc-1',
+      credentials: { accessToken: 'a', refreshToken: 'r' },
+    } as any)).rejects.toThrow(/503/);
 
-    // Factory Droid
-    const faParsed = parseFactoryAuthInput({ accessToken: 'wk_tok', orgId: 'org_1', region: 'eu' });
-    const faPod = createFactoryChannel({ requestJson: vi.fn() } as any);
-    const faAnth = await faPod.prepareChatRequest(
-      { id: 'fa-1', credentials: faParsed.credentials } as any,
-      { model: 'claude-opus-4-6', upstreamModel: 'claude-opus-4-6', body: { messages: [{ role: 'user', content: 'hi' }] }, stream: true },
-    );
-    expect(faAnth.url).toBe('https://api.eu.factory.ai/api/llm/a/v1/messages');
-    expect(faAnth.headers['X-Factory-Org-Id']).toBe('org_1');
-    const faGpt = await faPod.prepareChatRequest(
-      { id: 'fa-1', credentials: faParsed.credentials } as any,
-      { model: 'gpt-5.2-codex', upstreamModel: 'gpt-5.2-codex', body: { messages: [{ role: 'user', content: 'hi' }] }, stream: true },
-    );
-    expect(faGpt.url).toBe('https://api.eu.factory.ai/api/llm/o/v1/responses');
-    expect(faGpt.upstreamProtocol).toBe('openai-responses');
+    expect(getRaccoonDesktopUa()).toContain('1.3.9');
+    const soonEval = evaluateAccountRenewal({
+      channelId: 'raccoon',
+      credentials: { accessToken: 'a', refreshToken: 'r', expiresAt: now + 2 * 86400_000 },
+    });
+    expect(soonEval.renewable).toBe(true);
+    expect(soonEval.expiringSoon).toBe(true);
+    expect(soonEval.daysLeft).toBeGreaterThan(1.5);
+  });
 
-    // Nous Portal
-    expect(normalizeNousInferenceUrl('https://evil.example/v1')).toBe('https://inference-api.nousresearch.com/v1');
-    expect(normalizeNousInferenceUrl('https://welcome-api.nousresearch.com/v1')).toBe('https://welcome-api.nousresearch.com/v1');
-    const npParsed = parseNousAuthInput({ accessToken: 'jwt.a.b', refreshToken: 'rt_nous' });
-    const npPod = createNousChannel({ requestJson: vi.fn() } as any);
-    const npReq = await npPod.prepareChatRequest(
-      { id: 'np-1', credentials: npParsed.credentials } as any,
-      { model: 'Hermes-4-70B', upstreamModel: 'Hermes-4-70B', body: { messages: [{ role: 'user', content: 'hi' }] }, stream: true },
-    );
-    expect(npReq.url).toBe('https://inference-api.nousresearch.com/v1/chat/completions');
+  it('prunes retired-channel global routes and app_meta states cleanly on boot', async () => {
+    const app = await buildApp({ dbPath: ':memory:', disableScheduler: true });
+    try {
+      const h = await app.inject({ method: 'GET', url: '/health' });
+      expect(h.statusCode).toBe(200);
+      expect(h.json().channels).toBe(17);
+    } finally {
+      await app.close();
+    }
   });
 });

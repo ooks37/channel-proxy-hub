@@ -5,8 +5,6 @@ import { registerAdminChannelActivityRoutes } from './admin-channel-activities.j
 import { registerAdminChannelReportsLogRoutes } from './admin-channel-reports-logs.js';
 import fs from 'node:fs';
 import path from 'node:path';
-import { OPENCODE_DEFAULT_BASE_URL, OPENCODE_ENGINE_DEFAULT_BASE_URL, isOpenCodeEngineAccount, assertValidOpenCodeApiKey, normalizeOpenCodeBaseUrl, assertValidOpenCodeEngineKey, normalizeOpenCodeEngineBaseUrl } from '../channels/opencode/index.js';
-import { readOpenCodeProxyPoolState, mutateOpenCodeProxyPool, probeOpenCodeProxyExits } from '../channels/opencode/proxy-pool.js';
 import { classifyActivity, isValidWindowBoundaryInput } from '../core/scheduler/activity-catalog.js';
 import { isNonFatalActivityMessage } from '../core/scheduler/channel-scheduler.js';
 import crypto from 'node:crypto';
@@ -18,52 +16,19 @@ import { zcodeCaptchaPool } from '../channels/zcode-shared/captcha-pool.js';
 import { redactProxyUrl, buildAgentForProxyUrl } from '../core/egress/proxy-agent-factory.js';
 import { normalizeFlexibleProxyLine } from '../db/repos/proxy-repo.js';
 import { tcpPingHost } from '../core/egress/account-transport.js';
-import { parseCodeArtsSessionInput } from '../channels/codearts/index.js';
-import { parseLoomySessionInput } from '../channels/loomy/index.js';
-import { parseOfficeAceSessionInput } from '../channels/officeace/index.js';
 import { parseDoubaoSessionInput } from '../channels/doubao-shared/index.js';
-import { parseStepCodeSessionInput } from '../channels/stepcode/index.js';
-import { parseKimiWorkSessionInput } from '../channels/kimi-work/index.js';
-import { parseKiroCredentialsInput } from '../channels/kiro/index.js';
 import { parseCodexAuthInput } from '../channels/codex/index.js';
-import { parseCloudCodeAuthInput } from '../channels/cloudcode-shared/core.js';
-import { parseGeminiWebSessionInput } from '../channels/gemini-web-shared/core.js';
 import { parseAwsQuickCredentialsInput } from '../channels/aws-quick/index.js';
 import { parsePhanthyWorkSessionInput } from '../channels/phanthy-work/index.js';
-import { parseBohriumSessionInput } from '../channels/bohrium/index.js';
 import { parseMuseAuthInput } from '../channels/muse/index.js';
-import { parseCopilotAuthInput } from '../channels/github-copilot/index.js';
-import { parseMiniMaxAuthInput } from '../channels/minimax-shared/index.js';
-import { parseMoBookAuthInput } from '../channels/mobook/index.js';
-import { parseMeooAuthInput } from '../channels/meoo/index.js';
-import { parseBailuCodeAuthInput } from '../channels/bailucode/index.js';
-import { parseOpenDesignAuthInput } from '../channels/opendesign/index.js';
-import { parseClineAuthInput } from '../channels/cline/index.js';
-import { parseFactoryAuthInput } from '../channels/factory/index.js';
-import { parseNousAuthInput } from '../channels/nous/index.js';
-import { parseJimengSessionInput } from '../channels/jimeng/index.js';
 import { parseMuseAiAuthInput } from '../channels/muse-ai/index.js';
 
 const MAGPIE_CRED_PARSERS = {
     muse: { parse: parseMuseAuthInput, err: 'Meta Muse Code 账号必须提供 LLM| Key、dca: Token 或 auth.json' },
-    'github-copilot': { parse: parseCopilotAuthInput, err: 'GitHub Copilot 账号必须提供 GitHub OAuth Token (gho_/ghu_)' },
-    'minimax-code-cn': { parse: parseMiniMaxAuthInput, err: 'MiniMax Code 国内版账号必须提供 accessToken 或 refreshToken' },
-    'minimax-code-intl': { parse: parseMiniMaxAuthInput, err: 'MiniMax Code 国际版账号必须提供 accessToken 或 refreshToken' },
-    mobook: { parse: parseMoBookAuthInput, err: '书灵墨宝账号必须提供 API Key (dcg-...) 或 Cookie (_tk=...; _uid=...)' },
-    meoo: { parse: parseMeooAuthInput, err: '秒悟 Meoo 账号必须提供个人 AK (meoo_ak_...) 或项目 AK' },
-    bailucode: { parse: parseBailuCodeAuthInput, err: '白鹿 BAILU 账号必须提供 API Key (sk-...) 或通行证 Cookie' },
-    opendesign: { parse: parseOpenDesignAuthInput, err: 'Open Design 账号必须提供 runtimeKey (sk-amr-...) 或 controlKey (vela_ctrl_...)' },
-    cline: { parse: parseClineAuthInput, err: 'Cline 账号必须提供 API Key 或 WorkOS OAuth 凭据' },
-    factory: { parse: parseFactoryAuthInput, err: 'Factory Droid 账号必须提供 API Key (fk-...) 或 WorkOS OAuth 凭据' },
-    nous: { parse: parseNousAuthInput, err: 'Nous Portal 账号必须提供 OAuth accessToken 或 refreshToken' },
-    jimeng: { parse: parseJimengSessionInput, err: '即梦 AI 账号必须提供有效 sessionid 或完整 Cookie' },
     'muse-ai': { parse: parseMuseAiAuthInput, err: 'Muse.ai 账号必须提供含 hatch_sess 的 Cookie / JSON 或 wss:// 链接' },
 };
 const AUTO_SYNC_MODEL_CHANNELS = new Set([
-    'opencode', 'loomy', 'officeace', 'doubao', 'doubao-work', 'stepcode', 'kimi-work', 'kiro',
-    'aws-quick', 'phanthy-work', 'bohrium', 'codex', 'gemini', 'antigravity',
-    'muse', 'muse-ai', 'github-copilot', 'minimax-code-cn', 'minimax-code-intl', 'mobook', 'meoo',
-    'bailucode', 'opendesign', 'cline', 'factory', 'nous', 'jimeng',
+    'doubao', 'doubao-work', 'aws-quick', 'phanthy-work', 'codex', 'muse', 'muse-ai',
 ]);
 import { CHANNEL_INVITE_SUPPORT } from '../core/auth/remote-login-manager.js';
 import { evaluateAccountRenewal } from '../db/repos/account-repo.js';
@@ -676,7 +641,7 @@ export function registerAdminChannelRoutes(app, deps) {
                 todayTokens: 0,
                 todayRequests: 0,
             },
-            ...(channelId === 'phanthy-work' || channelId === 'bohrium' ? {
+            ...(channelId === 'phanthy-work' ? {
                 referral: {
                     inviteCode: String(acc.credentials?.inviteCode || '').trim(),
                     shareUrl: String(acc.credentials?.referralShareUrl || '').trim(),
@@ -2414,225 +2379,6 @@ export function registerAdminChannelRoutes(app, deps) {
         };
     }
 
-    app.get('/api/channels/opencode/runtime', async () => {
-        const pod = deps.registry['opencode'];
-        const config = deps.configRepo.getOrCreate('opencode', {
-            checkinCron: pod.meta.defaultCheckinCron,
-            claimCron: pod.meta.defaultClaimCron,
-            defaultMaxConcurrency: pod.meta.defaultMaxConcurrency,
-            loadBalanceStrategy: 'round-robin',
-            sessionAffinityTtlSec: 300,
-        });
-        const accounts = deps.accountRepo.listByChannel('opencode');
-        const base = collectChannelRuntimeSummary('opencode');
-
-        // Probe local opencode2api engine /healthz (strictly loopback + configured engine port)
-        const enginePort = String(process.env.OPENCODE2API_ENGINE_PORT || '18080').trim();
-        const engineAcc = accounts.find((a) => a.enabled && isOpenCodeEngineAccount(a)) || accounts.find((a) => isOpenCodeEngineAccount(a));
-        let engineOrigin = `http://127.0.0.1:${enginePort}`;
-        if (engineAcc) {
-            try {
-                const u = new URL(normalizeOpenCodeEngineBaseUrl(engineAcc.credentials?.baseUrl || engineAcc.credentials?.engineBaseUrl || OPENCODE_ENGINE_DEFAULT_BASE_URL));
-                if ((u.hostname === '127.0.0.1' || u.hostname === 'localhost') && (u.port || '80') === enginePort) {
-                    engineOrigin = `${u.protocol}//${u.host}`;
-                }
-            } catch {}
-        }
-        let engine = { online: false, origin: engineOrigin, latencyMs: null, status: 'offline', ready: false, version: null, models: null, keys: null, proxies: null, error: null };
-        const t0 = Date.now();
-        try {
-            const ac = new AbortController();
-            const timer = setTimeout(() => ac.abort(), 2500);
-            try {
-                const res = await fetch(`${engineOrigin}/healthz`, { signal: ac.signal });
-                const latencyMs = Math.max(1, Date.now() - t0);
-                if (res.ok) {
-                    const data = await res.json();
-                    engine = {
-                        online: true,
-                        origin: engineOrigin,
-                        latencyMs,
-                        status: data?.status || 'ok',
-                        ready: Boolean(data?.ready),
-                        version: data?.version || null,
-                        models: data?.models || null,
-                        keys: data?.keys || null,
-                        proxies: data?.proxies || null,
-                        error: null,
-                    };
-                } else {
-                    engine.latencyMs = latencyMs;
-                    engine.error = `HTTP ${res.status}`;
-                }
-            } finally {
-                clearTimeout(timer);
-            }
-        } catch (err) {
-            engine.error = err?.name === 'AbortError' ? '引擎探测超时' : String(err?.message || err);
-        }
-
-        // Safely read non-secret engine state files (rotation + availability only; never config.json)
-        const stateDir = process.env.OPENCODE2API_STATE_DIR || '/opt/opencode2api/prod';
-        let rotation = null;
-        let availability = [];
-        try {
-            const rotPath = path.join(stateDir, 'config.json.rotation.json');
-            if (fs.existsSync(rotPath)) {
-                const rawRot = JSON.parse(fs.readFileSync(rotPath, 'utf8'));
-                rotation = {
-                    firstOutputSeconds: Number(rawRot?.first_output_seconds || 30),
-                    groups: Array.isArray(rawRot?.groups) ? rawRot.groups.map((g) => ({
-                        id: String(g?.id || ''),
-                        alias: String(g?.alias || g?.id || ''),
-                        order: Array.isArray(g?.order) ? g.order.map(String) : [],
-                        current: String(g?.current || ''),
-                        generation: Number(g?.generation || 0),
-                        paused: g?.paused && typeof g.paused === 'object' ? Object.keys(g.paused) : [],
-                    })) : [],
-                };
-            }
-            if (fs.existsSync(stateDir)) {
-                const availFiles = fs.readdirSync(stateDir).filter((f) => f.endsWith('.availability.json'));
-                const seenAvail = new Map();
-                for (const af of availFiles) {
-                    try {
-                        const rawAv = JSON.parse(fs.readFileSync(path.join(stateDir, af), 'utf8'));
-                        if (rawAv && typeof rawAv === 'object') {
-                            for (const [mk, mv] of Object.entries(rawAv)) {
-                                if (!mv || typeof mv !== 'object') continue;
-                                seenAvail.set(mk, {
-                                    model: String(mv.model || mk),
-                                    disabled: Boolean(mv.disabled),
-                                    reason: String(mv.reason || ''),
-                                    channel: String(mv.channel || ''),
-                                    checkedAt: mv.checked_at || null,
-                                    nextCheck: mv.next_check || null,
-                                });
-                            }
-                        }
-                    } catch {}
-                }
-                availability = Array.from(seenAvail.values()).slice(0, 100);
-            }
-        } catch {}
-
-        const enrichedAccounts = accounts.map((acc) => {
-            const pub = deps.accountRepo.toPublicAccount(acc);
-            const isEng = isOpenCodeEngineAccount(acc);
-            return {
-                ...pub,
-                mode: isEng ? 'engine' : 'direct',
-                baseUrl: isEng
-                    ? normalizeOpenCodeEngineBaseUrl(acc.credentials?.baseUrl || acc.credentials?.engineBaseUrl || OPENCODE_ENGINE_DEFAULT_BASE_URL)
-                    : normalizeOpenCodeBaseUrl(acc.credentials?.baseUrl || acc.credentials?.endpoint || OPENCODE_DEFAULT_BASE_URL),
-                upstreamProtocol: isEng ? 'engine-auto' : String(acc.credentials?.upstreamProtocol || 'auto'),
-                orgId: isEng ? '' : String(acc.credentials?.orgId || ''),
-                stats: base.accountStats[acc.id] || null,
-            };
-        });
-
-        const poolState = readOpenCodeProxyPoolState(deps.proxyRepo.listAll());
-
-        return {
-            config,
-            engine,
-            rotation,
-            availability,
-            proxyPool: poolState.proxyPool,
-            engineConfig: poolState.engineConfig,
-            summary: {
-                ...base.summary,
-                engineCount: enrichedAccounts.filter((a) => a.mode === 'engine').length,
-                directCount: enrichedAccounts.filter((a) => a.mode === 'direct').length,
-                enabledCount: enrichedAccounts.filter((a) => a.enabled).length,
-                totalCount: enrichedAccounts.length,
-                proxyPoolTotal: poolState.proxyPool?.totalExits || 0,
-            },
-            accounts: enrichedAccounts,
-            linkedGlobalRoutes: base.linkedGlobalRoutes,
-        };
-    });
-
-    app.post('/api/channels/opencode/proxy-pool/sync', async (req, reply) => {
-        const body = req.body || {};
-        const action = String(body.action || '').trim();
-        if (!action) return reply.code(400).send({ error: '缺少 action 参数' });
-        try {
-            const enginePort = String(process.env.OPENCODE2API_ENGINE_PORT || '18080').trim();
-            const res = await mutateOpenCodeProxyPool(action, body, deps.proxyRepo.listAll(), {
-                engineOrigin: `http://127.0.0.1:${enginePort}`,
-            });
-            return res;
-        } catch (err) {
-            return reply.code(400).send({ error: err?.message || String(err) });
-        }
-    });
-
-    app.post('/api/channels/opencode/proxy-pool/probe', async (req, reply) => {
-        const body = req.body || {};
-        try {
-            return await probeOpenCodeProxyExits(deps.transport, body, deps.proxyRepo.listAll());
-        } catch (err) {
-            return reply.code(400).send({ error: err?.message || String(err) });
-        }
-    });
-
-    app.post('/api/channels/opencode/test-chat', async (req, reply) => {
-        const body = req.body || {};
-        const accountId = String(body.accountId || '').trim();
-        const accounts = deps.accountRepo.listByChannel('opencode');
-        const acc = accountId ? accounts.find((a) => a.id === accountId) : (accounts.find((a) => a.enabled) || accounts[0]);
-        if (!acc) return reply.code(404).send({ error: '未找到可用的 OpenCode 通道账号' });
-        const chosenModel = String(body.model || '').trim() || deps.modelRepo.listByChannel('opencode').find((m) => m.enabled)?.modelId || 'big-pickle';
-        const promptText = String(body.prompt || '请只回复 OK 并说明你当前运行的模型名称。').trim();
-        const maxTok = Math.min(2048, Math.max(16, Math.round(Number(body.maxTokens ?? 128) || 128)));
-        const testProtocol = body.protocol === 'anthropic' || body.protocol === 'responses' ? body.protocol : 'openai';
-        const headers = { 'content-type': 'application/json' };
-        if (req.headers.authorization) headers.authorization = String(req.headers.authorization);
-        if (req.headers.cookie) headers.cookie = String(req.headers.cookie);
-        const t0 = Date.now();
-        const injectRes = await app.inject({
-            method: 'POST',
-            url: '/api/test-model',
-            headers,
-            payload: {
-                channelId: 'opencode',
-                accountId: acc.id,
-                model: chosenModel,
-                protocol: testProtocol,
-                stream: false,
-                max_tokens: maxTok,
-                messages: [{ role: 'user', content: promptText }],
-            },
-        });
-        const latencyMs = Math.max(1, Date.now() - t0);
-        let parsed = null;
-        try { parsed = JSON.parse(injectRes.body); } catch { parsed = injectRes.body; }
-        const ok = injectRes.statusCode >= 200 && injectRes.statusCode < 300;
-        let replyText = '';
-        if (ok && parsed && typeof parsed === 'object') {
-            const anthText = Array.isArray(parsed.content) ? parsed.content.find((b) => b?.type === 'text')?.text : undefined;
-            replyText = String(parsed.choices?.[0]?.message?.content ?? anthText ?? parsed.output_text ?? '');
-        } else if (parsed && typeof parsed === 'object') {
-            replyText = String(parsed.error?.message || parsed.error || parsed.message || injectRes.body).slice(0, 800);
-        } else if (typeof parsed === 'string') {
-            replyText = parsed.slice(0, 800);
-        }
-        return {
-            ok,
-            accountId: acc.id,
-            accountName: acc.name,
-            mode: isOpenCodeEngineAccount(acc) ? 'engine' : 'direct',
-            model: chosenModel,
-            protocol: testProtocol,
-            statusCode: injectRes.statusCode,
-            latencyMs,
-            usage: parsed?.usage || null,
-            replyPreview: replyText.slice(0, 240),
-            fullReply: replyText.slice(0, 2000),
-        };
-    });
-
     app.get('/api/channels/:channelId/runtime-summary', async (req, reply) => {
         const channelId = assertChannelId(req, reply);
         if (!channelId) return;
@@ -2747,48 +2493,6 @@ export function registerAdminChannelRoutes(app, deps) {
         }
     });
 
-    app.get('/api/channels/bohrium/referrals', async () => {
-        const accounts = deps.accountRepo.listByChannel('bohrium');
-        const items = accounts.map((acc) => ({
-            accountId: acc.id,
-            name: acc.name,
-            enabled: acc.enabled,
-            inviteCode: String(acc.credentials?.inviteCode || '').trim(),
-            shareUrl: String(acc.credentials?.referralShareUrl || '').trim(),
-            codes: acc.credentials?.inviteCode ? [String(acc.credentials.inviteCode).trim()] : [],
-            rewardedCount: Number(acc.credentials?.referralRewardedCount || 0),
-            earnedPoints: Number(acc.credentials?.referralEarnedPoints || 0),
-            updatedAt: acc.credentials?.referralUpdatedAt || null,
-        }));
-        return { ok: true, items, totalWithCode: items.filter((it) => Boolean(it.inviteCode)).length };
-    });
-
-    app.post('/api/channels/bohrium/accounts/:accountId/referral', async (req, reply) => {
-        const { accountId } = req.params;
-        const acc = deps.accountRepo.getById('bohrium', accountId);
-        if (!acc || acc.channelId !== 'bohrium') {
-            return reply.code(404).send({ error: 'Bohrium 账号不存在' });
-        }
-        const pod = deps.registry.bohrium;
-        if (typeof pod?.fetchReferralCode !== 'function') {
-            return reply.code(400).send({ error: '当前通道不支持获取邀请码' });
-        }
-        try {
-            const res = await pod.fetchReferralCode(acc);
-            const nextCreds = res.updatedCredentials || res.credentialsUpdate;
-            if (nextCreds) {
-                deps.accountRepo.update('bohrium', acc.id, { credentials: nextCreds });
-            }
-            return {
-                ok: res.ok,
-                message: res.message,
-                referral: res.referral,
-            };
-        } catch (err) {
-            return reply.code(502).send({ error: err?.message || '获取 Bohrium 邀请码失败' });
-        }
-    });
-
     app.post('/api/channels/:channelId/accounts', async (req, reply) => {
         const channelId = assertChannelId(req, reply);
         if (!channelId)
@@ -2831,9 +2535,6 @@ export function registerAdminChannelRoutes(app, deps) {
                                 rawCreds.userId = uid;
                         }
                     }
-                    if (!rawCreds.deviceId && p.device_id && (channelId === 'autoclaw-cn' || channelId === 'autoclaw-intl')) {
-                        rawCreds.deviceId = String(p.device_id).trim();
-                    }
                     if (!rawCreds.expiresAt && Number(p.exp) > 0) {
                         const exp = Number(p.exp);
                         rawCreds.expiresAt = exp > 1e12 ? Math.trunc(exp) : Math.trunc(exp * 1000);
@@ -2842,17 +2543,6 @@ export function registerAdminChannelRoutes(app, deps) {
                 catch {
                     // ignore non-JWT access token
                 }
-            }
-        }
-        if (channelId === 'kiro') {
-            try {
-                const parsedKiro = parseKiroCredentialsInput(rawCreds);
-                for (const k of Object.keys(rawCreds))
-                    delete rawCreds[k];
-                Object.assign(rawCreds, parsedKiro.credentials);
-            }
-            catch (err) {
-                return reply.code(400).send({ error: err?.message || 'Kiro 凭据解析失败' });
             }
         }
         if (channelId === 'aws-quick') {
@@ -2877,90 +2567,8 @@ export function registerAdminChannelRoutes(app, deps) {
                 return reply.code(400).send({ error: err?.message || 'Codex 凭据解析失败' });
             }
         }
-        if (channelId === 'antigravity') {
-            try {
-                const parsedCloud = parseCloudCodeAuthInput(rawCreds, channelId);
-                for (const k of Object.keys(rawCreds))
-                    delete rawCreds[k];
-                Object.assign(rawCreds, parsedCloud.credentials);
-            }
-            catch (err) {
-                return reply.code(400).send({ error: err?.message || 'Antigravity 凭据解析失败' });
-            }
-        }
-        if (channelId === 'gemini') {
-            try {
-                const parsedWeb = parseGeminiWebSessionInput(rawCreds);
-                if (!parsedWeb.hasSession) {
-                    return reply.code(400).send({ error: 'Gemini Web 账号必须提供包含 __Secure-1PSID 的有效 Cookie' });
-                }
-                for (const k of Object.keys(rawCreds))
-                    delete rawCreds[k];
-                Object.assign(rawCreds, parsedWeb.credentials);
-            }
-            catch (err) {
-                return reply.code(400).send({ error: err?.message || 'Gemini Web 凭据解析失败' });
-            }
-        }
         if (typeof rawCreds.refreshToken === 'string' && rawCreds.refreshToken.trim()) {
             rawCreds.refreshToken = rawCreds.refreshToken.trim().replace(/^Bearer\s+/i, '').trim();
-        }
-        if (channelId === 'opencode') {
-            try {
-                const engineMode = rawCreds.engineMode === 'opencode2api' || rawCreds.transport === 'opencode2api' || rawCreds.useLocalEngine === true;
-                if (engineMode) {
-                    rawCreds.apiKey = assertValidOpenCodeEngineKey(rawCreds.apiKey || rawCreds.accessToken);
-                    delete rawCreds.accessToken;
-                    rawCreds.engineMode = 'opencode2api';
-                    rawCreds.baseUrl = normalizeOpenCodeEngineBaseUrl(rawCreds.baseUrl || rawCreds.engineBaseUrl || rawCreds.endpoint || OPENCODE_ENGINE_DEFAULT_BASE_URL);
-                    delete rawCreds.upstreamProtocol;
-                    delete rawCreds.orgId;
-                }
-                else {
-                    const validKey = assertValidOpenCodeApiKey(rawCreds.apiKey || rawCreds.accessToken);
-                    rawCreds.apiKey = validKey;
-                    delete rawCreds.accessToken;
-                    rawCreds.baseUrl = normalizeOpenCodeBaseUrl(rawCreds.baseUrl || rawCreds.endpoint || OPENCODE_DEFAULT_BASE_URL);
-                    if (!rawCreds.upstreamProtocol)
-                        rawCreds.upstreamProtocol = 'auto';
-                    if (typeof rawCreds.orgId === 'string') {
-                        const cleanOrg = rawCreds.orgId.trim();
-                        if (cleanOrg)
-                            rawCreds.orgId = cleanOrg;
-                        else
-                            delete rawCreds.orgId;
-                    }
-                }
-            }
-            catch (err) {
-                return reply.code(400).send({ error: err?.message || 'OpenCode Zen API Key / 引擎 server_key 校验失败' });
-            }
-        }
-                if (channelId === 'codearts') {
-            try {
-                const parsedCa = parseCodeArtsSessionInput(rawCreds);
-                if (!parsedCa.credentials.accessKey || !parsedCa.credentials.secretKey) {
-                    return reply.code(400).send({ error: '华为码道账号必须提供完整的 Session JSON 或 AccessKey (AK) + SecretKey (SK)' });
-                }
-                for (const k of Object.keys(rawCreds))
-                    delete rawCreds[k];
-                Object.assign(rawCreds, parsedCa.credentials);
-            }
-            catch (err) {
-                return reply.code(400).send({ error: err?.message || '华为码道凭据解析失败' });
-            }
-        }
-        if (channelId === 'officeace') {
-            try {
-                const parsed = parseOfficeAceSessionInput(rawCreds);
-                if (!(parsed.credentials.modelAppKey && parsed.credentials.modelAppSecret) && !(parsed.credentials.accessKey && parsed.credentials.secretKey && parsed.credentials.securityToken)) {
-                    return reply.code(400).send({ error: '果办 OfficeAce 账号必须提供完整凭据 JSON 或 MaaS modelAppKey + modelAppSecret' });
-                }
-                for (const k of Object.keys(rawCreds)) delete rawCreds[k];
-                Object.assign(rawCreds, parsed.credentials);
-            } catch (err) {
-                return reply.code(400).send({ error: err?.message || '果办凭据解析失败' });
-            }
         }
         if (channelId === 'doubao' || channelId === 'doubao-work') {
             try {
@@ -2972,30 +2580,6 @@ export function registerAdminChannelRoutes(app, deps) {
                 Object.assign(rawCreds, parsed.credentials);
             } catch (err) {
                 return reply.code(400).send({ error: err?.message || '豆包凭据解析失败' });
-            }
-        }
-        if (channelId === 'stepcode') {
-            try {
-                const parsed = parseStepCodeSessionInput(rawCreds);
-                if (!parsed.credentials.apiKey) {
-                    return reply.code(400).send({ error: 'StepCode 账号必须提供有效的 StepFun API Key 或 auth.json' });
-                }
-                for (const k of Object.keys(rawCreds)) delete rawCreds[k];
-                Object.assign(rawCreds, parsed.credentials);
-            } catch (err) {
-                return reply.code(400).send({ error: err?.message || 'StepCode 凭据解析失败' });
-            }
-        }
-        if (channelId === 'kimi-work') {
-            try {
-                const parsed = parseKimiWorkSessionInput(rawCreds);
-                if (!parsed.credentials.workToken) {
-                    return reply.code(400).send({ error: 'Kimi Work 账号必须提供 Work Token 或 Kimi 桌面 config.json' });
-                }
-                for (const k of Object.keys(rawCreds)) delete rawCreds[k];
-                Object.assign(rawCreds, parsed.credentials);
-            } catch (err) {
-                return reply.code(400).send({ error: err?.message || 'Kimi Work 凭据解析失败' });
             }
         }
         if (channelId === 'phanthy-work') {
@@ -3010,18 +2594,6 @@ export function registerAdminChannelRoutes(app, deps) {
                 return reply.code(400).send({ error: err?.message || 'PhanthyWork 凭据解析失败' });
             }
         }
-        if (channelId === 'bohrium') {
-            try {
-                const parsed = parseBohriumSessionInput(rawCreds);
-                if (!parsed.hasCredential) {
-                    return reply.code(400).send({ error: 'Bohrium 账号必须提供 brmToken / Cookie / 导出 JSON / 桌面 .cookies 或 cpa_ API Key' });
-                }
-                for (const k of Object.keys(rawCreds)) delete rawCreds[k];
-                Object.assign(rawCreds, parsed.credentials);
-            } catch (err) {
-                return reply.code(400).send({ error: err?.message || 'Bohrium 凭据解析失败' });
-            }
-        }
         if (MAGPIE_CRED_PARSERS[channelId]) {
             try {
                 const parsed = MAGPIE_CRED_PARSERS[channelId].parse(rawCreds);
@@ -3032,20 +2604,6 @@ export function registerAdminChannelRoutes(app, deps) {
                 Object.assign(rawCreds, parsed.credentials);
             } catch (err) {
                 return reply.code(400).send({ error: err?.message || `${channelId} 凭据解析失败` });
-            }
-        }
-        if (channelId === 'loomy') {
-            try {
-                const parsedLoomy = parseLoomySessionInput(rawCreds);
-                if (!parsedLoomy.credentials.accessToken && !parsedLoomy.credentials.webSessionCookie) {
-                    return reply.code(400).send({ error: 'Loomy 账号必须提供有效的 Session Token、loomy_web_session Cookie 或完整 auth-session.json 内容' });
-                }
-                for (const k of Object.keys(rawCreds))
-                    delete rawCreds[k];
-                Object.assign(rawCreds, parsedLoomy.credentials);
-            }
-            catch (err) {
-                return reply.code(400).send({ error: err?.message || 'Loomy 凭据解析失败' });
             }
         }
         if (channelId === 'custom-api' && typeof rawCreds.apiKey === 'string' && (rawCreds.apiKey.includes('|') || rawCreds.apiKey.includes('\t'))) {
@@ -3184,17 +2742,6 @@ export function registerAdminChannelRoutes(app, deps) {
                 }
             }
         }
-        if (channelId === 'kiro' && nextCreds && body.credentials && typeof body.credentials === 'object') {
-            try {
-                const parsedKiro = parseKiroCredentialsInput(nextCreds);
-                for (const k of ['credentialsJson', 'credentials_json', 'sessionJson', 'session_json', 'access_token', 'refresh_token'])
-                    delete nextCreds[k];
-                Object.assign(nextCreds, parsedKiro.credentials);
-            }
-            catch (err) {
-                return reply.code(400).send({ error: err?.message || 'Kiro 凭据解析失败' });
-            }
-        }
         if (channelId === 'aws-quick' && nextCreds && body.credentials && typeof body.credentials === 'object') {
             try {
                 const parsedQuick = parseAwsQuickCredentialsInput(nextCreds);
@@ -3213,13 +2760,10 @@ export function registerAdminChannelRoutes(app, deps) {
                 ['accessToken', 'access_token', 'refreshToken', 'refresh_token', 'idToken', 'id_token'].some((k) => incoming[k] !== undefined && incoming[k] !== null && incoming[k] !== '');
             if (hasCodexMaterial) {
                 try {
-                    // Parse only the incoming token material against stable non-secret fields; stale stored tokens must never
-                    // override newly pasted auth.json / token fields.
                     const parseBase = { ...existing.credentials };
                     for (const k of ['accessToken', 'access_token', 'refreshToken', 'refresh_token', 'idToken', 'id_token', 'accountId', 'account_id', 'chatgptUserId', 'chatgpt_user_id', 'planType', 'plan_type', 'email', 'expiresAt', 'expires_at', 'lastRefresh', 'last_refresh', 'sessionJson', 'session_json', 'credentialsJson', 'credentials_json', 'authJson', 'auth_json', 'tokens', 'endpoint', 'baseUrl', 'base_url', 'tokenUrl', 'token_url'])
                         delete parseBase[k];
                     const parsedCodex = parseCodexAuthInput({ ...parseBase, ...incoming });
-                    // Preserve token/identity metadata when the update only replaces part of the material (e.g. refresh token rotation).
                     for (const k of ['accessToken', 'refreshToken', 'idToken', 'accountId', 'chatgptUserId', 'planType', 'email']) {
                         if (!parsedCodex.credentials[k] && existing.credentials?.[k])
                             parsedCodex.credentials[k] = existing.credentials[k];
@@ -3230,59 +2774,6 @@ export function registerAdminChannelRoutes(app, deps) {
                 }
                 catch (err) {
                     return reply.code(400).send({ error: err?.message || 'Codex 凭据解析失败' });
-                }
-            }
-        }
-        if (channelId === 'antigravity' && nextCreds && body.credentials && typeof body.credentials === 'object') {
-            const incoming = body.credentials;
-            const hasCloudMaterial = ['sessionJson', 'session_json', 'credentialsJson', 'credentials_json', 'oauthJson', 'oauth_json', 'accessToken', 'access_token', 'refreshToken', 'refresh_token', 'idToken', 'id_token']
-                .some((k) => typeof incoming[k] === 'string' && incoming[k].trim().length > 0) ||
-                ['accessToken', 'access_token', 'refreshToken', 'refresh_token', 'idToken', 'id_token'].some((k) => incoming[k] !== undefined && incoming[k] !== null && incoming[k] !== '');
-            if (hasCloudMaterial) {
-                try {
-                    // Parse only the incoming credential (nested JSON wins over stale stored fields); stable
-                    // account settings below are restored from the existing record when not present in the new input.
-                    const parseBase = { ...existing.credentials };
-                    for (const k of ['accessToken', 'access_token', 'refreshToken', 'refresh_token', 'idToken', 'id_token', 'email', 'id_token_email', 'google_account', 'projectId', 'project_id', 'cloudaicompanionProject', 'tier', 'tierId', 'userTier', 'tierName', 'tier_name', 'expiresAt', 'expires_at', 'expiry_date', 'sessionJson', 'session_json', 'credentialsJson', 'credentials_json', 'oauthJson', 'oauth_json', 'token', 'clientId', 'client_id', 'oauthClientId', 'clientSecret', 'client_secret', 'oauthClientSecret', 'endpoint', 'baseUrl', 'base_url', 'tokenUrl', 'token_url'])
-                        delete parseBase[k];
-                    const parsedCloud = parseCloudCodeAuthInput({ ...parseBase, ...incoming }, channelId);
-                    for (const k of ['accessToken', 'refreshToken', 'idToken', 'projectId', 'tier', 'tierName', 'clientId', 'clientSecret', 'endpoint', 'tokenUrl', 'email']) {
-                        if (!parsedCloud.credentials[k] && existing.credentials?.[k])
-                            parsedCloud.credentials[k] = existing.credentials[k];
-                    }
-                    for (const k of ['sessionJson', 'session_json', 'credentialsJson', 'credentials_json', 'oauthJson', 'oauth_json', 'token', 'accessToken', 'access_token', 'refreshToken', 'refresh_token', 'idToken', 'id_token', 'email', 'id_token_email', 'google_account', 'projectId', 'project_id', 'cloudaicompanionProject', 'tier', 'tierId', 'userTier', 'tierName', 'tier_name', 'expiresAt', 'expires_at', 'expiry_date', 'clientId', 'client_id', 'oauthClientId', 'clientSecret', 'client_secret', 'oauthClientSecret', 'endpoint', 'baseUrl', 'base_url', 'tokenUrl', 'token_url'])
-                        delete nextCreds[k];
-                    Object.assign(nextCreds, parsedCloud.credentials);
-                }
-                catch (err) {
-                    return reply.code(400).send({ error: err?.message || 'Antigravity 凭据解析失败' });
-                }
-            }
-        }
-        if (channelId === 'gemini' && nextCreds && body.credentials && typeof body.credentials === 'object') {
-            const incoming = body.credentials;
-            const hasCookieMaterial = ['cookieHeader', 'cookie_header', 'cookie', 'cookies', 'sessionJson', 'session_json', 'credentialsJson', 'credentials_json', 'psid']
-                .some((k) => (typeof incoming[k] === 'string' && incoming[k].trim().length > 0) || (Array.isArray(incoming[k]) && incoming[k].length > 0));
-            if (hasCookieMaterial) {
-                try {
-                    const parseBase = { ...existing.credentials };
-                    for (const k of ['cookieHeader', 'cookie_header', 'cookie', 'cookies', 'sessionJson', 'session_json', 'credentialsJson', 'credentials_json', 'psid', 'psidts', 'at', 'bl', 'fsid', 'pushId', 'pctx', 'sessionId', 'language', 'hl', 'lastInitAt', 'lastRotateAt', 'lastRotateAttemptAt', 'lastRotateOkAt', 'rotateBackoffUntil', 'lastCookieSyncAt', 'endpoint', 'baseUrl', 'base_url', 'rotateUrl', 'rotate_url', 'email', '_tier', '_tierAt', '_discoveredModels', 'modelHeaders'])
-                        delete parseBase[k];
-                    const parsedWeb = parseGeminiWebSessionInput({ ...parseBase, ...incoming });
-                    if (!parsedWeb.hasSession) {
-                        return reply.code(400).send({ error: 'Gemini Web 账号必须提供包含 __Secure-1PSID 的有效 Cookie' });
-                    }
-                    for (const k of ['language', 'endpoint', 'rotateUrl', 'uploadUrl', 'uploadStartUrl', 'email']) {
-                        if (!parsedWeb.credentials[k] && existing.credentials?.[k])
-                            parsedWeb.credentials[k] = existing.credentials[k];
-                    }
-                    // A new cookie invalidates cached init tokens / discovered model catalog.
-                    for (const k of ['cookieHeader', 'cookie_header', 'cookie', 'cookies', 'sessionJson', 'session_json', 'credentialsJson', 'credentials_json', 'psid', 'psidts', 'at', 'bl', 'fsid', 'pushId', 'pctx', 'sessionId', 'hl', 'lastInitAt', 'lastRotateAt', 'lastRotateAttemptAt', 'lastRotateOkAt', 'rotateBackoffUntil', 'lastCookieSyncAt', 'rotateUrl', 'rotate_url', '_tier', '_tierAt', '_discoveredModels', 'modelHeaders', 'endpoint', 'baseUrl', 'base_url'])
-                        delete nextCreds[k];
-                    Object.assign(nextCreds, parsedWeb.credentials);
-                }
-                catch (err) {
-                    return reply.code(400).send({ error: err?.message || 'Gemini Web 凭据解析失败' });
                 }
             }
         }
@@ -3304,57 +2795,6 @@ export function registerAdminChannelRoutes(app, deps) {
                 }
             }
         }
-        if (channelId === 'opencode' && nextCreds && body.credentials && typeof body.credentials === 'object') {
-            try {
-                const engineMode = nextCreds.engineMode === 'opencode2api' || nextCreds.transport === 'opencode2api' || nextCreds.useLocalEngine === true;
-                if (engineMode) {
-                    nextCreds.apiKey = assertValidOpenCodeEngineKey(nextCreds.apiKey || nextCreds.accessToken);
-                    delete nextCreds.accessToken;
-                    nextCreds.engineMode = 'opencode2api';
-                    nextCreds.baseUrl = normalizeOpenCodeEngineBaseUrl(nextCreds.baseUrl || nextCreds.engineBaseUrl || nextCreds.endpoint || OPENCODE_ENGINE_DEFAULT_BASE_URL);
-                    delete nextCreds.upstreamProtocol;
-                    delete nextCreds.orgId;
-                }
-                else {
-                    const validKey = assertValidOpenCodeApiKey(nextCreds.apiKey || nextCreds.accessToken);
-                    nextCreds.apiKey = validKey;
-                    delete nextCreds.accessToken;
-                    nextCreds.baseUrl = normalizeOpenCodeBaseUrl(nextCreds.baseUrl || nextCreds.endpoint || OPENCODE_DEFAULT_BASE_URL);
-                    if (!nextCreds.upstreamProtocol)
-                        nextCreds.upstreamProtocol = 'auto';
-                    if (typeof nextCreds.orgId === 'string') {
-                        const cleanOrg = nextCreds.orgId.trim();
-                        if (cleanOrg)
-                            nextCreds.orgId = cleanOrg;
-                        else
-                            delete nextCreds.orgId;
-                    }
-                }
-            }
-            catch (err) {
-                return reply.code(400).send({ error: err?.message || 'OpenCode Zen API Key / 引擎 server_key 校验失败' });
-            }
-        }
-        if (channelId === 'codearts' && nextCreds && body.credentials && typeof body.credentials === 'object') {
-            try {
-                const hasRawSession = typeof body.credentials.sessionJson === 'string' && body.credentials.sessionJson.trim().length > 0;
-                const parsedCa = parseCodeArtsSessionInput(hasRawSession ? { ...nextCreds, sessionJson: body.credentials.sessionJson } : nextCreds);
-                delete nextCreds.sessionJson;
-                Object.assign(nextCreds, parsedCa.credentials);
-            }
-            catch (err) {
-                return reply.code(400).send({ error: err?.message || '华为码道 Session JSON 解析失败' });
-            }
-        }
-        if (channelId === 'officeace' && nextCreds && body.credentials && typeof body.credentials === 'object') {
-            try {
-                const parsed = parseOfficeAceSessionInput(nextCreds);
-                delete nextCreds.sessionJson;
-                Object.assign(nextCreds, parsed.credentials);
-            } catch (err) {
-                return reply.code(400).send({ error: err?.message || '果办凭据解析失败' });
-            }
-        }
         if ((channelId === 'doubao' || channelId === 'doubao-work') && nextCreds && body.credentials && typeof body.credentials === 'object') {
             try {
                 const parsed = parseDoubaoSessionInput(nextCreds, { defaultProfile: channelId === 'doubao-work' ? 'desktop' : 'web' });
@@ -3362,24 +2802,6 @@ export function registerAdminChannelRoutes(app, deps) {
                 Object.assign(nextCreds, parsed.credentials);
             } catch (err) {
                 return reply.code(400).send({ error: err?.message || '豆包凭据解析失败' });
-            }
-        }
-        if (channelId === 'stepcode' && nextCreds && body.credentials && typeof body.credentials === 'object') {
-            try {
-                const parsed = parseStepCodeSessionInput(nextCreds);
-                delete nextCreds.sessionJson;
-                Object.assign(nextCreds, parsed.credentials);
-            } catch (err) {
-                return reply.code(400).send({ error: err?.message || 'StepCode 凭据解析失败' });
-            }
-        }
-        if (channelId === 'kimi-work' && nextCreds && body.credentials && typeof body.credentials === 'object') {
-            try {
-                const parsed = parseKimiWorkSessionInput(nextCreds);
-                delete nextCreds.sessionJson;
-                Object.assign(nextCreds, parsed.credentials);
-            } catch (err) {
-                return reply.code(400).send({ error: err?.message || 'Kimi Work 凭据解析失败' });
             }
         }
         if (channelId === 'phanthy-work' && nextCreds && body.credentials && typeof body.credentials === 'object') {
@@ -3391,15 +2813,6 @@ export function registerAdminChannelRoutes(app, deps) {
                 return reply.code(400).send({ error: err?.message || 'PhanthyWork 凭据解析失败' });
             }
         }
-        if (channelId === 'bohrium' && nextCreds && body.credentials && typeof body.credentials === 'object') {
-            try {
-                const parsed = parseBohriumSessionInput(nextCreds);
-                delete nextCreds.sessionJson;
-                Object.assign(nextCreds, parsed.credentials);
-            } catch (err) {
-                return reply.code(400).send({ error: err?.message || 'Bohrium 凭据解析失败' });
-            }
-        }
         if (MAGPIE_CRED_PARSERS[channelId] && nextCreds && body.credentials && typeof body.credentials === 'object') {
             try {
                 const parsed = MAGPIE_CRED_PARSERS[channelId].parse(nextCreds);
@@ -3407,24 +2820,6 @@ export function registerAdminChannelRoutes(app, deps) {
                 Object.assign(nextCreds, parsed.credentials);
             } catch (err) {
                 return reply.code(400).send({ error: err?.message || `${channelId} 凭据解析失败` });
-            }
-        }
-        if (channelId === 'loomy' && nextCreds && body.credentials && typeof body.credentials === 'object') {
-            try {
-                const hasJsonInput = ['sessionJson', 'session_json', 'accessToken', 'access_token', 'session', 'token'].some((k) => typeof body.credentials[k] === 'string' && body.credentials[k].trim().startsWith('{'));
-                const parsedLoomy = parseLoomySessionInput(body.credentials);
-                if (hasJsonInput && !parsedLoomy.credentials.accessToken) {
-                    return reply.code(400).send({ error: 'Loomy Session JSON 中未找到有效的 session / accessToken' });
-                }
-                delete nextCreds.sessionJson;
-                delete nextCreds.session_json;
-                delete nextCreds.session;
-                delete nextCreds.access_token;
-                delete nextCreds.token;
-                Object.assign(nextCreds, parsedLoomy.credentials);
-            }
-            catch (err) {
-                return reply.code(400).send({ error: err?.message || 'Loomy Session JSON 解析失败' });
             }
         }
         if (channelId === 'custom-api' && nextCreds) {
@@ -3463,7 +2858,7 @@ export function registerAdminChannelRoutes(app, deps) {
                 clearCustomApiKeyCooldowns(accountId);
                 materializeCustomApiSeedModels(updated);
             }
-            else if (['opencode', 'loomy', 'officeace', 'doubao', 'doubao-work', 'stepcode', 'kimi-work', 'kiro', 'aws-quick', 'phanthy-work', 'bohrium', 'codex', 'gemini', 'antigravity'].includes(channelId)) {
+            else if (AUTO_SYNC_MODEL_CHANNELS.has(channelId)) {
                 triggerBestEffortChannelModelSync(channelId, updated.id);
             }
             triggerBestEffortQuotaProbe(channelId, updated.id);
@@ -3622,10 +3017,6 @@ export function registerAdminChannelRoutes(app, deps) {
         if (typeof rawCreds.refreshToken === 'string' && rawCreds.refreshToken.trim()) {
             rawCreds.refreshToken = rawCreds.refreshToken.trim().replace(/^Bearer\s+/i, '').trim();
         }
-        if (channelId === 'kiro') {
-            const parsed = parseKiroCredentialsInput(rawCreds);
-            return { ...rawCreds, ...parsed.credentials };
-        }
         if (channelId === 'aws-quick') {
             const parsed = parseAwsQuickCredentialsInput(rawCreds);
             return { ...rawCreds, ...parsed.credentials };
@@ -3634,65 +3025,10 @@ export function registerAdminChannelRoutes(app, deps) {
             const parsed = parseCodexAuthInput(rawCreds);
             return { ...rawCreds, ...parsed.credentials };
         }
-        if (channelId === 'antigravity') {
-            const parsed = parseCloudCodeAuthInput(rawCreds, channelId);
-            return { ...rawCreds, ...parsed.credentials };
-        }
-        if (channelId === 'gemini') {
-            const parsed = parseGeminiWebSessionInput(rawCreds);
-            if (!parsed.hasSession) {
-                throw new Error('Gemini Web 凭证缺少包含 __Secure-1PSID 的有效 Cookie');
-            }
-            return { ...rawCreds, ...parsed.credentials };
-        }
-        if (channelId === 'opencode') {
-            const engineMode = rawCreds.engineMode === 'opencode2api' || rawCreds.transport === 'opencode2api' || rawCreds.useLocalEngine === true;
-            if (engineMode) {
-                rawCreds.apiKey = assertValidOpenCodeEngineKey(rawCreds.apiKey || rawCreds.accessToken);
-                delete rawCreds.accessToken;
-                rawCreds.engineMode = 'opencode2api';
-                rawCreds.baseUrl = normalizeOpenCodeEngineBaseUrl(rawCreds.baseUrl || rawCreds.engineBaseUrl || rawCreds.endpoint || OPENCODE_ENGINE_DEFAULT_BASE_URL);
-            }
-            else {
-                rawCreds.apiKey = assertValidOpenCodeApiKey(rawCreds.apiKey || rawCreds.accessToken);
-                delete rawCreds.accessToken;
-                rawCreds.baseUrl = normalizeOpenCodeBaseUrl(rawCreds.baseUrl || rawCreds.endpoint || OPENCODE_DEFAULT_BASE_URL);
-                if (!rawCreds.upstreamProtocol) rawCreds.upstreamProtocol = 'auto';
-            }
-            return rawCreds;
-        }
-        if (channelId === 'codearts') {
-            const parsed = parseCodeArtsSessionInput(rawCreds);
-            if (!parsed.credentials.accessKey || !parsed.credentials.secretKey) {
-                throw new Error('华为码道凭证缺少 AccessKey (AK) 或 SecretKey (SK)');
-            }
-            return { ...rawCreds, ...parsed.credentials };
-        }
-        if (channelId === 'officeace') {
-            const parsed = parseOfficeAceSessionInput(rawCreds);
-            if (!(parsed.credentials.modelAppKey && parsed.credentials.modelAppSecret) && !(parsed.credentials.accessKey && parsed.credentials.secretKey && parsed.credentials.securityToken)) {
-                throw new Error('果办 OfficeAce 凭证缺少有效 MaaS 密钥或 STS 凭据');
-            }
-            return { ...rawCreds, ...parsed.credentials };
-        }
         if (channelId === 'doubao' || channelId === 'doubao-work') {
             const parsed = parseDoubaoSessionInput(rawCreds, { defaultProfile: channelId === 'doubao-work' ? 'desktop' : 'web' });
             if (!parsed.hasSession) {
                 throw new Error('豆包凭证缺少包含 sessionid 的有效 Cookie');
-            }
-            return { ...rawCreds, ...parsed.credentials };
-        }
-        if (channelId === 'stepcode') {
-            const parsed = parseStepCodeSessionInput(rawCreds);
-            if (!parsed.credentials.apiKey) {
-                throw new Error('StepCode 凭证缺少有效的 StepFun API Key');
-            }
-            return { ...rawCreds, ...parsed.credentials };
-        }
-        if (channelId === 'kimi-work') {
-            const parsed = parseKimiWorkSessionInput(rawCreds);
-            if (!parsed.credentials.workToken) {
-                throw new Error('Kimi Work 凭证缺少有效的 Work Token');
             }
             return { ...rawCreds, ...parsed.credentials };
         }
@@ -3703,24 +3039,10 @@ export function registerAdminChannelRoutes(app, deps) {
             }
             return { ...rawCreds, ...parsed.credentials };
         }
-        if (channelId === 'bohrium') {
-            const parsed = parseBohriumSessionInput(rawCreds);
-            if (!parsed.hasCredential) {
-                throw new Error('Bohrium 凭证缺少 brmToken 或 cpa_ API Key');
-            }
-            return { ...rawCreds, ...parsed.credentials };
-        }
         if (MAGPIE_CRED_PARSERS[channelId]) {
             const parsed = MAGPIE_CRED_PARSERS[channelId].parse(rawCreds);
             if (!parsed.hasCredential) {
                 throw new Error(MAGPIE_CRED_PARSERS[channelId].err);
-            }
-            return { ...rawCreds, ...parsed.credentials };
-        }
-        if (channelId === 'loomy') {
-            const parsed = parseLoomySessionInput(rawCreds);
-            if (!parsed.credentials.accessToken && !parsed.credentials.webSessionCookie) {
-                throw new Error('Loomy 凭证缺少 Session Token 或 loomy_web_session Cookie');
             }
             return { ...rawCreds, ...parsed.credentials };
         }
@@ -3961,7 +3283,7 @@ export function registerAdminChannelRoutes(app, deps) {
                 materializeCustomApiSeedModels(updated);
                 triggerBestEffortCustomApiModelSync(updated.id);
             }
-            else if (['opencode', 'loomy', 'officeace', 'doubao', 'doubao-work', 'stepcode', 'kimi-work', 'kiro', 'aws-quick', 'phanthy-work', 'bohrium', 'codex', 'gemini', 'antigravity'].includes(channelId)) {
+            else if (AUTO_SYNC_MODEL_CHANNELS.has(channelId)) {
                 triggerBestEffortChannelModelSync(channelId, updated.id);
             }
             triggerBestEffortQuotaProbe(channelId, updated.id);

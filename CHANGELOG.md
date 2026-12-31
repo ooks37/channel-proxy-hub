@@ -7,6 +7,25 @@ All notable releases of **Channel Proxy Hub** follow [Semantic Versioning](https
 
 ---
 
+## [v1.34.0] — 2027-01-01
+
+### 架构精简（41 → 17 核心专区）、Muse / Muse.ai 端到端修复、Token 主动滚动续期与 WorkBuddy / 小浣熊 / ZCode 自动更新加固
+
+- **全栈精简至 17 个核心可用专区，裁撤 24 个不可用或零活跃渠道**：
+  - 保留 17 个活跃主力专区：`workbuddy-cn`、`workbuddy-intl`、`zcode-cn`、`zcode-intl`、`raccoon`、`trae`、`modelscope-cn`、`qoder-cn`、`qoder-intl`、`doubao`、`doubao-work`、`aws-quick`、`phanthy-work`、`codex`、`muse`、`muse-ai`、`custom-api`。
+  - 物理删除 24 个损坏/零使用专区及其共享模块、死协议流解析器（`cloudcode-gemini` / `kiro-native` / `gemini-web`）、冗余登录方法与前端重型工作台（`cph-pod-studios.js` 裁撤 `opencode` / `codearts` 约 2,400 行，净删代码超万行）。
+  - 启动时自动幂等清理存量数据库中的退役专区残留：`global_model_routes` 失效目标、`account_quarantine_v1`、`disguise_watch_state_v1`、`protocol_watch_state_v1`、`upgrade_experience_v1` 及 `app_meta` 哨兵（保留原始账号历史表不破坏数据）。
+- **Meta Muse Code（`muse`）与 Muse.ai（`muse-ai`）端到端可用性修复**：
+  - 修复 `muse` `refreshCredentials()` 缺失 `{ credentials }` 外壳包装导致后台调度误判空令牌触发隔离的致命缺陷；修复 `executeActivity('get_balance')` 字段名错误（`credentialPatch` → `updatedCredentials`）导致新签发 `apiKey` 无法落盘的缺陷。
+  - 修复 `muse-ai` 云端浏览器登录误开返回 HTTP 401 JSON 的 `/login` 路径问题，切换至真实入口 `https://muse.ai/`；新增 `refreshCredentials()` 接入调度保活与 401 单飞刷新，自动触发 One-Tap 30/90 天静默续签与 `hatch_sess` Cookie 轮换。
+- **根治「号称自动续期实际过期」与 WorkBuddy / 小浣熊更新同步**：
+  - 重构 `channel-scheduler.js` 主动滚动续期窗口：WorkBuddy CN/Intl 提前 **5 天**（含 RT 到期前 5 天）或每 **14 天**主动滚动续期；商汤小浣熊提前 **7 天**或每 **10 天**滚动续期（彻底避免 AT/RT 同秒过期）；Qoder 提前 5 天 / 每 14 天；Codex 提前 24h / 每 7 天并修复 `lastRefresh` 缺失回退 `createdAt`；Muse / Muse.ai 每 12h 刷新保活；临期网络波动重试退避由 1 小时缩短至 **10 分钟**（距过期 <2h 时 **2 分钟**）。
+  - 修复 `workbuddy-intl` 与 `raccoon` 刷新遇临时 5xx/429 时误返回 `null` 导致误记吊销隔离的缺陷（明确区分临时异常重试 vs 401/403/invalid_grant/12153/200003 吊销，且持久化 `refreshedAt`）。
+  - 账号列表如实展示续期能力与真实剩余天数（`滚动续期`、`静态JWT·不自动续`、`Cookie·不自动续`、`自动重签·Muse`、`自动续签·One-Tap`，临期 <=72h 高亮提醒并展示 AT/RT 到期时间）。
+- **WorkBuddy / 小浣熊 / ZCode 伪装基线同步与活动接口漂移检测**：
+  - 将官方探测客户端精简至 14 个真实活跃探源（0 无效跳过源），同步内置基线至实测最新官版（`raccoon 1.3.9`、`qoder 1.2.9`、`zcode 4.2.4`、`doubao 3.52.2`、`phanthyWork 2.56.4`、`trae 3.6.46`）；WorkBuddy `X-Stainless-Package-Version` 与小浣熊 `Chrome`/`Electron` 运行时版本全部接入动态热覆写。
+  - 升级 `disguise-ai-analyzer.js` 与 `canary-verifier.js`：拆包提取与源码上下文新增覆盖活动/营销/礼包/计费端点（`/api/v1/marketing/*`、`/v2/billing/meter/*`、`/api/web/points/*` 等）与 `X-Platform` 等请求头；金丝雀验证在只读额度探活通过后同步校验 `previewActivities()`，第一时间拦截 ZCode 礼包/活动接口退化。
+
 ## [v1.33.0] — 2026-12-31
 
 ### ZCode 4.2.4 领取礼包全链路重构：修复多窗口锁死、阿里云无痕验证、多号连续补领与奖励中心

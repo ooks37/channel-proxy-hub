@@ -53,14 +53,10 @@ const VIDEO_MODEL_RE = /^(?:sora|veo|kling|runway|luma|seedance|cogvideo|hailuo|
 const MEDIA_CHANNEL_DEFS = [
   { id: 'codex', label: 'Codex (GPT Image 2)', tag: '生图 / 改图' },
   { id: 'muse-ai', label: 'Muse.ai', tag: '图 / 音画视频' },
-  { id: 'jimeng', label: '即梦 AI', tag: '图 / 视频' },
+  { id: 'muse', label: 'Muse Code', tag: '生图 / 改图' },
   { id: 'doubao', label: '豆包', tag: '图 / 视频' },
   { id: 'doubao-work', label: '豆包工作', tag: '图 / 视频' },
   { id: 'modelscope-cn', label: '魔搭国内', tag: '生图 / 改图' },
-  { id: 'modelscope-intl', label: '魔搭国际', tag: '生图 / 改图' },
-  { id: 'muse', label: 'Muse Code', tag: '生图 / 改图' },
-  { id: 'gemini', label: 'Gemini Web', tag: '生图' },
-  { id: 'mobook', label: '书灵墨宝', tag: '生图' },
   { id: 'custom-api', label: '自定义 API', tag: 'OpenAI / Veo / Sora / 可灵' },
 ];
 function adminAuthHeaders(extra = {}) {

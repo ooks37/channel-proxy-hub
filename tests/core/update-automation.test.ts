@@ -81,7 +81,7 @@ describe('persisted client check diagnostics', () => {
       const second = await run(failed, 1);
       expect(second.latest.codex).toMatchObject({ ok: false, consecutiveFailures: 2,
         version: good.codex.discovered, lastSuccessAt: first.lastSuccessAt });
-      const partial = await run({ gemini: good.gemini });
+      const partial = await run({ zcode: good.zcode });
       expect(partial.lastCheckSummary.partial).toBe(true);
       expect(partial.latest.codex).toEqual(second.latest.codex);
       expect(partial.consecutiveFailures).toBe(2);

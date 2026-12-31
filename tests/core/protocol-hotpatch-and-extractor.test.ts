@@ -21,10 +21,10 @@ afterEach(() => {
 });
 
 describe('v1.27.0 protocol hot-patch, extractor accuracy, multi-account canary & incident healing', () => {
-  it('skips VS Code built-in grammar extensions (bat/cpp/...) and extracts Kiro root product.json + kiro-agent bundle', async () => {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cph-kiro-tar-'));
+  it('skips VS Code built-in grammar extensions (bat/cpp/...) and extracts Trae root product.json + extension bundle', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cph-trae-tar-'));
     tmpDirs.push(dir);
-    const root = path.join(dir, 'Kiro', 'resources', 'app');
+    const root = path.join(dir, 'Trae', 'resources', 'app');
     // Generate 160 built-in language grammar extensions that previously starved the 140-entry tar quota
     for (const ext of ['bat', 'clojure', 'cpp', 'csharp', 'css', 'dart', 'diff', 'docker', 'fsharp', 'go', 'groovy', 'html', 'ini', 'java', 'json', 'less', 'lua', 'make', 'perl', 'php', 'pug', 'python', 'r', 'ruby', 'rust', 'scss', 'sql', 'swift', 'vb', 'xml', 'yaml']) {
       for (let i = 0; i < 6; i++) {
@@ -33,22 +33,22 @@ describe('v1.27.0 protocol hot-patch, extractor accuracy, multi-account canary &
         fs.writeFileSync(path.join(sub, i === 0 ? 'package.json' : `file${i}.json`), JSON.stringify({ name: ext, version: '10.0.0' }));
       }
     }
-    fs.writeFileSync(path.join(root, 'product.json'), JSON.stringify({ applicationName: 'kiro', version: '1.7.124', electronVersion: '37.4.0' }));
-    fs.mkdirSync(path.join(root, 'extensions', 'kiro.kiro-agent', 'dist'), { recursive: true });
+    fs.writeFileSync(path.join(root, 'product.json'), JSON.stringify({ applicationName: 'trae', version: '3.6.46', electronVersion: '37.4.0' }));
+    fs.mkdirSync(path.join(root, 'extensions', 'trae.marscode-agent', 'dist'), { recursive: true });
     fs.writeFileSync(
-      path.join(root, 'extensions', 'kiro.kiro-agent', 'dist', 'extension.js'),
-      `const ua="KiroIDE-1.7.124-hash";const h={"x-amz-target":"AmazonQDeveloperStreamingService.SendMessage","x-amzn-kiro-agent-mode":"vibe"};const u="https://q.us-east-1.amazonaws.com/generateAssistantResponse";const doc="https://kiro.dev/docs/privacy/";`,
+      path.join(root, 'extensions', 'trae.marscode-agent', 'dist', 'extension.js'),
+      `const ua="Trae/3.6.46";const h={"x-ide-version":"3.6.46","x-app-version":"3.6.46"};const u="https://api.trae.ai/v1/chat/completions";const doc="https://trae.ai/docs/privacy/";`,
     );
-    const tarFile = path.join(dir, 'kiro-ide-1.7.124-stable-linux-x64.tar.gz');
-    execFileSync('tar', ['-czf', tarFile, '-C', dir, 'Kiro']);
+    const tarFile = path.join(dir, 'trae-3.6.46-linux-x64.tar.gz');
+    execFileSync('tar', ['-czf', tarFile, '-C', dir, 'Trae']);
 
-    const sig = await extractArtifactSignals(tarFile, { key: 'kiro', version: '1.7.124' });
-    expect(sig.packageMeta?.name).toBe('kiro');
-    expect(sig.packageMeta?.version).toBe('1.7.124');
+    const sig = await extractArtifactSignals(tarFile, { key: 'trae', version: '3.6.46' });
+    expect(sig.packageMeta?.name).toBe('trae');
+    expect(sig.packageMeta?.version).toBe('3.6.46');
     expect(sig.runtimeVersions).toContain('Electron/37.4.0');
-    expect(sig.userAgents.some((u) => u.includes('KiroIDE-1.7.124'))).toBe(true);
-    expect(sig.headers.some((h) => h.includes('x-amz-target'))).toBe(true);
-    expect(sig.endpoints.some((e) => e.includes('amazonaws.com'))).toBe(true);
+    expect(sig.userAgents.some((u) => u.includes('Trae/3.6.46'))).toBe(true);
+    expect(sig.headers.some((h) => h.includes('x-ide-version'))).toBe(true);
+    expect(sig.endpoints.some((e) => e.includes('api.trae.ai'))).toBe(true);
     expect(sig.endpoints.some((e) => e.includes('/docs/'))).toBe(false);
   });
 
@@ -205,21 +205,22 @@ describe('v1.27.0 protocol hot-patch, extractor accuracy, multi-account canary &
     }
   });
 
-  it('fixes kimiCodeCli Aliyun mirror regex and retries flaky loomy probe once', async () => {
-    const kimiVer = await probeVersion('kimiCodeCli', async (url: string) => {
-      if (url.includes('pypi.org')) throw new Error('network');
-      return { ok: true, text: async () => '<a href="kimi_cli-1.54.0.tar.gz">kimi_cli-1.54.0.tar.gz</a>' };
-    });
-    expect(kimiVer).toBe('1.54.0');
-
-    let loomyTries = 0;
-    const loomyVer = await probeVersion('loomy', async () => {
-      loomyTries++;
-      if (loomyTries === 1) throw new Error('fetch failed');
-      return { ok: true, json: async () => ({ data: { version: '2.0.3' } }) };
-    });
-    expect(loomyTries).toBe(2);
-    expect(loomyVer).toBe('2.0.3');
+  it('extracts ZCode marketing/gift endpoints & headers cleanly and classifies failure categories accurately', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cph-zcode-act-'));
+    tmpDirs.push(dir);
+    const appDir = path.join(dir, 'package');
+    fs.mkdirSync(appDir, { recursive: true });
+    fs.writeFileSync(path.join(appDir, 'package.json'), JSON.stringify({ name: 'zcode', version: '4.2.5' }));
+    fs.writeFileSync(
+      path.join(appDir, 'gift.js'),
+      `const h = { "X-Platform": "desktop" }; const p1 = "/api/v1/marketing/touch"; const p2 = "/api/v1/marketing/activities/receive";`,
+    );
+    const tgz = path.join(dir, 'zcode-4.2.5.tgz');
+    execFileSync('tar', ['-czf', tgz, '-C', dir, 'package']);
+    const sig = await extractArtifactSignals(tgz, { key: 'zcode', version: '4.2.5' });
+    expect(sig.endpoints.some((e) => e.includes('/api/v1/marketing/touch'))).toBe(true);
+    expect(sig.endpoints.some((e) => e.includes('/api/v1/marketing/activities/receive'))).toBe(true);
+    expect(sig.headers.some((h) => h.includes('X-Platform'))).toBe(true);
 
     expect(classifyFailure(404, '{"error":{"type":"not_found_error","message":"model is not found"}}')).toBe('unknown');
     expect(classifyActivityFailure('旧版签到接口已下线(404)，活动流水查询失败: 登录态已过期 (401)')).toBe('auth_expired');
@@ -236,25 +237,25 @@ describe('v1.27.0 protocol hot-patch, extractor accuracy, multi-account canary &
       const scheduler = new ChannelScheduler({}, fakeAccountRepo, {}, {}, { db }, null, null, null, null);
 
       const accA = { id: 'acc-revoked-0chat', name: 'A', credentials: { refreshToken: 'r1' } };
-      const s1 = scheduler._recordPermanentRefreshStrike('codearts', accA, 'revoked', 'STS5.1806 invalid refresh token');
+      const s1 = scheduler._recordPermanentRefreshStrike('workbuddy-intl', accA, 'revoked', '12153 invalid refresh token');
       expect(s1.quarantined).toBe(false);
       expect(updates.length).toBe(0);
-      const s2 = scheduler._recordPermanentRefreshStrike('codearts', accA, 'revoked', 'STS5.1806 invalid refresh token');
+      const s2 = scheduler._recordPermanentRefreshStrike('workbuddy-intl', accA, 'revoked', '12153 invalid refresh token');
       expect(s2.quarantined).toBe(true);
       expect(updates.length).toBe(1);
       expect(updates[0].patch.enabled).toBe(false);
       expect(updates[0].patch.lastError).toContain('自动停用隔离');
 
-      db.prepare(`INSERT INTO channel_request_logs(channel_id,account_id,model,status_code,created_at,is_test) VALUES ('codearts','acc-active-chat','m',200,?,0)`).run(now - 60_000);
+      db.prepare(`INSERT INTO channel_request_logs(channel_id,account_id,model,status_code,created_at,is_test) VALUES ('workbuddy-intl','acc-active-chat','m',200,?,0)`).run(now - 60_000);
       const accB = { id: 'acc-active-chat', name: 'B', credentials: { refreshToken: 'r2' } };
-      expect(scheduler._recordPermanentRefreshStrike('codearts', accB, 'revoked', 'STS5.1806').quarantined).toBe(false);
-      expect(scheduler._recordPermanentRefreshStrike('codearts', accB, 'revoked', 'STS5.1806').quarantined).toBe(false);
+      expect(scheduler._recordPermanentRefreshStrike('workbuddy-intl', accB, 'revoked', '12153').quarantined).toBe(false);
+      expect(scheduler._recordPermanentRefreshStrike('workbuddy-intl', accB, 'revoked', '12153').quarantined).toBe(false);
       expect(updates.length).toBe(1);
 
       const accC1 = { id: 'acc-relogin', name: 'C', credentials: { refreshToken: 'old' } };
       const accC2 = { id: 'acc-relogin', name: 'C', credentials: { refreshToken: 'new' } };
-      expect(scheduler._recordPermanentRefreshStrike('codearts', accC1, 'revoked', 'STS5.1806').count).toBe(1);
-      expect(scheduler._recordPermanentRefreshStrike('codearts', accC2, 'revoked', 'STS5.1806').count).toBe(1);
+      expect(scheduler._recordPermanentRefreshStrike('workbuddy-intl', accC1, 'revoked', '12153').count).toBe(1);
+      expect(scheduler._recordPermanentRefreshStrike('workbuddy-intl', accC2, 'revoked', '12153').count).toBe(1);
       expect(updates.length).toBe(1);
     } finally {
       db.close();
@@ -276,7 +277,7 @@ describe('v1.27.0 protocol hot-patch, extractor accuracy, multi-account canary &
       webhookEnabled = false;
 
       const now = Date.now();
-      db.prepare(`INSERT INTO channel_accounts(id,channel_id,name,enabled,credentials_json,created_at,updated_at) VALUES ('ac-1','autoclaw-intl','A',0,'{}',?,?)`).run(now, now);
+      db.prepare(`INSERT INTO channel_accounts(id,channel_id,name,enabled,credentials_json,created_at,updated_at) VALUES ('ms-1','muse','M',0,'{}',?,?)`).run(now, now);
       db.prepare(`INSERT INTO channel_accounts(id,channel_id,name,enabled,credentials_json,created_at,updated_at) VALUES ('rc-1','raccoon','R',1,'{}',?,?)`).run(now, now);
       const insAct = db.prepare(`INSERT INTO channel_activity_logs(channel_id,account_id,activity_id,activity_name,success,already_completed,message,created_at) VALUES (?,?,?,?,?,?,?,?)`);
       insAct.run('raccoon', 'rc-1', 'checkin', '签到', 0, 0, '请求超时 (20000ms)', now - 3 * 86400_000);
@@ -291,8 +292,8 @@ describe('v1.27.0 protocol hot-patch, extractor accuracy, multi-account canary &
           category: 'upstream_down', needsManual: false, status: 'open', firstSeenAt: new Date(now - 3 * 86400_000).toISOString(), lastSeenAt: new Date(now - 3 * 86400_000).toISOString(),
         },
         {
-          id: 'release:deadbeef:2026-12-30T09:47:27.114Z', scope: 'release', channelId: 'autoclawIntl',
-          category: 'release', needsManual: true, status: 'open', evidence: { key: 'autoclawIntl', to: '2.9.2', status: 'no-traffic' },
+          id: 'release:deadbeef:2026-12-30T09:47:27.114Z', scope: 'release', channelId: 'muse',
+          category: 'release', needsManual: true, status: 'open', evidence: { key: 'muse', to: '1.5.5', status: 'no-traffic' },
         },
         {
           id: 'release:regressed:2026-12-30T09:47:27.114Z', scope: 'release', channelId: 'qoder',
@@ -313,10 +314,10 @@ describe('v1.27.0 protocol hot-patch, extractor accuracy, multi-account canary &
       expect(pw.getStatus().layers.needsHuman).toEqual([]);
 
       const cRes = await verifyDeployedClient({
-        key: 'autoclawIntl',
-        version: '2.9.1',
-        registry: { 'autoclaw-intl': { meta: { activities: [] } } },
-        accountRepo: { listByChannel: () => [{ id: 'ac-1', enabled: false }] },
+        key: 'muse',
+        version: '1.5.5',
+        registry: { muse: { meta: { activities: [] } } },
+        accountRepo: { listByChannel: () => [{ id: 'ms-1', enabled: false }] },
       });
       expect(cRes.status).toBe('offline_verified');
       expect(cRes.noEnabledAccounts).toBe(true);

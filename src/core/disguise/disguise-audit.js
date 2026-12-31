@@ -41,25 +41,13 @@ async function assertSafeArtifactUrl(rawUrl) {
 export const CONSTANT_SPECS = [
     { name: 'WB_CN_IDE_VERSION', file: 'src/channels/workbuddy-shared/disguise.js', key: 'workbuddyCn' },
     { name: 'WB_INTL_IDE_VERSION', file: 'src/channels/workbuddy-shared/disguise.js', key: 'workbuddyIntl' },
-    { name: 'AUTOCLAW_CN_VERSION', file: 'src/channels/autoclaw-shared/core.js', key: 'autoclawCn' },
-    { name: 'AUTOCLAW_INTL_VERSION', file: 'src/channels/autoclaw-shared/core.js', key: 'autoclawIntl' },
     { name: 'QODER_COSY_VERSION_CN', file: 'src/channels/qoder-shared/core.js', key: 'qoder' },
     { name: 'QODER_COSY_VERSION_INTL', file: 'src/channels/qoder-shared/core.js', key: 'qoder' },
     { name: 'RACCOON_CLIENT_VERSION', file: 'src/channels/raccoon/index.js', key: 'raccoon' },
-    { name: 'OPENCODE_V1_CLIENT_VERSION', file: 'src/channels/opencode/index.js', key: 'opencode' },
     { name: 'ZCODE_APP_VERSION', file: 'src/channels/zcode-shared/disguise.js', key: 'zcode' },
     { name: 'DOUBAO_DEFAULT_PC_VERSION', file: 'src/channels/doubao-shared/index.js', key: 'doubao' },
-    { name: 'CODEARTS_PLUGIN_VERSION', file: 'src/channels/codearts/index.js', key: 'codearts' },
-    { name: 'KIRO_IDE_VERSION', file: 'src/channels/kiro/index.js', key: 'kiro' },
     { name: 'TRAE_IDE_VERSION', file: 'src/channels/trae/index.js', key: 'trae' },
-    { name: 'LOOMY_APP_VERSION', file: 'src/channels/loomy/index.js', key: 'loomy' },
-    { name: 'KIMI_CODE_CLI_VERSION', file: 'src/channels/kimi-work/index.js', key: 'kimiCodeCli' },
     { name: 'MODELSCOPE_OPENAI_JS_VERSION', file: 'src/channels/modelscope-shared/core.js', key: 'openaiJs' },
-    { name: 'OPENCODE_AI_SDK_UTILS_VERSION', file: 'src/channels/opencode/index.js', key: 'aiSdkUtils' },
-    { name: 'COPILOT_DEFAULT_CHAT_VERSION', file: 'src/channels/github-copilot/index.js', key: 'githubCopilot' },
-    { name: 'CLINE_DEFAULT_VERSION', file: 'src/channels/cline/index.js', key: 'cline' },
-    { name: 'FACTORY_DEFAULT_VERSION', file: 'src/channels/factory/index.js', key: 'factory' },
-    { name: 'OPENDESIGN_CLI_VERSION', file: 'src/channels/opendesign/index.js', key: 'opendesign' },
     { name: 'MUSE_DEFAULT_VERSION', file: 'src/channels/muse/index.js', key: 'muse' },
 ];
 
@@ -69,8 +57,6 @@ export const FALLBACK_SPECS = [
     { name: 'CHROME_DISGUISE_FULL', key: 'chrome', file: 'src/core/auth/remote-browser-session.js', pattern: /CHROME_DISGUISE_FULL\s*=\s*['"]([0-9.]+)['"]/ },
     { name: 'CHROME_DISGUISE_MAJOR', key: 'chrome', file: 'src/core/auth/remote-browser-session.js', pattern: /CHROME_DISGUISE_MAJOR\s*=\s*['"]([0-9]+)['"]/ },
     { name: 'codex fallback', key: 'codex', file: 'src/channels/codex/auth.js', pattern: /getDynamicClientVersion\(\s*['"]codex['"]\s*,\s*['"]([0-9.]+)['"]\s*\)/ },
-    { name: 'antigravity fallback', key: 'antigravity', file: 'src/channels/cloudcode-shared/core.js', pattern: /getDynamicClientVersion\(\s*['"]antigravity['"]\s*,\s*['"]([0-9.]+)['"]\s*\)/ },
-    { name: 'geminiCli fallback', key: 'geminiCli', file: 'src/channels/cloudcode-shared/core.js', pattern: /getDynamicClientVersion\(\s*['"]geminiCli['"]\s*,\s*['"]([0-9.]+)['"]\s*\)/ },
 ];
 
 export const UA_SPECS = [
@@ -289,23 +275,11 @@ export async function resolveArtifactUrl(key, version) {
                 if (d?.url) return { url: d.url, size: d.size || undefined };
                 return { skipped: 'no url field in update JSON' };
             }
-            case 'autoclawCn':
-            case 'autoclawIntl': {
-                const base = key === 'autoclawIntl'
-                    ? 'https://autoglm-public-oss.z.ai/zwork/updates/production/official/win32-x64/'
-                    : 'https://autoglm.aminer.cn/zwork/updates/production/official/win32-x64/';
-                const txt = await fetchText(base + 'latest.yml', { headers: { Accept: 'text/yaml,text/plain,*/*' } });
-                const m = /url:\s*([^\s]+)\s*$/m.exec(txt);
-                if (m?.[1]) return { url: new URL(m[1], base).toString() };
-                return { skipped: 'no url in latest.yml' };
-            }
             case 'raccoon': {
                 const res = await fetchWithTimeout('https://www.xiaohuanxiong.com/download/catalog?platform=windows-x64', { redirect: 'manual', headers: { 'User-Agent': getProbeUa() } });
                 if (res.status >= 300 && res.status < 400 && res.headers.get('location')) return { url: res.headers.get('location') };
                 return { skipped: `catalog HTTP ${res.status}` };
             }
-            case 'codearts':
-                return { url: `https://marketplace.visualstudio.com/_apis/public/gallery/publishers/HuaweiCloud/vsextensions/vscode-codebot/${version}/vspackage` };
             case 'modelscopeSdk': {
                 try {
                     const d = await fetchJson('https://pypi.org/pypi/modelscope/json');
@@ -343,15 +317,6 @@ export async function resolveArtifactUrl(key, version) {
                 }
                 return { skipped: 'no dist.tarball for @qoder-ai/qodercli' };
             }
-            case 'opencode': {
-                const d = await fetchJson(`https://api.github.com/repos/anomalyco/opencode/releases/tags/v${version}`);
-                const assets = Array.isArray(d?.assets) ? d.assets : [];
-                const pick = assets.find((a) => /linux[-_.]?(?:x64|amd64).*(?:.tar.gz|.tgz|.zip)$/i.test(a?.name || '') && !/musl|baseline/i.test(a?.name || ''))
-                    || assets.find((a) => /linux[-_.]?(?:x64|amd64).*(?:.tar.gz|.tgz|.zip)$/i.test(a?.name || ''))
-                    || assets.find((a) => /(?:.tar.gz|.tgz|.zip)$/i.test(a?.name || '') && !/.sha256|.sig|.asc$/i.test(a?.name || ''))
-                    || assets[0];
-                return pick?.browser_download_url ? { url: pick.browser_download_url, size: pick.size } : { skipped: 'no release assets for tag' };
-            }
             case 'zcode': {
                 const txt = await fetchText('https://zcode.z.ai/api/v1/releases/electron/manifest?platform=windows-x86_64&channel=1', {
                     headers: { Accept: 'text/yaml,text/plain,*/*', 'X-Platform': 'windows-x86_64', 'X-Release-Channel': 'stable' },
@@ -384,8 +349,6 @@ export async function resolveArtifactUrl(key, version) {
             case 'chrome':
                 return { url: `https://storage.googleapis.com/chrome-for-testing-public/${version}/win64/chrome-win64.zip` };
             case 'codex': {
-                // Platform binary is published as the prerelease package `@openai/codex@<v>-linux-x64`;
-                // the main package tarball only holds the JS wrapper. Prefer npmmirror, fallback npmjs.
                 const safeVer = validArtifactVersion(version);
                 if (!safeVer) return { skipped: 'invalid version' };
                 for (const reg of ['https://registry.npmmirror.com', 'https://registry.npmjs.org']) {
@@ -395,40 +358,6 @@ export async function resolveArtifactUrl(key, version) {
                     } catch {}
                 }
                 return { skipped: 'no dist.tarball for codex platform package' };
-            }
-            case 'gemini':
-                return { skipped: 'no public distribution URL (Gemini Web uses live browser session)' };
-            case 'geminiCli': {
-                const safeVer = validArtifactVersion(version);
-                if (!safeVer) return { skipped: 'invalid version' };
-                for (const reg of ['https://registry.npmmirror.com', 'https://registry.npmjs.org']) {
-                    try {
-                        const d = await fetchJson(`${reg}/@google/gemini-cli/${safeVer}`);
-                        if (d?.dist?.tarball) return { url: d.dist.tarball, ...(d.dist.integrity ? { integrity: d.dist.integrity } : {}) };
-                    } catch {}
-                }
-                return { skipped: 'no dist.tarball for gemini-cli package' };
-            }
-            case 'kiro': {
-                // Prefer official Linux .tar.gz or macOS .zip archive over Windows Inno Setup .exe so
-                // native tar/unzip extracts resources/app cleanly without Windows installer unpack limits.
-                const sources = [
-                    { url: 'https://prod.download.desktop.kiro.dev/stable/metadata-linux-x64-stable.json', extRe: /\.tar\.gz$|\.tgz$/i },
-                    { url: 'https://prod.download.desktop.kiro.dev/stable/metadata-darwin-arm64-stable.json', extRe: /\.zip$/i },
-                    { url: 'https://prod.download.desktop.kiro.dev/stable/metadata-win32-x64-user-stable.json', extRe: /\.exe$|\.zip$/i },
-                ];
-                for (const src of sources) {
-                    try {
-                        const d = await fetchJson(src.url);
-                        const rels = Array.isArray(d?.releases) ? d.releases : [];
-                        const match = rels.find((r) => src.extRe.test(String(r?.updateTo?.url || '')))
-                            || rels.find((r) => !/\.(?:pem|bin|sig|asc|sha256)$/i.test(String(r?.updateTo?.url || '')));
-                        const u = match?.updateTo?.url || (src.extRe.test(String(d?.url || '')) ? d.url : null);
-                        if (u) return { url: u };
-                    }
-                    catch { /* try next platform */ }
-                }
-                return { skipped: 'no url in kiro metadata' };
             }
             case 'trae': {
                 const d = await fetchJson('https://api.trae.ai/icube/api/v1/native/version/trae/latest?platform=win32&arch=x64');
@@ -451,25 +380,6 @@ export async function resolveArtifactUrl(key, version) {
                 const u = manifest?.win32?.versions?.[0]?.url || manifest?.win32?.download?.[0]?.x64;
                 return u ? { url: u } : { skipped: 'no url in trae manifest' };
             }
-            case 'loomy': {
-                const d = await fetchJson('https://loomyad.xunfei.cn/api/v1/version/latest');
-                const u = d?.data?.downloadUrl || d?.data?.url || d?.data?.winUrl;
-                return u ? { url: u } : { skipped: 'no public installer URL in loomy version JSON' };
-            }
-            case 'kimiCodeCli': {
-                try {
-                    const d = await fetchJson('https://pypi.org/pypi/kimi-cli/json');
-                    const u = (d?.urls || []).find((x) => /\.tar\.gz$/.test(x.filename || ''))?.url || d?.urls?.[0]?.url;
-                    if (u) return { url: u };
-                }
-                catch { /* fallback to Aliyun mirror */ }
-                const html = await fetchText('https://mirrors.aliyun.com/pypi/simple/kimi-cli/', { headers: { Accept: 'text/html,*/*' } });
-                let bestUrl = null;
-                for (const m of html.matchAll(/href=["']([^"']*kimi[_-]cli-[0-9.]+(?:\.tar\.gz|-py3[^"']*\.whl))(?:#[^"']*)?["']/gi)) {
-                    bestUrl = new URL(m[1], 'https://mirrors.aliyun.com/pypi/simple/kimi-cli/').toString();
-                }
-                return bestUrl ? { url: bestUrl } : { skipped: 'no sdist url in pypi metadata' };
-            }
             case 'openaiJs': {
                 const safeVer = validArtifactVersion(version);
                 if (!safeVer) return { skipped: 'invalid version' };
@@ -481,60 +391,7 @@ export async function resolveArtifactUrl(key, version) {
                 }
                 return { skipped: 'no dist.tarball for openai package' };
             }
-            case 'aiSdkUtils': {
-                const safeVer = validArtifactVersion(version);
-                if (!safeVer) return { skipped: 'invalid version' };
-                for (const reg of ['https://registry.npmmirror.com', 'https://registry.npmjs.org']) {
-                    try {
-                        const d = await fetchJson(`${reg}/@ai-sdk/provider-utils/${safeVer}`);
-                        if (d?.dist?.tarball) return { url: d.dist.tarball };
-                    } catch {}
-                }
-                return { skipped: 'no dist.tarball for @ai-sdk/provider-utils package' };
-            }
-            case 'githubCopilot': {
-                const safeVer = validArtifactVersion(version);
-                if (!safeVer) return { skipped: 'invalid version' };
-                return { url: `https://marketplace.visualstudio.com/_apis/public/gallery/publishers/GitHub/vsextensions/copilot-chat/${safeVer}/vspackage` };
-            }
-            case 'cline': {
-                const safeVer = validArtifactVersion(version);
-                if (!safeVer) return { skipped: 'invalid version' };
-                return { url: `https://marketplace.visualstudio.com/_apis/public/gallery/publishers/saoudrizwan/vsextensions/claude-dev/${safeVer}/vspackage` };
-            }
-            case 'factory': {
-                const safeVer = validArtifactVersion(version);
-                const candidates = [];
-                for (const reg of ['https://registry.npmmirror.com', 'https://registry.npmjs.org']) {
-                    if (safeVer) candidates.push(`${reg}/droid/${safeVer}`);
-                    candidates.push(`${reg}/droid/latest`);
-                }
-                for (const u of candidates) {
-                    try {
-                        const d = await fetchJson(u);
-                        if (d?.dist?.tarball) return { url: d.dist.tarball, ...(d.dist.integrity ? { integrity: d.dist.integrity } : {}) };
-                    } catch {}
-                }
-                return { skipped: 'no dist.tarball for droid package' };
-            }
-            case 'opendesign': {
-                const safeVer = validArtifactVersion(version);
-                const candidates = [];
-                for (const reg of ['https://registry.npmmirror.com', 'https://registry.npmjs.org']) {
-                    if (safeVer) candidates.push(`${reg}/opencode-opendesign-auth/${safeVer}`);
-                    candidates.push(`${reg}/opencode-opendesign-auth/latest`);
-                }
-                for (const u of candidates) {
-                    try {
-                        const d = await fetchJson(u);
-                        if (d?.dist?.tarball) return { url: d.dist.tarball, ...(d.dist.integrity ? { integrity: d.dist.integrity } : {}) };
-                    } catch {}
-                }
-                return { skipped: 'no dist.tarball for opencode-opendesign-auth package' };
-            }
             case 'muse': {
-                // @muse-code/sdk versions in lockstep with the Muse Code CLI binary (X.Y.Z matches X.Y.Z-R...)
-                // and ships MSP schema fingerprint + protocol declarations (~358KB vs ~562MB raw binary).
                 const baseVer = validArtifactVersion(String(version || '').split('-')[0]);
                 const candidates = [];
                 for (const reg of ['https://registry.npmmirror.com', 'https://registry.npmjs.org']) {
@@ -549,8 +406,6 @@ export async function resolveArtifactUrl(key, version) {
                 }
                 return { skipped: 'no dist.tarball for @muse-code/sdk package' };
             }
-            case 'antigravity':
-                return { skipped: 'no public distribution URL (agy manual binary)' };
             default:
                 return { skipped: 'unknown client key' };
         }

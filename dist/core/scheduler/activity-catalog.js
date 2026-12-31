@@ -179,44 +179,6 @@ const ACTIVITY_CLASSIFICATION = {
         rewards_summary: { scheduleKind: 'query', frequency: 'on_demand', frequencyLabel: '奖励中心', windowHint: '查询国际站奖励中心邀请任务与奖励记录', recommendedCron: '' },
         get_captcha_config: { scheduleKind: 'query', frequency: 'on_demand', frequencyLabel: '运维配置', windowHint: '获取国际站验证码配置', recommendedCron: '' },
     },
-    'autoclaw-cn': {
-        checkin: {
-            scheduleKind: 'daily_checkin',
-            frequency: 'daily',
-            frequencyLabel: '每日签到',
-            windowHint: '每日积分签到，建议 09:12 自动执行',
-            recommendedCron: '12 9 * * *',
-            isPrimaryCheckin: true,
-        },
-        promotion_probe: {
-            scheduleKind: 'scheduled_recurring',
-            frequency: 'daily',
-            frequencyLabel: '长期活动福利',
-            windowHint: '每日/每周登录活跃福利探测与触发，建议 09:16',
-            recommendedCron: '16 9 * * *',
-        },
-        get_balance: { scheduleKind: 'query', frequency: 'on_demand', frequencyLabel: '余额查询', windowHint: '探测积分钱包与过期时间', recommendedCron: '' },
-        user_profile: { scheduleKind: 'query', frequency: 'on_demand', frequencyLabel: '状态校验', windowHint: '探测登录态与用户资料', recommendedCron: '' },
-    },
-    'autoclaw-intl': {
-        checkin: {
-            scheduleKind: 'daily_checkin',
-            frequency: 'daily',
-            frequencyLabel: '每日签到',
-            windowHint: '国际版每日积分签到，建议 09:14 自动执行',
-            recommendedCron: '14 9 * * *',
-            isPrimaryCheckin: true,
-        },
-        promotion_probe: {
-            scheduleKind: 'scheduled_recurring',
-            frequency: 'daily',
-            frequencyLabel: '长期活动福利',
-            windowHint: '国际版登录活跃福利探测与触发，建议 09:18',
-            recommendedCron: '18 9 * * *',
-        },
-        get_balance: { scheduleKind: 'query', frequency: 'on_demand', frequencyLabel: '余额查询', windowHint: '探测国际版积分钱包与过期时间', recommendedCron: '' },
-        user_profile: { scheduleKind: 'query', frequency: 'on_demand', frequencyLabel: '状态校验', windowHint: '探测国际版登录态与用户资料', recommendedCron: '' },
-    },
     raccoon: {
         checkin: {
             scheduleKind: 'daily_checkin',
@@ -258,69 +220,6 @@ const ACTIVITY_CLASSIFICATION = {
         },
         probe_balance: { scheduleKind: 'query', frequency: 'on_demand', frequencyLabel: '余额查询', windowHint: '令牌探活与魔粒余额查询', recommendedCron: '' },
     },
-    'modelscope-intl': {
-        checkin: {
-            scheduleKind: 'daily_checkin',
-            frequency: 'daily',
-            frequencyLabel: '每日签到',
-            windowHint: '国际版每日魔粒签到与余额同步，建议 09:30 自动执行',
-            recommendedCron: '30 9 * * *',
-            isPrimaryCheckin: true,
-        },
-        probe_balance: { scheduleKind: 'query', frequency: 'on_demand', frequencyLabel: '余额查询', windowHint: '令牌探活与魔粒余额查询', recommendedCron: '' },
-    },
-    codearts: {
-        daily_checkin: {
-            scheduleKind: 'daily_checkin',
-            frequency: 'daily',
-            frequencyLabel: '每日签到',
-            windowHint: '华为码道每日签到领积分，建议 09:18 自动执行',
-            recommendedCron: '18 9 * * *',
-            isPrimaryCheckin: true,
-        },
-        get_balance: { scheduleKind: 'query', frequency: 'on_demand', frequencyLabel: '余额查询', windowHint: '查询积分套餐余额与模型目录', recommendedCron: '' },
-        caller_identity: { scheduleKind: 'query', frequency: 'on_demand', frequencyLabel: '身份校验', windowHint: '校验华为云账号身份', recommendedCron: '' },
-    },
-    loomy: {
-        daily_checkin: {
-            scheduleKind: 'daily_checkin',
-            frequency: 'daily',
-            frequencyLabel: '每日签到',
-            windowHint: '每日 00:00（北京时间）重置，签到领取 5000 每日积分（当日有效），建议 09:10 自动执行',
-            recommendedCron: '10 9 * * *',
-            isPrimaryCheckin: true,
-        },
-        onboarding_tasks: {
-            scheduleKind: 'one_time',
-            frequency: 'once',
-            frequencyLabel: '一次性任务',
-            windowHint: '新手引导任务自动领取可直领奖励，单号领完即永久跳过',
-            recommendedCron: '',
-        },
-        first_login_grant: { scheduleKind: 'one_time', frequency: 'once', frequencyLabel: '一次性活动', windowHint: '新账号首次登录积分初始化，单号仅触发一次', recommendedCron: '' },
-        get_balance: { scheduleKind: 'query', frequency: 'on_demand', frequencyLabel: '积分余额', windowHint: '查询个人永久/每日积分、团队积分、签到状态及桌宠打工进度', recommendedCron: '' },
-    },
-    opencode: {
-        probe_balance: { scheduleKind: 'query', frequency: 'on_demand', frequencyLabel: '连通性校验', windowHint: '校验官方 OpenCode Zen API Key 与可用模型目录', recommendedCron: '' },
-    },
-    officeace: {
-        daily_checkin: {
-            scheduleKind: 'daily_checkin',
-            frequency: 'daily',
-            frequencyLabel: '每日签到',
-            windowHint: '果办每日签到领活动积分（V11-HMAC-SHA256 幂等领取），建议 09:18 自动执行',
-            recommendedCron: '18 9 * * *',
-            isPrimaryCheckin: true,
-        },
-        claim_trial: {
-            scheduleKind: 'one_time',
-            frequency: 'once',
-            frequencyLabel: '一次性活动',
-            windowHint: '免费开通 30 天个人体验版（500 积分 + 200 次搜索），已开通自动跳过',
-            recommendedCron: '',
-        },
-        get_balance: { scheduleKind: 'query', frequency: 'on_demand', frequencyLabel: '积分查询', windowHint: '查询套餐桶+活动桶积分与到期时间，同步 FEFO 路由', recommendedCron: '' },
-    },
     doubao: {
         get_balance: { scheduleKind: 'query', frequency: 'on_demand', frequencyLabel: '会话与额度', windowHint: '校验豆包 Cookie 活性并查询订阅额度', recommendedCron: '' },
     },
@@ -335,26 +234,11 @@ const ACTIVITY_CLASSIFICATION = {
         },
         get_balance: { scheduleKind: 'query', frequency: 'on_demand', frequencyLabel: '额度监控', windowHint: '查询 5h/7d/月度/奖励窗口与实时工作模式模型目录', recommendedCron: '' },
     },
-    stepcode: {
-        get_balance: { scheduleKind: 'query', frequency: 'on_demand', frequencyLabel: '额度查询', windowHint: '查询 Step Plan 5h/7d 窗口、按量余额及活动赠送积分', recommendedCron: '' },
-    },
-    kiro: {
-        get_balance: { scheduleKind: 'query', frequency: 'on_demand', frequencyLabel: '额度查询', windowHint: '查询 Kiro / Amazon Q Developer 账户额度与可用模型', recommendedCron: '' },
-    },
     codex: {
         get_balance: { scheduleKind: 'query', frequency: 'on_demand', frequencyLabel: '额度查询', windowHint: '查询 ChatGPT 订阅 Codex 使用窗口与 credits 余额', recommendedCron: '' },
     },
-    gemini: {
-        get_balance: { scheduleKind: 'query', frequency: 'on_demand', frequencyLabel: '额度查询', windowHint: '校验 Gemini Web 会话 Cookie、同步模型目录并查询 5 小时/每周用量与模型配额', recommendedCron: '' },
-    },
-    antigravity: {
-        get_balance: { scheduleKind: 'query', frequency: 'on_demand', frequencyLabel: '额度查询', windowHint: '查询 Antigravity / Google Cloud Code Assist 配额桶与重置时间', recommendedCron: '' },
-    },
     'aws-quick': {
         get_balance: { scheduleKind: 'query', frequency: 'on_demand', frequencyLabel: '额度查询', windowHint: '查询 Amazon Quick 月度/会话额度与账户可用模型档位', recommendedCron: '' },
-    },
-    'kimi-work': {
-        get_balance: { scheduleKind: 'query', frequency: 'on_demand', frequencyLabel: '额度查询', windowHint: '查询 Kimi 月度共享额度使用率并探活 agent-gw 通道', recommendedCron: '' },
     },
     'phanthy-work': {
         daily_checkin: {
@@ -401,95 +285,12 @@ const ACTIVITY_CLASSIFICATION = {
             recommendedCron: '',
         },
     },
-    bohrium: {
-        daily_checkin: {
-            scheduleKind: 'daily_checkin',
-            frequency: 'daily',
-            frequencyLabel: '每日 5 项任务',
-            windowHint: '北京时间每日 00:00 重置，自动领取并点亮 Web/客户端/文献阅读/学术写作/App 五项社区任务，建议 09:08 执行',
-            recommendedCron: '8 9 * * *',
-            isPrimaryCheckin: true,
-        },
-        academic_writing_reward: {
-            scheduleKind: 'one_time',
-            frequency: 'once',
-            frequencyLabel: '学术写作 2万光子',
-            windowHint: '学术写作升级赠送 20,000 光子一次性礼包，新号入库自动领取，领完永久跳过',
-            recommendedCron: '',
-        },
-        desktop_register_gift: {
-            scheduleKind: 'one_time',
-            frequency: 'once',
-            frequencyLabel: '桌面首登 1万光子',
-            windowHint: 'scix-desktop 桌面端首登注册赠送 10,000 光子一次性礼包，单号领完即跳过',
-            recommendedCron: '',
-        },
-        novice_tasks: {
-            scheduleKind: 'one_time',
-            frequency: 'once',
-            frequencyLabel: '新手 7 项礼包',
-            windowHint: '会员场景 7 项新手成长任务（200 光子 + 7 天 Plus 体验会员），动作上报 + 真实业务回退，完成后跳过',
-            recommendedCron: '',
-        },
-        invite_activity: {
-            scheduleKind: 'scheduled_recurring',
-            frequency: 'daily',
-            frequencyLabel: '邀请活跃档补齐',
-            windowHint: '受邀账号（status=bound）在 7×24h 窗口内自动补齐 1 次/6 次有效对话里程碑（5,000 + 5,000 光子）',
-            recommendedCron: '14 9 * * *',
-        },
-        get_invite_info: {
-            scheduleKind: 'query',
-            frequency: 'on_demand',
-            frequencyLabel: '专属邀请码',
-            windowHint: '获取当前账号的玻尔邀请码与 /bohrscience/invite 链接（双向最高 10,000 光子），缓存至账号卡片一键复制',
-            recommendedCron: '',
-        },
-        get_balance: {
-            scheduleKind: 'query',
-            frequency: 'on_demand',
-            frequencyLabel: '光子余额明细',
-            windowHint: '查询本月套餐光子、额外光子、光子包到期日、会员等级与邀请进度',
-            recommendedCron: '',
-        },
-    },
     muse: {
         get_balance: { scheduleKind: 'query', frequency: 'on_demand', frequencyLabel: 'Muse 订阅额度', windowHint: '查询 5h/7d 窗口用量与套餐信息', recommendedCron: '' },
     },
-    'github-copilot': {
-        get_balance: { scheduleKind: 'query', frequency: 'on_demand', frequencyLabel: 'Copilot 配额', windowHint: '查询月度 Premium 请求/积分余量与重置日期', recommendedCron: '' },
-    },
-    'minimax-code-cn': {
-        checkin: { scheduleKind: 'daily_checkin', frequency: 'daily', frequencyLabel: '每日签到', windowHint: '每日领取 MiniMax Code 免费签到积分，建议 09:06 自动执行', recommendedCron: '6 9 * * *', isPrimaryCheckin: true },
-        get_balance: { scheduleKind: 'query', frequency: 'on_demand', frequencyLabel: '积分与 M Plan', windowHint: '查询积分余额与 M Plan 周期余量', recommendedCron: '' },
-    },
-    'minimax-code-intl': {
-        checkin: { scheduleKind: 'daily_checkin', frequency: 'daily', frequencyLabel: '每日签到', windowHint: '每日领取 MiniMax Code 国际版签到积分（需满足活动资格）', recommendedCron: '8 9 * * *', isPrimaryCheckin: true },
-        get_balance: { scheduleKind: 'query', frequency: 'on_demand', frequencyLabel: 'Credits & M Plan', windowHint: '查询国际版积分余额与 M Plan 周期余量', recommendedCron: '' },
-    },
-    mobook: {
-        checkin: { scheduleKind: 'daily_checkin', frequency: 'daily', frequencyLabel: '每日签到', windowHint: '每日领取书灵墨宝签到墨滴，建议 09:10 自动执行', recommendedCron: '10 9 * * *', isPrimaryCheckin: true },
-        get_balance: { scheduleKind: 'query', frequency: 'on_demand', frequencyLabel: '墨滴余额', windowHint: '查询书灵墨宝可用墨滴余额', recommendedCron: '' },
-    },
-    meoo: {
-        checkin: { scheduleKind: 'daily_checkin', frequency: 'daily', frequencyLabel: '每日登录积分', windowHint: '每日领取秒悟 Meoo 登录赠送积分（需网页 Cookie）', recommendedCron: '12 9 * * *', isPrimaryCheckin: true },
-        get_balance: { scheduleKind: 'query', frequency: 'on_demand', frequencyLabel: '积分与批次', windowHint: '查询秒悟可用积分与 7 天/周期过期批次', recommendedCron: '' },
-    },
-    bailucode: {
-        checkin: { scheduleKind: 'daily_checkin', frequency: 'daily', frequencyLabel: '每日签到', windowHint: '使用白鹿通行证 Cookie 领取每日编码签到额度', recommendedCron: '14 9 * * *', isPrimaryCheckin: true },
-        get_balance: { scheduleKind: 'query', frequency: 'on_demand', frequencyLabel: '通行证额度', windowHint: '查询白鹿 API 平台 Token 额度与定向包余额', recommendedCron: '' },
-    },
-    opendesign: {
-        get_balance: { scheduleKind: 'query', frequency: 'on_demand', frequencyLabel: 'Design Plan 额度', windowHint: '查询 5h/7d 信用窗口与美元钱包余额', recommendedCron: '' },
-    },
-    cline: {
-        get_balance: { scheduleKind: 'query', frequency: 'on_demand', frequencyLabel: 'Cline 余额/限额', windowHint: '查询 Cline USD 余额及 ClinePass 周期限额', recommendedCron: '' },
-    },
-    factory: {
-        get_balance: { scheduleKind: 'query', frequency: 'on_demand', frequencyLabel: 'Factory 订阅限额', windowHint: '查询 Standard/Core 5h/7d/30d 窗口与 Extra Usage', recommendedCron: '' },
-    },
-    nous: {
-        get_balance: { scheduleKind: 'query', frequency: 'on_demand', frequencyLabel: 'Nous 连通探测', windowHint: '探活推理 JWT 与实时模型数', recommendedCron: '' },
+    'muse-ai': {
+        keepalive: { scheduleKind: 'daily_checkin', frequency: 'daily', frequencyLabel: '每日保活', windowHint: '轮换 muse.ai Cookie、触发 One-Tap 续签并唤醒云端 VM，建议每日两次', recommendedCron: '25 4,16 * * *', isPrimaryCheckin: true },
+        check_session: { scheduleKind: 'query', frequency: 'on_demand', frequencyLabel: '会话与 VM 状态', windowHint: '只读探测 muse.ai 登录态与云端工作区运行状态', recommendedCron: '' },
     },
 };
 

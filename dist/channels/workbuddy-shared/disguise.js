@@ -151,7 +151,7 @@ export function buildWorkBuddyChatHeaders(account, edition, opts = {}) {
         'X-Stainless-Retry-Count': '0',
         'X-Stainless-Timeout': '1200',
         'X-Stainless-Lang': 'js',
-        'X-Stainless-Package-Version': '6.25.0',
+        'X-Stainless-Package-Version': getDynamicRuntimeVersion(edition === 'intl' ? 'workbuddyIntl' : 'workbuddyCn', 'openai_js', '6.25.0'),
         'X-Stainless-OS': 'Windows',
         'X-Stainless-Arch': 'x64',
         'X-Stainless-Runtime': 'node',

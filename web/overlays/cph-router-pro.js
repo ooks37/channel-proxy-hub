@@ -1,5 +1,5 @@
 /* ZYAPI Flagship Global Router Command Center (v3 — Master-Detail Workbench, Drag-Reorder Pipeline, Telemetry & Dry-Run Simulator) */
-import { createVisibility } from './cph-visibility.js?v=1.33.0';
+import { createVisibility } from './cph-visibility.js?v=1.34.0';
 
 const ROUTE_STRATEGIES = [
   { value: 'channel-then-expiry', short: '顺位 · 舱内策略', label: '按渠道顺位优先（舱内尊重各分舱选号/权重策略）', pill: 'blue', desc: '按 P1→P2→P3 顺位逐级兜底；进入目标分舱后自动执行该分舱配置的选号策略（如按账号权重 Weighted-RR / FEFO / 低延迟）。' , plain: '先用 P1，P1 不行才用 P2，依次往后兜底。' },
@@ -32,7 +32,7 @@ const CTX_SIM_PRESETS = [
   { label: '800K 极限(1M档)', tokens: 800000 },
 ];
 
-export const CANONICAL_PREFIXES = ['pro/', 'sn-', 'trae-', 'zaicoding_', 'zai_', 'anthropic/', 'openai/', 'google/', 'deepseek-ai/', 'qwen/', 'meta-llama/', 'z-ai/', 'raccoon/', 'workbuddy-cn/', 'workbuddy-intl/', 'zcode-cn/', 'zcode-intl/', 'autoclaw-cn/', 'autoclaw-intl/', 'modelscope-cn/', 'modelscope-intl/', 'qoder-cn/', 'qoder-intl/', 'codearts/', 'huawei/', 'loomy/', 'imodel/', 'imodel-anthropic/', 'opencode/', 'officeace/', 'doubao/', 'doubao-work/', 'stepcode/', 'kimi-work/', 'kiro/', 'aws-quick/', 'phanthy-work/', 'bohrium/', 'bohr/', 'codex/', 'chatgpt/', 'gemini/', 'antigravity/', 'agy/', 'muse/', 'muse-ai/', 'github-copilot/', 'copilot/', 'minimax-code-cn/', 'minimax-code-intl/', 'minimax-code/', 'mobook/', 'meoo/', 'bailucode/', 'opendesign/', 'cline/', 'factory/', 'nous/', 'nous-portal/', 'jimeng/'];
+export const CANONICAL_PREFIXES = ['pro/', 'sn-', 'trae-', 'zaicoding_', 'zai_', 'anthropic/', 'openai/', 'google/', 'deepseek-ai/', 'qwen/', 'meta-llama/', 'z-ai/', 'raccoon/', 'workbuddy-cn/', 'workbuddy-intl/', 'zcode-cn/', 'zcode-intl/', 'modelscope-cn/', 'qoder-cn/', 'qoder-intl/', 'doubao/', 'doubao-work/', 'aws-quick/', 'phanthy-work/', 'codex/', 'chatgpt/', 'muse/', 'muse-ai/'];
 
 export function modelOptionLabel(m) {
   const uid = String(m?.upstreamId || m?.modelId || '').trim();
@@ -44,7 +44,7 @@ export function normalizeCanonicalModelKey(raw) {
   return String(raw || '')
     .trim()
     .toLowerCase()
-    .replace(/^(pro\/|sn\-|trae\-|zaicoding\_|zai\_|anthropic\/|openai\/|google\/|deepseek\-ai\/|qwen\/|meta\-llama\/|z\-ai\/|raccoon\/|workbuddy\-cn\/|workbuddy\-intl\/|zcode\-cn\/|zcode\-intl\/|autoclaw\-cn\/|autoclaw\-intl\/|modelscope\-cn\/|modelscope\-intl\/|qoder\-cn\/|qoder\-intl\/|codearts\/|huawei\/|loomy\/|imodel\/|imodel\-anthropic\/|opencode\/|officeace\/|doubao\/|doubao\-work\/|stepcode\/|kimi\-work\/|kiro\/|aws\-quick\/|phanthy\-work\/|bohrium\/|bohr\/|codex\/|chatgpt\/|gemini\/|antigravity\/|agy\/|muse\/|muse\-ai\/|github\-copilot\/|copilot\/|minimax\-code\-cn\/|minimax\-code\-intl\/|minimax\-code\/|mobook\/|meoo\/|bailucode\/|opendesign\/|cline\/|factory\/|nous\/|nous\-portal\/|jimeng\/)/, '')
+    .replace(/^(pro\/|sn\-|trae\-|zaicoding\_|zai\_|anthropic\/|openai\/|google\/|deepseek\-ai\/|qwen\/|meta\-llama\/|z\-ai\/|raccoon\/|workbuddy\-cn\/|workbuddy\-intl\/|zcode\-cn\/|zcode\-intl\/|modelscope\-cn\/|qoder\-cn\/|qoder\-intl\/|doubao\/|doubao\-work\/|aws\-quick\/|phanthy\-work\/|codex\/|chatgpt\/|muse\/|muse\-ai\/)/, '')
     .replace(/-(p|sg|1017|solo|free)$/, '')
     .replace(/-(1017|sg)$/, '')
     .replace(/(\d)-(\d)/g, '$1.$2')

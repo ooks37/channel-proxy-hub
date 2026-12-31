@@ -4,7 +4,7 @@ import { sanitizeToolHistory } from '../../core/disguise/history-sanitizer.js';
 import { parseUpstreamQuotaCooldownMs } from '../../core/router/quota-cooldown.js';
 import { isContextLengthError } from '../../core/router/context-window.js';
 import { getDynamicClientVersion } from '../../core/disguise/version-sync.js';
-export const TRAE_IDE_VERSION = '3.6.38';
+export const TRAE_IDE_VERSION = '3.6.46';
 export function getTraeIdeVersion() {
     return getDynamicClientVersion('trae', TRAE_IDE_VERSION);
 }
@@ -17,7 +17,7 @@ export const TRAE_APP_ID = '6eefa01c-1036-4c7e-9ca5-d891f63bfcd8';
 export const TRAE_DEVICE_BRAND = '83DG';
 export const TRAE_DEVICE_NAME = 'DESKTOP-CPASOLO';
 export const TRAE_OS_VERSION = 'Windows 11 Pro';
-export const TRAE_CLIENT_UA = 'Trae/3.6.38';
+export const TRAE_CLIENT_UA = 'Trae/3.6.46';
 export const TRAE_CHAT_HOST = 'https://trae-api-cn.mchost.guru';
 export const TRAE_UG_HOST = 'https://api.trae.cn';
 export const TRAE_SOLO_CLIENT_ID = 'en1oxy7wnw8j9n';

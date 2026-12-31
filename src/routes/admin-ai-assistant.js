@@ -45,7 +45,7 @@ const ASSISTANT_TOOLS = [
         type: 'function',
         function: {
             name: 'probe_channel_activities',
-            description: '实时联网探测指定专区账号当前可领取的活动与奖励窗口（仅对支持 previewActivities 的专区生效，例如 workbuddy-cn、zcode-cn、zcode-intl、autoclaw-cn、autoclaw-intl、raccoon）。',
+            description: '实时联网探测指定专区账号当前可领取的活动与奖励窗口（仅对支持 previewActivities 的专区生效，例如 workbuddy-cn、workbuddy-intl、zcode-cn、zcode-intl、raccoon）。',
             parameters: {
                 type: 'object',
                 properties: {
