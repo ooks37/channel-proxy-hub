@@ -1,9 +1,10 @@
-import { AddRoute } from './cph-add-route.js?v=1.27.2';
-import { healthPanel } from './cph-update-health.js?v=1.27.2';
-import { createVisibility } from './cph-visibility.js?v=1.27.2';
+import { quotaLines, quotaWindow } from './cph-quota-windows.js?v=1.27.3';
+import { AddRoute } from './cph-add-route.js?v=1.27.3';
+import { healthPanel } from './cph-update-health.js?v=1.27.3';
+import { createVisibility } from './cph-visibility.js?v=1.27.3';
 /* Auto-compiled via @vue/compiler-sfc 3.5.46 */
-import { create_CreditTokenRatioTab } from './cph-ratio-calc.js?v=1.27.2';
-export { create_GlobalRouterView } from './cph-router-pro.js?v=1.27.2';
+import { create_CreditTokenRatioTab } from './cph-ratio-calc.js?v=1.27.3';
+export { create_GlobalRouterView } from './cph-router-pro.js?v=1.27.3';
 // ── Shared UX helpers (single source for version / units / danger confirms / skeleton / pager) ──
 function checkinOutcome(res) {
   return `本次成功 ${res.totalSucceeded || 0} · 今日已完成 ${res.skippedAlreadyDone || 0} · 无活动或不适用 ${res.totalSkipped || 0} · 暂缓 ${res.totalDeferred || 0} · 失败 ${res.totalFailed || 0}`;
@@ -7800,7 +7801,7 @@ export function create_CreditsHubView() {
           const isLow = !a.unlimited && !isFree && a.remainCredits != null && (
             (a.totalCredits != null && a.totalCredits > 0 && (a.remainCredits / a.totalCredits) <= 0.2) ||
             (billingKind === 'token_1to1' && a.remainCredits <= 1_000_000) ||
-            (billingKind !== 'token_1to1' && a.remainCredits <= 100)
+            (a.channelId !== 'codex' && billingKind !== 'token_1to1' && a.remainCredits <= 100)
           );
           return {
             ...a,
@@ -7811,6 +7812,7 @@ export function create_CreditsHubView() {
             isExpiring,
             isLow,
             packages: Array.isArray(a.packages) ? a.packages : [],
+            quotaLines: quotaLines(a.packages),
           };
         });
       });
@@ -8654,7 +8656,9 @@ export function create_CreditsHubView() {
                                       ]),
                                     ]),
                                     h('td', { class: 'tabular mono' }, [
-                                      acc.unlimited
+                                      acc.quotaLines
+                                        ? h('div', { style: { whiteSpace: 'pre-line', fontSize: '12px', lineHeight: '1.5', overflowWrap: 'anywhere' } }, acc.quotaLines)
+                                        : acc.unlimited
                                         ? h('span', { class: 'pill green' }, '无限额')
                                         : acc.remainCredits != null
                                           ? h('div', null, [
@@ -8715,6 +8719,11 @@ export function create_CreditsHubView() {
                                     h('td', { colspan: accColspan }, [
                                       h('div', { class: 'cph-cr-pkg-grid' },
                                         acc.packages.map((pkg, pIdx) => {
+                                          const windowInfo = quotaWindow(pkg);
+                                          if (windowInfo) return h('div', { key: pIdx, class: 'cph-cr-pkg-item' }, [
+                                            h('strong', null, `${windowInfo.label} · ${windowInfo.value}`),
+                                            h('div', { class: 'text-muted' }, windowInfo.time),
+                                          ]);
                                           const pExp = expiryInfo(pkg.expiresAt);
                                           const isUrgent = Boolean(pkg.expiresAt && Number(pkg.expiresAt) > Date.now() && Number(pkg.expiresAt) <= Date.now() + 7 * 86400_000);
                                           return h('div', { key: pIdx, class: wt(['cph-cr-pkg-item', { urgent: isUrgent }]) }, [

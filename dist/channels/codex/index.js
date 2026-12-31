@@ -154,7 +154,9 @@ export function quotaUpdateFromUsage(data) {
     };
     const addWindow = (w, prefix = '') => {
         if (!w || typeof w !== 'object') return;
-        const usedRaw = Number(w.used_percent ?? w.usedPercent ?? w.usedPercentage ?? NaN);
+        const value = w.used_percent ?? w.usedPercent ?? w.usedPercentage;
+        if (typeof value !== 'number' && !(typeof value === 'string' && value.trim())) return;
+        const usedRaw = Number(value);
         if (!Number.isFinite(usedRaw) || usedRaw < 0) return;
         const used = clampPct(usedRaw);
         const secs = Number(w.limit_window_seconds ?? w.limitWindowSeconds ?? w.window_seconds ?? NaN);
@@ -163,6 +165,10 @@ export function quotaUpdateFromUsage(data) {
             ? Math.round(rawMins)
             : (Number.isFinite(secs) && secs > 0 ? Math.max(1, Math.round(secs / 60)) : NaN);
         const label = Number.isFinite(mins) ? `${mins} 分钟窗口` : '窗口';
+        const delay = Number(w.reset_after_seconds ?? w.resetAfterSeconds);
+        const rawReset = w.reset_at ?? w.resetAt;
+        const resetAt = epochMs(rawReset) || (typeof rawReset === 'string' && rawReset.includes('T') && Date.parse(rawReset))
+            || (Number.isFinite(delay) && delay > 0 ? Date.now() + delay * 1000 : null);
         const remain = 100 - used;
         parts.push(`${prefix}${label}已用 ${used}%`);
         maxUsed = maxUsed == null ? used : Math.max(maxUsed, used);
@@ -171,7 +177,9 @@ export function quotaUpdateFromUsage(data) {
             remain,
             total: 100,
             used,
-            ...(epochMs(w.reset_at ?? w.resetAt) ? { expiryAt: epochMs(w.reset_at ?? w.resetAt) } : {}),
+            unit: '%',
+            ...(Number.isFinite(mins) ? { windowMinutes: mins } : {}),
+            ...(resetAt ? { expiryAt: resetAt, resetAt } : {}),
         });
     };
     // Official /backend-api/wham/usage schema: rate_limit.{primary_window,secondary_window}
@@ -250,10 +258,11 @@ export function quotaUpdateFromUsage(data) {
         quotaUpdate: {
             planName,
             remainKnown,
+            remainCredits: remain,
             remain,
             total: remainKnown ? 100 : null,
-            ...(remainKnown ? { used: maxUsed } : {}),
-            ...(packages.length > 0 ? { packages } : {}),
+            used: maxUsed,
+            packages,
         },
     };
 }

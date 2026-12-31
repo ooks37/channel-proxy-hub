@@ -192,6 +192,8 @@ export function createDoubaoChannel(transport) {
                         remainKnown: quotaInfo.remainKnown,
                         ...(quotaInfo.remainKnown ? { remain: quotaInfo.remain, remainCredits: quotaInfo.remain, total: quotaInfo.total, used: quotaInfo.used } : {}),
                         planName: quotaInfo.planName,
+                        packages: quotaInfo.windows.filter(w => !w.unlimited && Number.isFinite(w.usedPercent) && /(?:5 小时|近 7 天)$/.test(w.label))
+                            .map(w => ({ name: w.label, total: 100, remain: Math.max(0, 100 - w.usedPercent), used: w.usedPercent })),
                         updatedAt: Date.now(),
                     }
                     : { remainKnown: false, updatedAt: Date.now() };

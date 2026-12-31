@@ -1727,6 +1727,8 @@ export class StatsRepo {
                             total: tot != null ? Math.round(tot * 100) / 100 : null,
                             used: usd != null ? Math.round(usd * 100) / 100 : null,
                             expiresAt: exp > 0 ? exp : null,
+                            ...(pkg?.windowMinutes ? { windowMinutes: pkg.windowMinutes } : {}),
+                            ...(pkg?.resetAt || pkg?.expiryAt ? { resetAt: pkg.resetAt || pkg.expiryAt } : {}),
                         });
                     }
                     if (exp > now && rem > 0) {
