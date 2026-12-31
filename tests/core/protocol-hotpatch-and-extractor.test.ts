@@ -6,6 +6,7 @@ import { execFileSync } from 'node:child_process';
 import { createDatabase } from '../../src/db/index.js';
 import { DisguiseWatchManager } from '../../src/core/disguise/disguise-watch-manager.js';
 import { ProtocolWatchManager, classifyActivityFailure, classifyFailure } from '../../src/core/disguise/protocol-watch-manager.js';
+import { ChannelScheduler } from '../../src/core/scheduler/channel-scheduler.js';
 import { ProtocolSyncManager, applyRuntimeProtocolOverrides, getDynamicRuntimeVersion } from '../../src/core/disguise/protocol-sync-manager.js';
 import { verifyDeployedClient } from '../../src/core/disguise/canary-verifier.js';
 import { extractArtifactSignals } from '../../src/core/disguise/disguise-ai-analyzer.js';
@@ -192,5 +193,105 @@ describe('v1.27.0 protocol hot-patch, extractor accuracy, multi-account canary &
 
     expect(classifyFailure(404, '{"error":{"type":"not_found_error","message":"model is not found"}}')).toBe('unknown');
     expect(classifyActivityFailure('旧版签到接口已下线(404)，活动流水查询失败: 登录态已过期 (401)')).toBe('auth_expired');
+  });
+
+  it('auto-quarantines permanently revoked 0-traffic accounts while protecting active chat accounts', () => {
+    const db = createDatabase(':memory:');
+    try {
+      const now = Date.now();
+      const updates: Array<{ ch: string; id: string; patch: any }> = [];
+      const fakeAccountRepo = {
+        update: (ch: string, id: string, patch: any) => { updates.push({ ch, id, patch }); },
+      };
+      const scheduler = new ChannelScheduler({}, fakeAccountRepo, {}, {}, { db }, null, null, null, null);
+
+      const accA = { id: 'acc-revoked-0chat', name: 'A', credentials: { refreshToken: 'r1' } };
+      const s1 = scheduler._recordPermanentRefreshStrike('codearts', accA, 'revoked', 'STS5.1806 invalid refresh token');
+      expect(s1.quarantined).toBe(false);
+      expect(updates.length).toBe(0);
+      const s2 = scheduler._recordPermanentRefreshStrike('codearts', accA, 'revoked', 'STS5.1806 invalid refresh token');
+      expect(s2.quarantined).toBe(true);
+      expect(updates.length).toBe(1);
+      expect(updates[0].patch.enabled).toBe(false);
+      expect(updates[0].patch.lastError).toContain('自动停用隔离');
+
+      db.prepare(`INSERT INTO channel_request_logs(channel_id,account_id,model,status_code,created_at,is_test) VALUES ('codearts','acc-active-chat','m',200,?,0)`).run(now - 60_000);
+      const accB = { id: 'acc-active-chat', name: 'B', credentials: { refreshToken: 'r2' } };
+      expect(scheduler._recordPermanentRefreshStrike('codearts', accB, 'revoked', 'STS5.1806').quarantined).toBe(false);
+      expect(scheduler._recordPermanentRefreshStrike('codearts', accB, 'revoked', 'STS5.1806').quarantined).toBe(false);
+      expect(updates.length).toBe(1);
+
+      const accC1 = { id: 'acc-relogin', name: 'C', credentials: { refreshToken: 'old' } };
+      const accC2 = { id: 'acc-relogin', name: 'C', credentials: { refreshToken: 'new' } };
+      expect(scheduler._recordPermanentRefreshStrike('codearts', accC1, 'revoked', 'STS5.1806').count).toBe(1);
+      expect(scheduler._recordPermanentRefreshStrike('codearts', accC2, 'revoked', 'STS5.1806').count).toBe(1);
+      expect(updates.length).toBe(1);
+    } finally {
+      db.close();
+    }
+  });
+
+  it('suppresses false webhookWarning, resolves stale >24h upstream_down, and unlocks no-traffic releases with 0 enabled accounts', async () => {
+    const db = createDatabase(':memory:');
+    try {
+      let webhookEnabled = false;
+      const pw = new ProtocolWatchManager({
+        db,
+        getSettings: () => ({ alertWebhookEnabled: webhookEnabled, alertWebhookUrl: '' }),
+      });
+
+      expect(pw.getStatus().webhookWarning).toBeNull();
+      webhookEnabled = true;
+      expect(pw.getStatus().webhookWarning).toContain('未填写有效地址');
+      webhookEnabled = false;
+
+      const now = Date.now();
+      db.prepare(`INSERT INTO channel_accounts(id,channel_id,name,enabled,credentials_json,created_at,updated_at) VALUES ('ac-1','autoclaw-intl','A',0,'{}',?,?)`).run(now, now);
+      db.prepare(`INSERT INTO channel_accounts(id,channel_id,name,enabled,credentials_json,created_at,updated_at) VALUES ('rc-1','raccoon','R',1,'{}',?,?)`).run(now, now);
+      const insAct = db.prepare(`INSERT INTO channel_activity_logs(channel_id,account_id,activity_id,activity_name,success,already_completed,message,created_at) VALUES (?,?,?,?,?,?,?,?)`);
+      insAct.run('raccoon', 'rc-1', 'checkin', '签到', 0, 0, '请求超时 (20000ms)', now - 3 * 86400_000);
+      insAct.run('raccoon', 'rc-1', 'checkin', '签到', 0, 0, '请求超时 (20000ms)', now - 3 * 86400_000 + 1000);
+      insAct.run('raccoon', 'rc-1', 'checkin', '签到', 0, 0, '请求超时 (20000ms)', now - 3 * 86400_000 + 2000);
+      insAct.run('raccoon', 'rc-1', 'checkin', '签到', 1, 0, '签到成功', now - 3600_000);
+
+      const st = pw._readState();
+      st.incidents.push(
+        {
+          id: 'activity:raccoon:checkin:upstream_down', scope: 'activity', channelId: 'raccoon', activityId: 'checkin',
+          category: 'upstream_down', needsManual: false, status: 'open', firstSeenAt: new Date(now - 3 * 86400_000).toISOString(), lastSeenAt: new Date(now - 3 * 86400_000).toISOString(),
+        },
+        {
+          id: 'release:deadbeef:2026-12-30T09:47:27.114Z', scope: 'release', channelId: 'autoclawIntl',
+          category: 'release', needsManual: true, status: 'open', evidence: { key: 'autoclawIntl', to: '2.9.2', status: 'no-traffic' },
+        },
+        {
+          id: 'release:regressed:2026-12-30T09:47:27.114Z', scope: 'release', channelId: 'qoder',
+          category: 'release', needsManual: true, status: 'open', evidence: { key: 'qoder', to: '1.2.8', status: 'regression' },
+        },
+      );
+      pw._save(st);
+
+      await pw.runCheck({ trigger: 'manual' });
+      const after = pw.getStatus();
+      const openIds = after.layers.needsHuman.map((i: any) => i.id);
+      expect(openIds).not.toContain('activity:raccoon:checkin:upstream_down');
+      expect(openIds).not.toContain('release:deadbeef:2026-12-30T09:47:27.114Z');
+      expect(openIds).toContain('release:regressed:2026-12-30T09:47:27.114Z');
+
+      pw.performAction({ action: 'resolve', id: 'release:regressed:2026-12-30T09:47:27.114Z' });
+      expect(pw.getStatus().layers.usable.health).toBe('green');
+      expect(pw.getStatus().layers.needsHuman).toEqual([]);
+
+      const cRes = await verifyDeployedClient({
+        key: 'autoclawIntl',
+        version: '2.9.1',
+        registry: { 'autoclaw-intl': { meta: { activities: [] } } },
+        accountRepo: { listByChannel: () => [{ id: 'ac-1', enabled: false }] },
+      });
+      expect(cRes.status).toBe('offline_verified');
+      expect(cRes.noEnabledAccounts).toBe(true);
+    } finally {
+      db.close();
+    }
   });
 });

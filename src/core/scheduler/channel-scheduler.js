@@ -420,6 +420,7 @@ export class ChannelScheduler {
     recovering = new Map();
     catchupStats = new Map();
     proactiveRefreshBackoffUntil = new Map();
+    revocationStrikesMem = new Map();
     runningActivities = new Set();
     proactiveRefreshJob = null;
     logRetentionJob = null;
@@ -722,6 +723,90 @@ export class ChannelScheduler {
             void this.runProactiveTokenRefreshPass(true);
         }, { timezone: 'Asia/Shanghai' });
     }
+    _revocationCredHash(acc) {
+        try {
+            return crypto.createHash('sha256').update(JSON.stringify(acc?.credentials || {})).digest('hex').slice(0, 16);
+        }
+        catch {
+            return '';
+        }
+    }
+    _readRevocationStrikes() {
+        const db = this.statsRepo?.db;
+        if (!db?.prepare) {
+            return Object.fromEntries(this.revocationStrikesMem.entries());
+        }
+        try {
+            const row = db.prepare('SELECT value FROM app_meta WHERE key = ?').get('account_refresh_revocation_v1');
+            if (!row?.value) return {};
+            const parsed = JSON.parse(row.value);
+            return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
+        }
+        catch {
+            return {};
+        }
+    }
+    _writeRevocationStrikes(map) {
+        const db = this.statsRepo?.db;
+        if (!db?.prepare) {
+            this.revocationStrikesMem = new Map(Object.entries(map || {}));
+            return;
+        }
+        try {
+            db.prepare('INSERT OR REPLACE INTO app_meta (key, value) VALUES (?, ?)').run('account_refresh_revocation_v1', JSON.stringify(map || {}));
+        }
+        catch {
+            // best-effort persistence
+        }
+    }
+    _clearRevocationStrike(accountId) {
+        if (!accountId) return;
+        const map = this._readRevocationStrikes();
+        if (Object.prototype.hasOwnProperty.call(map, accountId)) {
+            delete map[accountId];
+            this._writeRevocationStrikes(map);
+        }
+    }
+    _hasRecentLiveChatSuccess(accountId, windowMs = 24 * 3600_000) {
+        const db = this.statsRepo?.db;
+        if (!db?.prepare || !accountId) return false;
+        try {
+            const row = db.prepare(
+                `SELECT count(*) AS cnt FROM channel_request_logs
+                 WHERE account_id = ? AND created_at >= ? AND status_code BETWEEN 200 AND 299
+                   AND COALESCE(is_test, 0) = 0`,
+            ).get(accountId, Date.now() - windowMs);
+            return Number(row?.cnt || 0) > 0;
+        }
+        catch {
+            return false;
+        }
+    }
+    _recordPermanentRefreshStrike(channelId, acc, kind, errMsg = '') {
+        const threshold = kind === 'revoked' ? 2 : 3;
+        const map = this._readRevocationStrikes();
+        const credHash = this._revocationCredHash(acc);
+        const prev = map[acc.id];
+        const sameCreds = Boolean(prev && prev.credHash === credHash);
+        const count = (sameCreds ? Number(prev.count || 0) : 0) + 1;
+        const now = Date.now();
+        if (count >= threshold && !this._hasRecentLiveChatSuccess(acc.id, 24 * 3600_000)) {
+            delete map[acc.id];
+            this._writeRevocationStrikes(map);
+            this.proactiveRefreshBackoffUntil.delete(acc.id);
+            const reasonSuffix = errMsg ? `（${String(errMsg).slice(0, 120)}）` : '';
+            this.accountRepo.update(channelId, acc.id, {
+                enabled: false,
+                cooldownUntil: null,
+                lastError: `刷新令牌已吊销/失效，已自动停用隔离（凭据已保留，重新登录后自动恢复）${reasonSuffix}`,
+            });
+            try { this.agentFactory?.evictAccount?.(channelId, acc.id); } catch {}
+            return { quarantined: true, count, threshold };
+        }
+        map[acc.id] = { count, kind, credHash, updatedAt: now };
+        this._writeRevocationStrikes(map);
+        return { quarantined: false, count, threshold };
+    }
     async runProactiveTokenRefreshPass(isScheduled = false) {
         if (this.proactiveRefreshRunning)
             return { checked: 0, refreshed: 0, failed: 0 };
@@ -765,27 +850,55 @@ export class ChannelScheduler {
                         if (result?.credentials) {
                             refreshed++;
                             this.proactiveRefreshBackoffUntil.delete(acc.id);
+                            this._clearRevocationStrike(acc.id);
                         }
                         else {
                             failed++;
-                            this.proactiveRefreshBackoffUntil.set(acc.id, Date.now() + 2 * 3600_000);
-                            this.accountRepo.update(channelId, acc.id, {
-                                lastError: '后台自动续期返回空令牌（刷新令牌可能已吊销，请重新登录，2 小时后重试）',
-                            });
-                            void this.notifier?.notify({
-                                event: 'token_refresh_failed',
-                                level: 'critical',
-                                targetId: acc.id,
-                                title: `[${channelId}] 自动续期失败，需要人工重登`,
-                                message: `账号 ${latestAcc.name} (${acc.id}) 自动续期返回空令牌，请尽快前往面板重新登录。`,
-                                details: { channelId, accountId: acc.id, accountName: latestAcc.name },
-                            });
+                            const strike = this._recordPermanentRefreshStrike(channelId, latestAcc, 'empty_token', '自动续期返回空令牌');
+                            if (strike.quarantined) {
+                                void this.notifier?.notify({
+                                    event: 'token_refresh_failed',
+                                    level: 'info',
+                                    targetId: acc.id,
+                                    title: `[${channelId}] 已自动停用失效账号`,
+                                    message: `账号 ${latestAcc.name} (${acc.id}) 连续 ${strike.count} 次自动续期返回空令牌且近 24h 无成功对话，已自动停用隔离并保留凭据。`,
+                                    details: { channelId, accountId: acc.id, accountName: latestAcc.name, quarantined: true },
+                                });
+                            }
+                            else {
+                                this.proactiveRefreshBackoffUntil.set(acc.id, Date.now() + 2 * 3600_000);
+                                this.accountRepo.update(channelId, acc.id, {
+                                    lastError: '后台自动续期返回空令牌（刷新令牌可能已吊销，请重新登录，2 小时后重试）',
+                                });
+                                void this.notifier?.notify({
+                                    event: 'token_refresh_failed',
+                                    level: 'critical',
+                                    targetId: acc.id,
+                                    title: `[${channelId}] 自动续期失败，需要人工重登`,
+                                    message: `账号 ${latestAcc.name} (${acc.id}) 自动续期返回空令牌，请尽快前往面板重新登录。`,
+                                    details: { channelId, accountId: acc.id, accountName: latestAcc.name },
+                                });
+                            }
                         }
                     }
                     catch (err) {
                         failed++;
                         const errMsg = err?.message || String(err);
                         const isPermanentRevoked = /STS5\.1806|refresh token has been used|invalid_grant|expiredrefreshtoken|token[_\s-]?revoked|refresh token.*(?:expired|invalid|revoked)/i.test(errMsg);
+                        if (isPermanentRevoked) {
+                            const strike = this._recordPermanentRefreshStrike(channelId, latestAcc, 'revoked', errMsg);
+                            if (strike.quarantined) {
+                                void this.notifier?.notify({
+                                    event: 'token_refresh_failed',
+                                    level: 'info',
+                                    targetId: acc.id,
+                                    title: `[${channelId}] 已自动停用失效账号`,
+                                    message: `账号 ${latestAcc.name} (${acc.id}) 刷新令牌已吊销/失效且近 24h 无成功对话，已自动停用隔离并保留凭据。`,
+                                    details: { channelId, accountId: acc.id, accountName: latestAcc.name, quarantined: true },
+                                });
+                                continue;
+                            }
+                        }
                         const backoffMs = isPermanentRevoked ? 12 * 3600_000 : 3600_000;
                         this.proactiveRefreshBackoffUntil.set(acc.id, Date.now() + backoffMs);
                         this.accountRepo.update(channelId, acc.id, {

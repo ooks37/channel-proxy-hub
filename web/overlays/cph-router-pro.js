@@ -1,5 +1,5 @@
 /* ZYAPI Flagship Global Router Command Center (v3 — Master-Detail Workbench, Drag-Reorder Pipeline, Telemetry & Dry-Run Simulator) */
-import { createVisibility } from './cph-visibility.js?v=1.27.0';
+import { createVisibility } from './cph-visibility.js?v=1.27.1';
 
 const ROUTE_STRATEGIES = [
   { value: 'channel-then-expiry', short: '顺位 · 舱内策略', label: '按渠道顺位优先（舱内尊重各分舱选号/权重策略）', pill: 'blue', desc: '按 P1→P2→P3 顺位逐级兜底；进入目标分舱后自动执行该分舱配置的选号策略（如按账号权重 Weighted-RR / FEFO / 低延迟）。' , plain: '先用 P1，P1 不行才用 P2，依次往后兜底。' },
@@ -587,7 +587,9 @@ export function create_GlobalRouterView() {
         if (enabledT.length === 0) return true;
         const st = getRouteStat(r);
         if (st.requests24h >= 5 && st.successRate24h != null && st.successRate24h < 0.9) return true;
-        return enabledT.some((t) => invalidPin(t) || enabledAccountsForChannel(t.channelId) === 0 || isTargetBlocked(t.channelId, t.upstreamModel));
+        if (enabledT.some((t) => invalidPin(t))) return true;
+        const usableT = enabledT.filter((t) => enabledAccountsForChannel(t.channelId) > 0 && !isTargetBlocked(t.channelId, t.upstreamModel));
+        return usableT.length === 0;
       }
 
       const kpiMetrics = computed(() => {

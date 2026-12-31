@@ -7,6 +7,20 @@ All notable releases of **Channel Proxy Hub** follow [Semantic Versioning](https
 
 ---
 
+## [v1.27.1] — 2026-12-31
+
+### 零误报静默巡检与永久失效账号自动隔离
+
+- **永久吊销账号自动停用隔离（`channel-scheduler.js`）**：
+  - 持久化记录单账号连续刷新令牌吊销次数（`account_refresh_revocation_v1`，凭据变更或续期成功自动清零）；对连续 2 次明确不可逆吊销（`STS5.1806` / `invalid_grant` / `token_revoked` 等）或连续 3 次返回空令牌且近 24 小时无成功对话流量的账号，自动停用隔离（保留全部凭据与余额记录供后续重登恢复），从根源阻断失效账号每日刷屏 401 签到失败与无限期 `auth_expired` 告警。
+- **零噪声协议巡检与告警消退（`protocol-watch-manager.js`、`canary-verifier.js`、`cph-router-pro.js`）**：
+  - `webhookWarning` 仅在用户主动开启 `alertWebhookEnabled` 且缺少地址时提示，静默模式下不再在控制台常驻红框警告；无开放告警且已有巡检/活动记录时总状态显示健康绿灯。
+  - `upstream_down` / `rate_limited` 等瞬态活动异常仅在近 24h 且最新运行仍失败时告警，过时历史超时或已被新主因替代的旧告警自动消退。
+  - 已打开的 `no-traffic` 发布锁定在映射渠道全部无启用账号（零线上暴露风险）时自动解除锁定（仍严格保留 `regression` / `degraded` 人工复核门禁）。
+  - 多目标故障转移路由在仍有健康可用目标且无失效固定绑定时不再因单个停用备选渠道误报“路由告警”。
+- **探测稳定性加固（`version-sync.js`）**：
+  - `loomy` 官方版本探测升级为 3 次指数退避重试 + `Connection: close` + 12s 超时，消除并发开机巡检偶发 `fetch failed`。
+
 ## [v1.27.0] — 2026-12-31
 
 ### 反代协议热补丁引擎、安装包提取精度修复、28 路官方版本探测与多账号金丝雀自愈

@@ -377,10 +377,13 @@ export async function probeVersion(key, fetcher) {
     }
     if (key === 'loomy') {
         let lastErr = null;
-        for (let attempt = 0; attempt < 2; attempt++) {
+        const backoffs = [600, 1500];
+        const isTest = process.env.NODE_ENV === 'test' || Boolean(process.env.VITEST);
+        for (let attempt = 0; attempt < 3; attempt++) {
             try {
                 const res = await f('https://loomyad.xunfei.cn/api/v1/version/latest', {
-                    headers: { Accept: 'application/json', 'User-Agent': ua },
+                    headers: { Accept: 'application/json', 'User-Agent': ua, Connection: 'close' },
+                    signal: typeof AbortSignal?.timeout === 'function' ? AbortSignal.timeout(12_000) : undefined,
                 });
                 if (!res.ok) throw new Error(`HTTP ${res.status}`);
                 const data = await res.json();
@@ -390,6 +393,9 @@ export async function probeVersion(key, fetcher) {
             }
             catch (err) {
                 lastErr = err;
+                if (attempt < backoffs.length && !isTest) {
+                    await new Promise((r) => setTimeout(r, backoffs[attempt]));
+                }
             }
         }
         throw lastErr || new Error('loomy_probe_failed');

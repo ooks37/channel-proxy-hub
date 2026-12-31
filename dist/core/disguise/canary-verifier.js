@@ -235,9 +235,13 @@ export async function verifyDeployedClient({ key, version, registry, accountRepo
         };
     }
     if (offlineOnly) {
+        const noEnabledAccounts = channels.length > 0 && channels.every((c) => c.status === 'no_enabled_accounts');
         return {
             status: 'offline_verified',
-            summary: `已完成离线配置与请求头校验（映射渠道暂无启用账号）`,
+            noEnabledAccounts,
+            summary: noEnabledAccounts
+                ? '已完成离线配置与请求头校验（映射渠道暂无启用账号）'
+                : '已完成离线配置与请求头校验',
             channels,
             at,
             durationMs: Date.now() - started,

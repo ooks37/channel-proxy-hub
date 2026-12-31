@@ -16938,9 +16938,12 @@ test("112. Protocol Hot-Patch Engine, 28-Client Probes, Extractor Grammar Filter
         ps.upsertClientProtocol({ key: "opendesign", version: "0.2.0" }, { source: "disguise-deploy" });
         assert.equal(getOpenDesignUa(), "opencode-opendesign-auth/0.2.0");
 
-        // 2. Incident classifier fixes
+        // 2. Incident classifier fixes & zero-noise alert lifecycle (v1.27.1)
         assert.equal(classifyFailure(404, '{"type":"error","error":{"type":"not_found_error","message":"model is not found"}}'), "unknown");
         assert.equal(classifyActivityFailure("旧版签到接口已下线(404)，活动流水查询失败: 登录态已过期 (401)"), "auth_expired");
+        assert.equal(pw.getStatus().webhookWarning, null, "webhookWarning must be null when alertWebhookEnabled is false");
+        const routerJs = fsMod.readFileSync(new URL("../dist/web/assets/cph-router-pro.js", import.meta.url), "utf8");
+        assert.ok(routerJs.includes("usableT.length === 0"), "cph-router-pro.js must check usableT.length === 0 for multi-target routes");
     } finally {
         resetDynamicClientVersions();
         db.close();

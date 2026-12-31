@@ -5,6 +5,7 @@
 // they become pending-repair incidents for a human. Baselines store structure only, no secrets.
 import crypto from 'node:crypto';
 import { verifyRelease } from './release-verification.js';
+import { BUILTIN_CLIENT_CATALOG } from './protocol-sync-manager.js';
 import { getClientVersionSnapshot, setDynamicClientVersion } from './version-sync.js';
 import { ACTIVITY_ENDPOINT_CATALOG, allEndpointStates, endpointStateFor, probeEndpoint, rollbackEndpoint, saveEndpointConfig, switchEndpoint, syncActivityEndpointCache } from './activity-endpoints.js';
 
@@ -172,11 +173,17 @@ export class ProtocolWatchManager {
     for (const r of state.releases || []) delete r.restorePoint;
     const open = state.incidents.filter((i) => i.status === 'open');
     const manual = open.filter((i) => i.needsManual);
-    const health = manual.length ? 'red' : open.length ? 'yellow' : !state.summary?.totalRequests ? 'unknown' : 'green';
+    const hasObservations = Boolean(state.summary?.totalRequests || state.activitySummary?.total || state.lastCheckAt);
+    const health = manual.length ? 'red' : open.length ? 'yellow' : !hasObservations ? 'unknown' : 'green';
+    const gs = (() => { try { return this.getSettings?.() || {}; } catch { return {}; } })();
+    const webhookConfigured = this.webhookConfigured();
+    const webhookWarning = (gs.alertWebhookEnabled && !webhookConfigured)
+      ? '已开启 Webhook 通知但未填写有效地址，请补全或关闭通知开关。'
+      : null;
     return {
       ok: true, config, running: this._running, nextRunAt: this._nextRunAt,
-      webhookConfigured: this.webhookConfigured(),
-      webhookWarning: this.webhookConfigured() ? null : '通知 Webhook 未配置，告警发不出去，只能在设置页看待处理项。',
+      webhookConfigured,
+      webhookWarning,
       layers: {
         usable: { health, lastCheckAt: state.lastCheckAt, summary: state.summary, channels: state.channels },
         autoActions: {
@@ -612,6 +619,7 @@ export class ProtocolWatchManager {
         )?.all(actSince) || [];
       } catch { activityReadOk = false; }
       const byAct = {};
+      const recent24hCutoff = Date.now() - 24 * 3600_000;
       for (const r of actRows) {
         const accIdStr = String(r.account_id || '');
         const chStat = channelAccountStats.get(String(r.channel_id || ''));
@@ -622,24 +630,32 @@ export class ProtocolWatchManager {
         const a = byAct[key] || (byAct[key] = {
           channelId: String(r.channel_id), activityId: String(r.activity_id),
           activityName: r.activity_name || r.activity_id, total: 0, ok: 0,
-          recentOkStreak: 0, streakBroken: false, latestByAccount: new Map(), failedAccounts: new Set(), failedDays: new Set(),
-          categories: {}, accounts: new Set(), days: new Set(), sample: null,
+          recentOkStreak: 0, streakBroken: false, latestByAccount: new Map(), latestCatByAccount: new Map(),
+          failedAccounts: new Set(), failedDays: new Set(),
+          categories: {}, recent24hCategories: {}, accounts: new Set(), days: new Set(), sample: null,
         });
         a.total++;
         a.accounts.add(String(r.account_id || ''));
         a.days.add(new Date(Number(r.created_at) + 8 * 3600_000).toISOString().slice(0, 10));
-        if (!a.latestByAccount.has(accIdStr)) a.latestByAccount.set(accIdStr, Boolean(r.success || r.already_completed || !classifyActivityFailure(r.message)));
+        const rowCat = (r.success || r.already_completed) ? null : classifyActivityFailure(r.message);
+        if (!a.latestByAccount.has(accIdStr)) {
+          a.latestByAccount.set(accIdStr, Boolean(r.success || r.already_completed || !rowCat));
+          a.latestCatByAccount.set(accIdStr, rowCat);
+        }
         if (r.success || r.already_completed) {
           a.ok++;
           if (!a.streakBroken) a.recentOkStreak++;
         }
         else {
-          const cat = classifyActivityFailure(r.message);
+          const cat = rowCat;
           if (cat) {
             a.streakBroken = true;
             a.failedAccounts.add(accIdStr);
             a.failedDays.add(new Date(Number(r.created_at) + 8 * 3600000).toISOString().slice(0,10));
             a.categories[cat] = (a.categories[cat] || 0) + 1;
+            if (Number(r.created_at) >= recent24hCutoff) {
+              a.recent24hCategories[cat] = (a.recent24hCategories[cat] || 0) + 1;
+            }
             if (!a.sample && r.message) a.sample = redact(r.message);
           } else {
             a.ok++; // normal no-claim outcome
@@ -649,6 +665,7 @@ export class ProtocolWatchManager {
       }
       const activities = {};
       let actTotal = 0, actOk = 0;
+      const TRANSIENT_ACT_CATS = new Set(['upstream_down', 'rate_limited']);
       for (const [key, a] of Object.entries(byAct)) {
         actTotal += a.total; actOk += a.ok;
         const failures = a.total - a.ok;
@@ -659,8 +676,13 @@ export class ProtocolWatchManager {
         const pendingAccounts = [...a.latestByAccount.values()].filter(ok => !ok).length;
         const tracked = channelAccountStats.has(a.channelId);
         const recentlyRecovered = a.recentOkStreak >= 2 && (!tracked || !pendingAccounts);
+        const latestCategories = [...new Set([...a.latestCatByAccount.values()].filter(Boolean))];
         let problem = !recentlyRecovered && failures >= 3 && dominant && dominantCount >= Math.max(3, failures * 0.5) && rate < 0.8 ? dominant : null;
         if (problem === 'endpoint_gone' && a.failedAccounts.size < 2 && a.failedDays.size < 2) problem = null;
+        if (problem && TRANSIENT_ACT_CATS.has(problem)) {
+          const recentHits = Number(a.recent24hCategories[problem] || 0);
+          if (recentHits === 0 || !latestCategories.includes(problem)) problem = null;
+        }
         const obsKey = `act:${key}`;
         const obs = (state.observations[obsKey] || []).slice(-2);
         obs.push(problem); state.observations[obsKey] = obs;
@@ -670,7 +692,8 @@ export class ProtocolWatchManager {
           channelId: a.channelId, activityId: a.activityId, activityName: a.activityName,
           total: a.total, ok: a.ok, failures, pendingAccounts, accounts: a.accounts.size, days: a.days.size,
           successRate: rate == null ? null : Math.round(rate * 1000) / 1000,
-          categories: a.categories, dominantCategory: problem,
+          categories: a.categories, recent24hCategories: a.recent24hCategories, latestCategories,
+          dominantCategory: problem,
           status: a.total < 3 ? 'no-traffic' : healthy ? 'healthy' : problem ? 'problem' : 'degraded',
           sample: problem ? a.sample : null,
           endpoint: endpointStateFor(this.db, a.channelId),
@@ -740,7 +763,12 @@ export class ProtocolWatchManager {
           } else {
             const actState = activities[`${inc.channelId}:${inc.activityId}`];
             const catCount = Number(actState?.categories?.[inc.category] || 0);
-            if (activityReadOk && ((actState && (actState.failures === 0 || catCount === 0)) || (!actState && actRows.length < 30000))) {
+            const recent24hCount = Number(actState?.recent24hCategories?.[inc.category] || 0);
+            const latestCats = Array.isArray(actState?.latestCategories) ? actState.latestCategories : [];
+            const isTransientCat = TRANSIENT_ACT_CATS.has(inc.category);
+            const transientCleared = Boolean(actState && isTransientCat && (recent24hCount === 0 || !latestCats.includes(inc.category)));
+            const categorySuperseded = Boolean(actState && inc.category && actState.dominantCategory && inc.category !== actState.dominantCategory && recent24hCount === 0);
+            if (activityReadOk && ((actState && (actState.failures === 0 || catCount === 0 || transientCleared || categorySuperseded)) || (!actState && actRows.length < 30000))) {
               inc.status = 'resolved';
               inc.resolvedAt = nowIso;
               this._audit(state, {
@@ -748,7 +776,7 @@ export class ProtocolWatchManager {
                 channelId: inc.channelId,
                 activityId: inc.activityId,
                 category: inc.category,
-                note: !actState ? 'no-enabled-failures-in-window' : actState.failures === 0 ? 'non-fatal-cleared' : 'category-superseded',
+                note: !actState ? 'no-enabled-failures-in-window' : actState.failures === 0 ? 'non-fatal-cleared' : transientCleared ? 'transient-cleared' : 'category-superseded',
               });
             }
           }
@@ -874,24 +902,35 @@ export class ProtocolWatchManager {
         }
       }
 
-      // Re-verify existing stale open `no-traffic` release incidents via active canary: if the live version
-      // passes a real read-only upstream probe now, close the deadlock cleanly (never touches regression/degraded reviews).
-      if (typeof this.onReverifyRelease === 'function') {
-        const snapClients = getClientVersionSnapshot().clients || {};
-        for (const inc of state.incidents) {
-          if (inc.scope === 'release' && inc.status === 'open' && inc.evidence?.status === 'no-traffic' && inc.evidence?.key && inc.evidence?.to) {
-            if (snapClients[inc.evidence.key]?.activeVersion !== inc.evidence.to) continue;
-            try {
-              const re = await this.onReverifyRelease(inc.evidence.key, inc.evidence.to);
-              if (re?.status === 'passed') {
-                inc.status = 'resolved';
-                inc.resolvedAt = nowIso;
-                inc.evidence.canary = { status: re.status, summary: re.summary || '', at: re.at || nowIso };
-                this._audit(state, { type: 'release-canary-reverified', id: inc.id, key: inc.evidence.key, to: inc.evidence.to });
-              }
-            } catch { /* keep open */ }
-          }
+      // Re-verify existing stale open `no-traffic` release incidents: close cleanly when either
+      // (a) all mapped channels currently have 0 enabled accounts (zero live exposure), or
+      // (b) live active canary passes now (never touches regression/degraded reviews).
+      const snapClients = getClientVersionSnapshot().clients || {};
+      for (const inc of state.incidents) {
+        if (inc.scope !== 'release' || inc.status !== 'open' || inc.evidence?.status !== 'no-traffic' || !inc.evidence?.key || !inc.evidence?.to) continue;
+        const catalogEntry = BUILTIN_CLIENT_CATALOG.find((c) => c.key === inc.evidence.key);
+        const mappedIds = (catalogEntry?.channelIds || [catalogEntry?.channelId]).filter((id) => id && id !== '*');
+        const zeroEnabledAccounts = channelAccountStats.size > 0
+          && mappedIds.length > 0
+          && mappedIds.every((cid) => (channelAccountStats.get(cid)?.enabled || 0) === 0);
+        if (zeroEnabledAccounts) {
+          inc.status = 'resolved';
+          inc.resolvedAt = nowIso;
+          inc.evidence.canary = { status: 'no-enabled-accounts', summary: '映射渠道当前无启用账号，无线上暴露风险，已自动解除锁定', at: nowIso };
+          this._audit(state, { type: 'release-no-enabled-accounts', id: inc.id, key: inc.evidence.key, to: inc.evidence.to });
+          continue;
         }
+        if (typeof this.onReverifyRelease !== 'function') continue;
+        if (snapClients[inc.evidence.key]?.activeVersion !== inc.evidence.to) continue;
+        try {
+          const re = await this.onReverifyRelease(inc.evidence.key, inc.evidence.to);
+          if (re?.status === 'passed' || (re?.status === 'offline_verified' && re?.noEnabledAccounts === true)) {
+            inc.status = 'resolved';
+            inc.resolvedAt = nowIso;
+            inc.evidence.canary = { status: re.noEnabledAccounts ? 'no-enabled-accounts' : re.status, summary: re.summary || '', at: re.at || nowIso };
+            this._audit(state, { type: re.noEnabledAccounts ? 'release-no-enabled-accounts' : 'release-canary-reverified', id: inc.id, key: inc.evidence.key, to: inc.evidence.to });
+          }
+        } catch { /* keep open */ }
       }
 
       state.channels = channels;
