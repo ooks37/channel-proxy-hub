@@ -241,7 +241,7 @@ function scanTextContent(text, out, fileLabel) {
             while ((muUrl = miniUrlRe.exec(line)) !== null && urlCount < 25) {
                 const u = muUrl[0].replace(/[),.;'"`\\]+$/, '');
                 if (NOISE_HOST_RE.test(u) || DOCS_URL_RE.test(u)) continue;
-                if (/(?:api|v1|v2|backend|chat|completions|responses|models|cloudcode|generativelanguage|openai|anthropic|z\.ai|workbuddy|qoder|opencode|aminer|xiaohuanxiong|phanthy|modelscope|doubao|kiro|trae|loomy|kimi|stepfun|githubcopilot|cline\.bot|factory\.ai|open-design\.ai|amazonaws\.com)/i.test(u)) {
+                if (/(?:api|v1|v2|backend|chat|completions|responses|models|cloudcode|generativelanguage|openai|anthropic|z\.ai|workbuddy|qoder|opencode|aminer|xiaohuanxiong|phanthy|modelscope|doubao|kiro|trae|loomy|kimi|stepfun|githubcopilot|cline\.bot|factory\.ai|open-design\.ai|meta\.ai|amazonaws\.com)/i.test(u)) {
                     urlCount++;
                     addUnique(out.endpoints, u.slice(0, 180), 35);
                 }
@@ -260,7 +260,7 @@ function scanTextContent(text, out, fileLabel) {
             let hit;
             while ((hit = m.exec(line)) !== null) {
                 const v = hit[1];
-                if (/\/[0-9${]|mozilla|chrome|electron|codex|opencode|gemini|qoder|workbuddy|autoclaw|raccoon|phanthy|zcode|modelscope|kiro|trae|loomy|kimi|stepcode|copilot|cline|factory|opendesign/i.test(v)) {
+                if (/\/[0-9${]|mozilla|chrome|electron|codex|opencode|gemini|qoder|workbuddy|autoclaw|raccoon|phanthy|zcode|modelscope|kiro|trae|loomy|kimi|stepcode|copilot|cline|factory|opendesign|muse/i.test(v)) {
                     addUnique(out.userAgents, v, 30);
                 }
             }
@@ -291,10 +291,15 @@ function scanTextContent(text, out, fileLabel) {
             while ((um = urlRe.exec(line)) !== null) {
                 const u = um[0].replace(/[),.;'"`]+$/, '');
                 if (NOISE_HOST_RE.test(u) || DOCS_URL_RE.test(u)) continue;
-                if (/api|v1|v2|backend|chat|completions|responses|models|cloudcode|generativelanguage|openai|anthropic|z\.ai|workbuddy|qoder|opencode|aminer|xiaohuanxiong|phanthy|modelscope|doubao|kiro|trae|loomy|kimi|stepfun|githubcopilot|cline\.bot|factory\.ai|open-design\.ai|amazonaws\.com/i.test(u)) {
+                if (/api|v1|v2|backend|chat|completions|responses|models|cloudcode|generativelanguage|openai|anthropic|z\.ai|workbuddy|qoder|opencode|aminer|xiaohuanxiong|phanthy|modelscope|doubao|kiro|trae|loomy|kimi|stepfun|githubcopilot|cline\.bot|factory\.ai|open-design\.ai|meta\.ai|amazonaws\.com/i.test(u)) {
                     addUnique(out.endpoints, u.slice(0, 180), 35);
                 }
             }
+        }
+
+        // 4. Protocol schema fingerprints (e.g. Meta Muse Code MSP STAMPED_SCHEMA_FINGERPRINT)
+        if (/STAMPED_SCHEMA_FINGERPRINT|STAMPED_SCHEMA_COMPATIBILITY_EPOCH|msp_schema_fingerprint/.test(line)) {
+            addUnique(out.snippets, `${fileLabel}: ${line.trim().slice(0, 220)}`, 20);
         }
     }
 }
@@ -303,7 +308,7 @@ async function scanBinaryStrings(binPath, out, fileLabel) {
     try {
         const st = fs.statSync(binPath);
         if (st.size === 0 || st.size > MAX_BINARY_STRINGS_BYTES) return;
-        const pattern = '(codex_cli_rs/[0-9a-zA-Z._-]+|opencode/[0-9a-zA-Z._-]+|GeminiCLI/[0-9a-zA-Z._/-]+|WorkBuddy/[0-9a-zA-Z._-]+|Qoder/[0-9a-zA-Z._-]+|AutoClaw/[0-9a-zA-Z._-]+|KiroIDE-[0-9a-zA-Z._-]+|Trae/[0-9a-zA-Z._-]+|Loomy/[0-9a-zA-Z._-]+|kimi-code-cli/[0-9a-zA-Z._-]+|Chrome/[0-9]+\\.[0-9]+\\.[0-9]+\\.[0-9]+|Electron/[0-9]+\\.[0-9]+\\.[0-9]+|Bun/[0-9]+\\.[0-9]+\\.[0-9]+|runtime/bun/[0-9]+\\.[0-9]+\\.[0-9]+|ai-sdk/provider-utils/[0-9]+\\.[0-9]+\\.[0-9]+|CLI/[0-9]+\\.[0-9]+\\.[0-9]+|Cosy-[A-Za-z0-9-]{2,32}|x-(codex|goog|client|app|stainless|qoder|opencode|workbuddy|request|loomy|msh|ide|oai|openai|step)-[a-z0-9-]{2,36}|openai-beta|anthropic-version|anthropic-beta|originator|User-Agent[:= ]+[A-Za-z0-9_./+$;:() -]{4,80}|https://[a-z0-9.-]+\\.[a-z]{2,}/[A-Za-z0-9._~:/?#@!$&()*+,;=%-]{1,100})';
+        const pattern = '(codex_cli_rs/[0-9a-zA-Z._-]+|opencode/[0-9a-zA-Z._-]+|GeminiCLI/[0-9a-zA-Z._/-]+|WorkBuddy/[0-9a-zA-Z._-]+|Qoder/[0-9a-zA-Z._-]+|AutoClaw/[0-9a-zA-Z._-]+|KiroIDE-[0-9a-zA-Z._-]+|Trae/[0-9a-zA-Z._-]+|Loomy/[0-9a-zA-Z._-]+|kimi-code-cli/[0-9a-zA-Z._-]+|muse-build/[0-9a-zA-Z._-]+|Chrome/[0-9]+\\.[0-9]+\\.[0-9]+\\.[0-9]+|Electron/[0-9]+\\.[0-9]+\\.[0-9]+|Bun/[0-9]+\\.[0-9]+\\.[0-9]+|runtime/bun/[0-9]+\\.[0-9]+\\.[0-9]+|ai-sdk/provider-utils/[0-9]+\\.[0-9]+\\.[0-9]+|CLI/[0-9]+\\.[0-9]+\\.[0-9]+|Cosy-[A-Za-z0-9-]{2,32}|x-(codex|goog|client|app|stainless|qoder|opencode|workbuddy|request|loomy|msh|ide|oai|openai|step|tbh|meta-ai|api-version)[a-z0-9-]{0,36}|openai-beta|anthropic-version|anthropic-beta|originator|User-Agent[:= ]+[A-Za-z0-9_./+$;:() -]{4,80}|https://[a-z0-9.-]+\\.[a-z]{2,}/[A-Za-z0-9._~:/?#@!$&()*+,;=%-]{1,100})';
         const { stdout: raw } = await execFileAsync(
             'bash',
             [
@@ -323,11 +328,11 @@ async function scanBinaryStrings(binPath, out, fileLabel) {
             }
             else if (/^https:\/\//i.test(line)) {
                 const u = line.split(/[\s'"`<>)]/)[0];
-                if (u && !NOISE_HOST_RE.test(u) && /api|v1|v2|backend|chat|completions|responses|models|cloudcode|generativelanguage|openai|anthropic|opencode|qoder|workbuddy|autoclaw|z\.ai|kiro|trae|loomy|kimi|inference/i.test(u)) {
+                if (u && !NOISE_HOST_RE.test(u) && /api|v1|v2|backend|chat|completions|responses|models|cloudcode|generativelanguage|openai|anthropic|opencode|qoder|workbuddy|autoclaw|z\.ai|kiro|trae|loomy|kimi|meta\.ai|inference/i.test(u)) {
                     addUnique(out.endpoints, u.slice(0, 180), 35);
                 }
             }
-            else if (/(?:codex_cli_rs|opencode\/|GeminiCLI\/|WorkBuddy\/|Qoder\/|AutoClaw\/|KiroIDE-|Trae\/|Loomy\/|kimi-code-cli\/|User-Agent)/i.test(line)) {
+            else if (/(?:codex_cli_rs|opencode\/|GeminiCLI\/|WorkBuddy\/|Qoder\/|AutoClaw\/|KiroIDE-|Trae\/|Loomy\/|kimi-code-cli\/|muse-build\/|User-Agent)/i.test(line)) {
                 addUnique(out.userAgents, line.slice(0, 160), 30);
                 addUnique(out.snippets, `${fileLabel}(bin): ${line.slice(0, 180)}`, 20);
             }

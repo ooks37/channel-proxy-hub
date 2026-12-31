@@ -103,7 +103,7 @@ export const BUILTIN_CLIENT_CATALOG = Object.freeze([
     { key: 'modelscopeIntl', label: 'ModelScope 国际版', channelId: 'modelscope-intl', version: CLIENT_VERSION_DEFAULTS.modelscopeSdk.version, autoProbe: false },
     { key: 'qoderIntl', label: 'Qoder 国际版', channelId: 'qoder-intl', version: CLIENT_VERSION_DEFAULTS.qoder.version, autoProbe: false },
     { key: 'zcodeIntl', label: 'ZCode 国际版', channelId: 'zcode-intl', version: CLIENT_VERSION_DEFAULTS.zcode.version, autoProbe: false },
-    { key: 'muse', label: 'Meta Muse Code', channelId: 'muse', version: '0.1.0', autoProbe: false },
+    { key: 'muse', label: 'Meta Muse Code', channelId: 'muse', version: CLIENT_VERSION_DEFAULTS.muse.version, autoProbe: true },
     { key: 'githubCopilot', label: 'GitHub Copilot Chat', channelId: 'github-copilot', version: CLIENT_VERSION_DEFAULTS.githubCopilot.version, autoProbe: true },
     { key: 'minimaxCodeCn', label: 'MiniMax Code 国内版', channelId: 'minimax-code-cn', version: '1.0.0', autoProbe: false },
     { key: 'minimaxCodeIntl', label: 'MiniMax Code 国际版', channelId: 'minimax-code-intl', version: '1.0.0', autoProbe: false },

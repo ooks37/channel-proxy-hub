@@ -9,6 +9,7 @@
 import { parseUpstreamQuotaCooldownMs } from '../../core/router/quota-cooldown.js';
 import { isContextLengthError } from '../../core/router/context-window.js';
 import { getDynamicClientVersion } from '../../core/disguise/version-sync.js';
+import { getDynamicRuntimeVersion } from '../../core/disguise/protocol-sync-manager.js';
 import { openAiChatToResponsesBody, codexStableUuid } from '../codex/body.js';
 
 export const MUSE_AUTH_ORIGIN = 'https://auth.meta.com';
@@ -18,11 +19,15 @@ export const MUSE_CLIENT_ID = '1031625952748946';
 export const MUSE_DEVICE_GRANT = 'urn:ietf:params:oauth:grant-type:device_code';
 export const MUSE_API_VERSION = '1.0.0';
 export const MUSE_CLIENT_SURFACE = 'tbh:cli';
-export const MUSE_DEFAULT_VERSION = '0.1.0';
+export const MUSE_DEFAULT_VERSION = '1.5.5';
 export const MUSE_LAUNCHER_UA = 'muse-code/launcher-ps-3';
 
 export function getMuseClientVersion() {
     return getDynamicClientVersion('muse', MUSE_DEFAULT_VERSION);
+}
+
+export function getMuseApiVersion() {
+    return getDynamicRuntimeVersion('muse', 'api_version', MUSE_API_VERSION);
 }
 
 const MUSE_ALLOWED_TOOLS = new Set([
@@ -89,7 +94,7 @@ export function buildMuseHeaders(apiKey, modelId = '', sessionId = '') {
         Accept: 'application/json',
         'Content-Type': 'application/json',
         Authorization: `Bearer ${String(apiKey || '').trim()}`,
-        'x-api-version': MUSE_API_VERSION,
+        'x-api-version': getMuseApiVersion(),
         'x-client-id': MUSE_CLIENT_SURFACE,
         'User-Agent': `muse-build/${getMuseClientVersion()}`,
     };
@@ -253,7 +258,7 @@ export async function mintMuseApiKey(doRequest, accessToken, apiOrigin = MUSE_AP
             Authorization: `Bearer ${tok}`,
             Accept: 'application/json',
             'Content-Type': 'application/json',
-            'x-api-version': MUSE_API_VERSION,
+            'x-api-version': getMuseApiVersion(),
             'User-Agent': `muse-build/${getMuseClientVersion()}`,
         },
         body: {},
@@ -594,17 +599,21 @@ export function createMuseChannel(transport) {
             return models.length > 0 ? models : MUSE_DEFAULT_MODELS;
         },
 
-        async executeActivity(account, activityId) {
+        async executeActivity(arg1, arg2) {
+            const isStandard = typeof arg1 === 'string';
+            const activityId = isStandard ? arg1 : arg2;
+            const account = isStandard ? arg2 : arg1;
             if (activityId !== 'get_balance') {
-                return { ok: false, message: `未知活动: ${activityId}` };
+                return { success: false, ok: false, message: `未知活动: ${activityId}` };
             }
-            const creds = account.credentials || {};
+            const creds = account?.credentials || {};
             const baseUrl = normalizeMuseBaseUrl(creds.baseUrl || creds.endpoint);
             const accessToken = str(creds, 'accessToken');
             if (accessToken) {
                 const minted = await mintMuseApiKey((o) => transport.requestJson(account, o), accessToken, originOf(baseUrl));
                 const q = quotaUpdateFromMuseMint(minted);
                 return {
+                    success: true,
                     ok: true,
                     message: q.message,
                     quotaUpdate: q.quotaUpdate,
@@ -618,7 +627,7 @@ export function createMuseChannel(transport) {
                 };
             }
             const apiKey = str(creds, 'apiKey');
-            if (!apiKey) return { ok: false, message: '缺少 Muse Code 凭据' };
+            if (!apiKey) return { success: false, ok: false, message: '缺少 Muse Code 凭据' };
             const res = await transport.requestJson(account, {
                 method: 'GET',
                 url: `${originOf(baseUrl)}/muse-code/models`,
@@ -627,12 +636,13 @@ export function createMuseChannel(transport) {
             });
             if (res.status >= 200 && res.status < 300) {
                 return {
+                    success: true,
                     ok: true,
                     message: 'Muse Code 静态 API Key 有效（完整 5h/7d 额度窗口需使用 OIDC 设备码登录或提供 dca: Token）',
                     quotaUpdate: { remainKnown: false, planName: creds.tierName || 'API Key' },
                 };
             }
-            return { ok: false, message: `Muse Code Key 验证失败 (HTTP ${res.status})` };
+            return { success: false, ok: false, message: `Muse Code Key 验证失败 (HTTP ${res.status})` };
         },
     };
 }

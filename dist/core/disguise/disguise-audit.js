@@ -60,6 +60,7 @@ export const CONSTANT_SPECS = [
     { name: 'CLINE_DEFAULT_VERSION', file: 'src/channels/cline/index.js', key: 'cline' },
     { name: 'FACTORY_DEFAULT_VERSION', file: 'src/channels/factory/index.js', key: 'factory' },
     { name: 'OPENDESIGN_CLI_VERSION', file: 'src/channels/opendesign/index.js', key: 'opendesign' },
+    { name: 'MUSE_DEFAULT_VERSION', file: 'src/channels/muse/index.js', key: 'muse' },
 ];
 
 export const FALLBACK_SPECS = [
@@ -530,6 +531,23 @@ export async function resolveArtifactUrl(key, version) {
                     } catch {}
                 }
                 return { skipped: 'no dist.tarball for opencode-opendesign-auth package' };
+            }
+            case 'muse': {
+                // @muse-code/sdk versions in lockstep with the Muse Code CLI binary (X.Y.Z matches X.Y.Z-R...)
+                // and ships MSP schema fingerprint + protocol declarations (~358KB vs ~562MB raw binary).
+                const baseVer = validArtifactVersion(String(version || '').split('-')[0]);
+                const candidates = [];
+                for (const reg of ['https://registry.npmmirror.com', 'https://registry.npmjs.org']) {
+                    if (baseVer) candidates.push(`${reg}/@muse-code/sdk/${baseVer}`);
+                    candidates.push(`${reg}/@muse-code/sdk/latest`);
+                }
+                for (const u of candidates) {
+                    try {
+                        const d = await fetchJson(u);
+                        if (d?.dist?.tarball) return { url: d.dist.tarball, ...(d.dist.integrity ? { integrity: d.dist.integrity } : {}) };
+                    } catch {}
+                }
+                return { skipped: 'no dist.tarball for @muse-code/sdk package' };
             }
             case 'antigravity':
                 return { skipped: 'no public distribution URL (agy manual binary)' };

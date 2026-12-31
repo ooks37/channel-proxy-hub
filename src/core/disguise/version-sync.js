@@ -33,6 +33,7 @@ export const CLIENT_VERSION_DEFAULTS = Object.freeze({
     cline: { version: '4.1.30', label: 'Cline', source: 'VS Code Marketplace (saoudrizwan.claude-dev)' },
     factory: { version: '1.42.0', label: 'Factory Droid CLI', source: 'https://registry.npmmirror.com/droid/latest' },
     opendesign: { version: '0.1.4', label: 'Open Design CLI', source: 'https://registry.npmmirror.com/opencode-opendesign-auth/latest' },
+    muse: { version: '1.5.5', label: 'Meta Muse Code', source: 'https://api.meta.ai/muse-code/channels/muse-stable' },
 });
 
 // Clients without any public upstream version source (manual-only binaries). They remain in
@@ -505,6 +506,34 @@ export async function probeVersion(key, fetcher) {
             } catch {}
         }
         throw new Error('opendesign_registry_unreachable');
+    }
+    if (key === 'muse') {
+        try {
+            const res = await f('https://api.meta.ai/muse-code/channels/muse-stable', {
+                headers: { Accept: 'application/json', 'User-Agent': 'muse-code/launcher-4' },
+            });
+            if (res.ok) {
+                const data = await res.json();
+                const raw = String(data?.version || '').trim();
+                const m = /^(\d+\.\d+\.\d+)/.exec(raw);
+                const v = sanitizeVersion(m?.[1] || raw);
+                if (v) return v;
+            }
+        } catch {}
+        for (const rUrl of [
+            'https://registry.npmmirror.com/@muse-code/sdk/latest',
+            'https://registry.npmjs.org/@muse-code/sdk/latest',
+        ]) {
+            try {
+                const res = await f(rUrl, { headers: { Accept: 'application/json', 'User-Agent': ua } });
+                if (res.ok) {
+                    const data = await res.json();
+                    const v = sanitizeVersion(data?.version);
+                    if (v) return v;
+                }
+            } catch {}
+        }
+        throw new Error('muse_version_unreachable');
     }
     return null;
 }

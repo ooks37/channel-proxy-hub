@@ -11947,7 +11947,7 @@ test("80. v1.7.0: Built-in Optional Client Disguise Watch — config/audit/check
     const audit = runDisguiseAudit({ hubDir: hubRoot, snapshot: getClientVersionSnapshot(), previousVersions: {} });
     assert.equal(audit.summary.fail, 0, "baseline disguise audit must have 0 FAIL");
     assert.equal(audit.summary.warn, 0, "baseline disguise audit must have 0 WARN");
-    assert.equal(audit.versionRows.length, 28);
+    assert.equal(audit.versionRows.length, 29);
     assert.equal(readHubDefaults(hubRoot).raccoon, CLIENT_VERSION_DEFAULTS.raccoon.version);
 
     // 2. DisguiseWatchManager unit: config validation, runCheck with mock fetcher, pending dedupe & webhook
@@ -11998,6 +11998,7 @@ test("80. v1.7.0: Built-in Optional Client Disguise Watch — config/audit/check
             if (url.includes("@ai-sdk/provider-utils/latest")) return { ok: true, json: async () => ({ version: "5.0.99" }) };
             if (url.includes("/droid/latest")) return { ok: true, json: async () => ({ version: "1.42.0" }) };
             if (url.includes("opencode-opendesign-auth/latest")) return { ok: true, json: async () => ({ version: "0.1.4" }) };
+            if (url.includes("muse-code/channels/muse-stable")) return { ok: true, json: async () => ({ version: "1.5.5-R11585.1" }) };
             throw new Error("unexpected url " + url);
         };
 
@@ -12093,7 +12094,7 @@ test("80. v1.7.0: Built-in Optional Client Disguise Watch — config/audit/check
         assert.equal(sJson.ok, true);
         assert.equal(sJson.config.enabled, true);
         assert.ok(sJson.bakedDefaults && sJson.bakedDefaults.raccoon);
-        assert.ok(sJson.snapshot && sJson.snapshot.clients && Object.keys(sJson.snapshot.clients).length === 28);
+        assert.ok(sJson.snapshot && sJson.snapshot.clients && Object.keys(sJson.snapshot.clients).length === 29);
 
         const badCfg = await app.inject({ method: "PATCH", url: "/api/system/disguise-watch/config", payload: { intervalMin: 7 } });
         assert.equal(badCfg.statusCode, 400);
@@ -12107,7 +12108,7 @@ test("80. v1.7.0: Built-in Optional Client Disguise Watch — config/audit/check
         assert.equal(auditRes.statusCode, 200);
         assert.equal(auditRes.json().ok, true);
         assert.equal(auditRes.json().audit.summary.fail, 0);
-        assert.equal(auditRes.json().audit.versionRows.length, 28);
+        assert.equal(auditRes.json().audit.versionRows.length, 29);
 
         // In NODE_ENV=test without mock fetcher, refreshAllClientVersions returns skipped:test_env
         const checkRes = await app.inject({ method: "POST", url: "/api/system/disguise-watch/check", payload: {} });
@@ -13002,6 +13003,7 @@ test("85. v1.10.1: Disguise Watch & Protocol Sync Deep Audit Fixes — detect-on
             if (url.includes("@ai-sdk/provider-utils/latest")) return { ok: true, json: async () => ({ version: "5.0.99" }) };
             if (url.includes("/droid/latest")) return { ok: true, json: async () => ({ version: "1.42.0" }) };
             if (url.includes("opencode-opendesign-auth/latest")) return { ok: true, json: async () => ({ version: "0.1.4" }) };
+            if (url.includes("muse-code/channels/muse-stable")) return { ok: true, json: async () => ({ version: "1.5.5-R11585.1" }) };
             throw new Error("unexpected " + url);
         };
         const r1 = await mgr.runCheck({ trigger: "manual", fetcher: fullFetcher("1.3.7") });
@@ -14144,6 +14146,7 @@ test("90. v1.11.2: Deep-audit fixes — gateway pre-chat refresh single-flight, 
             if (url.includes("@ai-sdk/provider-utils/latest")) return { ok: true, json: async () => ({ version: "5.0.99" }) };
             if (url.includes("/droid/latest")) return { ok: true, json: async () => ({ version: "1.42.0" }) };
             if (url.includes("opencode-opendesign-auth/latest")) return { ok: true, json: async () => ({ version: "0.1.4" }) };
+            if (url.includes("muse-code/channels/muse-stable")) return { ok: true, json: async () => ({ version: "1.5.5-R11585.1" }) };
             throw new Error("unexpected url " + url);
         };
         assert.equal(isProbeSupportedClient("antigravity"), false);
@@ -15575,11 +15578,11 @@ test("103. Comprehensive Disguise Upgrade — 24-client probes, dynamic Kiro/Tra
     const { createAutoClawChannel } = await import("../dist/channels/autoclaw-shared/core.js");
     const { createDatabase } = await import("../dist/db/index.js");
 
-    // 1. Full 28-client audit baseline is 0 FAIL / 0 WARN
+    // 1. Full 29-client audit baseline is 0 FAIL / 0 WARN
     resetDynamicClientVersions();
     const hubRoot = pathMod.resolve(pathMod.dirname(new URL(import.meta.url).pathname), "..");
     const audit = runDisguiseAudit({ hubDir: hubRoot, snapshot: getClientVersionSnapshot(), previousVersions: {} });
-    assert.equal(audit.versionRows.length, 28);
+    assert.equal(audit.versionRows.length, 29);
     assert.equal(audit.summary.fail, 0, JSON.stringify(audit.findings));
     assert.equal(audit.summary.warn, 0, JSON.stringify(audit.findings));
 
@@ -16878,9 +16881,10 @@ test("112. Protocol Hot-Patch Engine, 28-Client Probes, Extractor Grammar Filter
     const { openCodeV1ModelUserAgent } = await import("../dist/channels/opencode/index.js");
     const { buildCopilotClientHeaders } = await import("../dist/channels/github-copilot/index.js");
     const { getOpenDesignUa } = await import("../dist/channels/opendesign/index.js");
+    const { buildMuseHeaders, createMuseChannel } = await import("../dist/channels/muse/index.js");
 
-    assert.equal(Object.keys(CLIENT_VERSION_DEFAULTS).length, 28);
-    assert.ok(CLIENT_VERSION_DEFAULTS.githubCopilot && CLIENT_VERSION_DEFAULTS.cline && CLIENT_VERSION_DEFAULTS.factory && CLIENT_VERSION_DEFAULTS.opendesign);
+    assert.equal(Object.keys(CLIENT_VERSION_DEFAULTS).length, 29);
+    assert.ok(CLIENT_VERSION_DEFAULTS.githubCopilot && CLIENT_VERSION_DEFAULTS.cline && CLIENT_VERSION_DEFAULTS.factory && CLIENT_VERSION_DEFAULTS.opendesign && CLIENT_VERSION_DEFAULTS.muse);
 
     // 1. Full runtime protocol hot-patch: runtimeVersions + removeHeaders + pathRewrites + queryParams + bodyDefaults + atomic rollback
     const db = createDatabase(":memory:");
@@ -16937,6 +16941,17 @@ test("112. Protocol Hot-Patch Engine, 28-Client Probes, Extractor Grammar Filter
         assert.equal(buildCopilotClientHeaders()["Editor-Version"], "vscode/1.145.0");
         ps.upsertClientProtocol({ key: "opendesign", version: "0.2.0" }, { source: "disguise-deploy" });
         assert.equal(getOpenDesignUa(), "opencode-opendesign-auth/0.2.0");
+
+        // Meta Muse Code dynamic version + api_version hot-patch + standard executeActivity(activityId, account) contract
+        ps.upsertClientProtocol({ key: "muse", version: "1.6.0", runtimeVersions: { api_version: "1.1.0" } }, { source: "disguise-ai-upgrade" });
+        const museHdrs = buildMuseHeaders("LLM|1|k", "muse-spark-1.3-contributor");
+        assert.equal(museHdrs["User-Agent"], "muse-build/1.6.0");
+        assert.equal(museHdrs["x-api-version"], "1.1.0");
+        assert.equal(museHdrs["x-tbh-contributor-mode"], "1");
+        const musePod = createMuseChannel({ requestJson: async () => ({ status: 200, data: { data: [] } }) });
+        const museStd = await musePod.executeActivity("get_balance", { id: "m1", credentials: { apiKey: "LLM|1|k" } });
+        assert.equal(museStd.success, true);
+        assert.equal(museStd.ok, true);
 
         // 2. Incident classifier fixes & zero-noise alert lifecycle (v1.27.1)
         assert.equal(classifyFailure(404, '{"type":"error","error":{"type":"not_found_error","message":"model is not found"}}'), "unknown");

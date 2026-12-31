@@ -7,6 +7,19 @@ All notable releases of **Channel Proxy Hub** follow [Semantic Versioning](https
 
 ---
 
+## [v1.27.4] — 2026-12-31
+
+### Meta Muse Code 全链路接入自升级、29 路官方探测与协议提取器
+
+- **扩展官方版本探测至 29 路（`version-sync.js`、`disguise-audit.js`、`protocol-sync-manager.js`）**：
+  - 将 `muse`（Meta Muse Code）正式加入 `CLIENT_VERSION_DEFAULTS`（基准版本同步自真实线上 `0.1.0` → **`1.5.5`**）并将 `BUILTIN_CLIENT_CATALOG` 切换为 `autoProbe: true`。
+  - 优先探测官方清单 `https://api.meta.ai/muse-code/channels/muse-stable`（如 `1.5.5-R11585.1` 提取 `1.5.5` 与 `@muse-code/sdk` 对齐），异常时自动回退 npm 双源 `@muse-code/sdk/latest`（`npmmirror` / `npmjs`）。
+  - `resolveArtifactUrl('muse', version)` 解析约 358KB 的同版本 `@muse-code/sdk` tarball（避免拉取 562MB 原始二进制），`CONSTANT_SPECS` 纳入 `MUSE_DEFAULT_VERSION` 审计。
+- **Muse 协议热补丁、MSP 指纹提取与 `executeActivity` 契约修复（`src/channels/muse/index.js`、`disguise-ai-analyzer.js`）**：
+  - 接入 `getMuseApiVersion()`（`getDynamicRuntimeVersion('muse', 'api_version', MUSE_API_VERSION)`），支持运行时热更新 `muse-build/{{version}}` 与 `x-api-version` 并可原子回滚。
+  - 增强 `disguise-ai-analyzer.js` 对 `api.meta.ai`、`muse-build/*`、`x-tbh-*`、`x-meta-ai-*`、`x-api-version` 及 **`STAMPED_SCHEMA_FINGERPRINT`（MSP 协议指纹）** 的识别提取，准确支撑 Tier 1/2/3 分级复审。
+  - 修复 `muse` 渠道 `executeActivity` 与调度器/金丝雀调用签名不一致（`(activityId, account)` 与 `{ success, ok }` 双兼容），打通实网只读额度探活。
+
 ## [v1.27.2] — 2026-12-31
 
 ### 三级协议升级分层门禁（Tier 1 / Tier 2 / Tier 3）与独立只读 AI 复审

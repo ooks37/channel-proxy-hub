@@ -11,6 +11,8 @@ import { ProtocolSyncManager, applyRuntimeProtocolOverrides, getDynamicRuntimeVe
 import { verifyDeployedClient } from '../../src/core/disguise/canary-verifier.js';
 import { classifyProtocolUpgrade, extractArtifactSignals, parseUpgradeReport } from '../../src/core/disguise/disguise-ai-analyzer.js';
 import { probeVersion, resetDynamicClientVersions, setDynamicClientVersion } from '../../src/core/disguise/version-sync.js';
+import { resolveArtifactUrl } from '../../src/core/disguise/disguise-audit.js';
+import { buildMuseHeaders, createMuseChannel } from '../../src/channels/muse/index.js';
 
 const tmpDirs: string[] = [];
 afterEach(() => {
@@ -318,6 +320,93 @@ describe('v1.27.0 protocol hot-patch, extractor accuracy, multi-account canary &
       });
       expect(cRes.status).toBe('offline_verified');
       expect(cRes.noEnabledAccounts).toBe(true);
+    } finally {
+      db.close();
+    }
+  });
+
+  it('supports Meta Muse Code in live probes, @muse-code/sdk artifact resolution, extractor & standard executeActivity', async () => {
+    // 1. Official channel manifest strips -R build suffix to match @muse-code/sdk semver
+    const v1 = await probeVersion('muse', async (url: string, init: any) => {
+      expect(url).toContain('api.meta.ai/muse-code/channels/muse-stable');
+      expect(init.headers['User-Agent']).toBe('muse-code/launcher-4');
+      return { ok: true, json: async () => ({ version: '1.5.6-R12000.1' }) };
+    });
+    expect(v1).toBe('1.5.6');
+
+    // 2. Fallback to @muse-code/sdk dual-registry when api.meta.ai is unreachable
+    const v2 = await probeVersion('muse', async (url: string) => {
+      if (url.includes('api.meta.ai')) throw new Error('network');
+      if (url.includes('npmmirror.com')) throw new Error('mirror timeout');
+      expect(url).toContain('registry.npmjs.org/@muse-code/sdk/latest');
+      return { ok: true, json: async () => ({ version: '1.5.7' }) };
+    });
+    expect(v2).toBe('1.5.7');
+
+    // 3. Extractor captures muse-build UA, x-tbh header, api.meta.ai endpoint and MSP schema fingerprint
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cph-muse-sdk-'));
+    tmpDirs.push(dir);
+    const pkgDir = path.join(dir, 'package');
+    fs.mkdirSync(path.join(pkgDir, 'dist', 'src'), { recursive: true });
+    fs.writeFileSync(path.join(pkgDir, 'package.json'), JSON.stringify({ name: '@muse-code/sdk', version: '1.5.5' }));
+    fs.writeFileSync(path.join(pkgDir, 'dist', 'src', 'fingerprint.stamped.js'),
+      'export const STAMPED_SCHEMA_FINGERPRINT = "sha256:3021e84b1e324a9e5b68e24ad3434460aaee7c2c767f0bfe8fc862901f4b54d1";\n' +
+      'const ua = "muse-build/1.5.5"; const ep = "https://api.meta.ai/v1/responses"; const h = { "x-tbh-contributor-mode": "1" };\n'
+    );
+    const tgzPath = path.join(dir, 'muse-sdk-1.5.5.tgz');
+    execFileSync('tar', ['-czf', tgzPath, '-C', dir, 'package']);
+    const sig = await extractArtifactSignals(tgzPath, { key: 'muse', version: '1.5.5' });
+    expect(sig.available).toBe(true);
+    expect(sig.packageMeta).toMatchObject({ name: '@muse-code/sdk', version: '1.5.5' });
+    expect(sig.userAgents.some((u: string) => u.includes('muse-build/1.5.5'))).toBe(true);
+    expect(sig.endpoints.some((u: string) => u.includes('api.meta.ai/v1/responses'))).toBe(true);
+    expect(sig.snippets.some((s: string) => s.includes('STAMPED_SCHEMA_FINGERPRINT'))).toBe(true);
+
+    // 4. resolveArtifactUrl strips -R suffix cleanly for @muse-code/sdk lookup
+    const prevFetch = globalThis.fetch;
+    globalThis.fetch = (async (url: any) => {
+      const s = String(url);
+      if (s.includes('@muse-code/sdk/1.5.5')) {
+        return { ok: true, json: async () => ({ dist: { tarball: 'https://registry.npmmirror.com/@muse-code/sdk/-/sdk-1.5.5.tgz' } }) };
+      }
+      throw new Error('unexpected ' + s);
+    }) as any;
+    try {
+      const art = await resolveArtifactUrl('muse', '1.5.5-R11585.1');
+      expect(art.url).toBe('https://registry.npmmirror.com/@muse-code/sdk/-/sdk-1.5.5.tgz');
+    } finally {
+      globalThis.fetch = prevFetch;
+    }
+
+    // 5. Runtime hot-patch & atomic rollback + standard executeActivity(activityId, account) returning success & ok
+    const db = createDatabase(':memory:');
+    try {
+      const ps = new ProtocolSyncManager({ db });
+      const pw = new ProtocolWatchManager({
+        db,
+        withReleaseTransaction: (k: string, fn: any) => ps.withReleaseTransaction(k, fn),
+        getOverridesSnapshot: () => ps.getClientOverridesSnapshot(),
+        onRollbackOverrides: (snap: any, k: string) => ps.restoreClientOverridesSnapshot(snap, k),
+      });
+      expect(buildMuseHeaders('LLM|1|k')['User-Agent']).toBe('muse-build/1.5.5');
+      ps.withReleaseTransaction('muse', () => {
+        pw.recordDeploySnapshot('pre-deploy:muse');
+        ps.upsertClientProtocol({ key: 'muse', version: '1.6.0', runtimeVersions: { api_version: '1.2.0' } }, { source: 'disguise-ai-upgrade' });
+        pw.recordDeploySnapshot('post-deploy:muse@1.6.0');
+      });
+      expect(buildMuseHeaders('LLM|1|k')['User-Agent']).toBe('muse-build/1.6.0');
+      expect(buildMuseHeaders('LLM|1|k')['x-api-version']).toBe('1.2.0');
+      expect(pw.rollbackCanary('muse', '1.6.0').rolledBack).toBe(true);
+      expect(buildMuseHeaders('LLM|1|k')['User-Agent']).toBe('muse-build/1.5.5');
+      expect(buildMuseHeaders('LLM|1|k')['x-api-version']).toBe('1.0.0');
+
+      const pod = createMuseChannel({ requestJson: async () => ({ status: 200, data: { data: [] } }) });
+      const stdRes = await pod.executeActivity('get_balance', { id: 'm1', credentials: { apiKey: 'LLM|1|k' } });
+      expect(stdRes.success).toBe(true);
+      expect(stdRes.ok).toBe(true);
+      const legacyRes = await pod.executeActivity({ id: 'm1', credentials: { apiKey: 'LLM|1|k' } }, 'get_balance');
+      expect(legacyRes.success).toBe(true);
+      expect(legacyRes.ok).toBe(true);
     } finally {
       db.close();
     }
