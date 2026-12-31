@@ -7,6 +7,24 @@ All notable releases of **Channel Proxy Hub** follow [Semantic Versioning](https
 
 ---
 
+## [v1.28.0] — 2026-12-31
+
+### 全链路生图 / 改图 / 生视频能力完善与原生媒体工坊
+
+- **Google Gemini Veo 原生视频生成全链路（`multipart.js`、`custom-api/index.js`、`proxy-gateway.js`）**：
+  - 完整适配 Google Gemini Veo 异步长任务（`:predictLongRunning` → `GET /v1beta/{operationName}` → 鉴权 MP4 内容流式下载及 302 安全重定向），通过 URL-safe `veo_<base64url>` ID 无缝映射为标准 OpenAI `/v1/videos` 协议，支持文生视频、图生视频（`input_reference` multipart/Base64）、画幅比例、720p/1080p 分辨率、时长、负向提示词与 RAI 安全过滤透传。
+  - `custom-api` 在 `upstreamProtocol: 'auto'` 面对 `generativelanguage.googleapis.com` 时自动切换为 `google-gemini` 原生协议；同步完善 Gemini 原生 `images-variations`、`imageSize`（`1K`/`2K`/`4K`）与 `output_format`（`png`/`jpeg`/`webp`）。
+- **多协议视频端点、持久化任务亲和与防重复扣费（`proxy-gateway.js`、`app.js`）**：
+  - 新增 `/v1/videos/generations`、`/v1/videos/generations/:videoId`、`/v1/videos/generations/:videoId/content`（及 `/:channelId/v1/...`）兼容路由，完整支持 NewAPI / OneAPI / Kling / Seedance / CogVideoX / Wan 等第三方生视频中转。
+  - multipart 解析原生保留 `input_reference` 图像帧为可用 `data:` URL 与原始二进制分片；`resourceAffinityMap` 扩展识别 `id` / `video_id` / `task_id` / `data.id` / `data.task_id` 并持久化至 SQLite `app_meta`（`media_resource_affinity_v1`），服务重启后在途视频轮询与下载仍精准命中原账号与 Key；为已发出的计费视频提交增加不确定网络中断防重复扣费护栏。
+- **全渠道生图能力增强与模型元数据补齐（`modelscope-shared`、`mobook`、`gemini`、`admin-channels.js`）**：
+  - ModelScope 异步生图支持 `response_format: 'b64_json'`（经 SSRF 守卫的受控出站拉取回填），`images-edits` 自动将标准 OpenAI multipart `image` 映射至 `image_url`，并扩展生图/改图模型自动识别。
+  - Gemini Web 接入 `/v1/images/generations` 流式转标准 OpenAI Image JSON 桥接；MoBook 生图透传补齐 `rawPassthrough` 与模型目录识别；自定义 API 扩展覆盖 Seedance / Kling / Wan / Hailuo / CogVideoX / Vidu / PixVerse / Grok Imagine / Midjourney / Flux Edit / SeedEdit 等模型能力推断。
+  - `/v1/models`、`/:channelId/v1/models` 全部 4 个模型查询端点统一输出 `supports_image_generation`、`supports_image_editing`、`supports_video_generation`；保留用户自定义 `video`/`videoGeneration` 能力配置并避免纯视频模型混入 AI 助手对话模型列表。
+- **管理端实测 API 与原生「生图 / 生视频工坊」控制台（`cph-media-studio.js`、`cph-router-pro.js`、`cph-pro-views.js`、`cph-pod-studios.js`）**：
+  - `/api/test-model` 扩展支持 `images-edits`、`images-variations`、`videos`、`videos-generations`（自动剥离管理控制字段），新增管理员鉴权保护的 `GET /api/test-video/:videoId` 与 `/content`；自定义 API 单端点诊断弹窗支持生图/生视频实测、内联画廊与视频进度刷新播放。
+  - 新增 `web/overlays/cph-media-studio.js`（挂载于「全局智能路由 → 生图 / 生视频工坊」），提供文生图、改图/局部蒙版/变体、文/图生视频、图片一键送入改图或生视频首帧、异步任务自动轮询进度条、原生 `<video>` 播放下载与一键复制 cURL。
+
 ## [v1.27.4] — 2026-12-31
 
 ### Meta Muse Code 全链路接入自升级、29 路官方探测与协议提取器

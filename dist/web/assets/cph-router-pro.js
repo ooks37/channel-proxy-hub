@@ -1,5 +1,5 @@
 /* ZYAPI Flagship Global Router Command Center (v3 — Master-Detail Workbench, Drag-Reorder Pipeline, Telemetry & Dry-Run Simulator) */
-import { createVisibility } from './cph-visibility.js?v=1.27.4';
+import { createVisibility } from './cph-visibility.js?v=1.28.0';
 
 const ROUTE_STRATEGIES = [
   { value: 'channel-then-expiry', short: '顺位 · 舱内策略', label: '按渠道顺位优先（舱内尊重各分舱选号/权重策略）', pill: 'blue', desc: '按 P1→P2→P3 顺位逐级兜底；进入目标分舱后自动执行该分舱配置的选号策略（如按账号权重 Weighted-RR / FEFO / 低延迟）。' , plain: '先用 P1，P1 不行才用 P2，依次往后兜底。' },
@@ -251,7 +251,7 @@ export function create_GlobalRouterView() {
     normalizeClass: wt,
   } = R.vue;
 
-  const VALID_TABS = ['routes', 'simulate', 'runtime', 'playground'];
+  const VALID_TABS = ['routes', 'simulate', 'runtime', 'playground', 'media'];
   let nextRid = 1;
 
   return defineComponent({
@@ -677,10 +677,25 @@ export function create_GlobalRouterView() {
           const accCnt = enabledAccountsForChannel(cid);
           for (const m of modelsForChannel(cid)) {
             if (m.enabled === false || !m.modelId) continue;
+            const caps = m.capabilities || {};
+            const isVideo = Boolean(caps.video || caps.videoGeneration);
+            const isImageEdit = Boolean(caps.imageEditing);
+            const isImage = !isVideo && Boolean(caps.image || caps.imageGeneration || caps.imageEditing);
             const cur = byId.get(m.modelId);
-            if (cur && cur.isRoute) continue;
-            if (cur) { cur.accounts += accCnt; if (!cur.channels.includes(ch.meta.name)) cur.channels.push(ch.meta.name); }
-            else byId.set(m.modelId, { id: m.modelId, isRoute: false, accounts: accCnt, channels: [ch.meta.name], label: '' });
+            if (cur && cur.isRoute) {
+              cur.isVideo = cur.isVideo || isVideo;
+              cur.isImage = cur.isImage || isImage;
+              cur.isImageEdit = cur.isImageEdit || isImageEdit;
+              continue;
+            }
+            if (cur) {
+              cur.accounts += accCnt;
+              cur.isVideo = cur.isVideo || isVideo;
+              cur.isImage = cur.isImage || isImage;
+              cur.isImageEdit = cur.isImageEdit || isImageEdit;
+              if (!cur.channels.includes(ch.meta.name)) cur.channels.push(ch.meta.name);
+            }
+            else byId.set(m.modelId, { id: m.modelId, isRoute: false, accounts: accCnt, channels: [ch.meta.name], label: '', isVideo, isImage, isImageEdit });
           }
         }
         const opts = Array.from(byId.values());
@@ -1306,6 +1321,10 @@ export function create_GlobalRouterView() {
                 h('button', { type: 'button', class: wt(['tab-btn', { active: activeTab.value === 'playground' }]), onClick: () => switchTab('playground') }, [
                   h(R.Icon, { name: 'play', size: 14 }),
                   h('span', null, '模型测试场（真实调用）'),
+                ]),
+                h('button', { type: 'button', class: wt(['tab-btn', { active: activeTab.value === 'media' }]), onClick: () => switchTab('media') }, [
+                  h(R.Icon, { name: 'spark', size: 14 }),
+                  h('span', null, '生图 / 生视频工坊'),
                 ]),
               ]),
             ]),
@@ -2053,7 +2072,8 @@ export function create_GlobalRouterView() {
                 ])
 
             // ─── TAB 4: PLAYGROUND ───
-            : h('div', { key: 'tab-pg' }, [
+            : activeTab.value === 'playground'
+              ? h('div', { key: 'tab-pg' }, [
                 h('section', { class: 'panel cph-rt-model-search', 'aria-label': '搜索并选择要测试的模型' }, [
                   h('label', { class: 'cph-ratio-lbl', for: 'cph-rt-pg-search' }, '先搜模型，再点选（不用在长下拉里翻）'),
                   h('input', {
@@ -2082,6 +2102,9 @@ export function create_GlobalRouterView() {
                           onClick: () => { playgroundModel.value = o.id; },
                         }, [
                           h('span', { class: 'cph-rt-model-opt-name' }, o.id),
+                          o.isVideo ? h('span', { class: 'pill slate', style: { 'font-size': '10px' } }, '生视频')
+                            : o.isImageEdit ? h('span', { class: 'pill slate', style: { 'font-size': '10px' } }, '改图')
+                              : o.isImage ? h('span', { class: 'pill slate', style: { 'font-size': '10px' } }, '生图') : null,
                           o.isRoute
                             ? h('span', { class: 'pill blue', style: { 'font-size': '10px' } }, '全局路由')
                             : o.accounts > 0
@@ -2100,6 +2123,18 @@ export function create_GlobalRouterView() {
                       'onUpdate:modelId': (v) => { playgroundModel.value = v; },
                     })
                   : h('div', { class: 'text-muted', style: { padding: '24px', 'text-align': 'center' } }, '测试场组件未加载'),
+              ])
+            // ─── TAB 5: MEDIA STUDIO (IMAGE / EDIT / VIDEO) ───
+            : h('div', { key: 'tab-media' }, [
+                globalThis.__CPH_PRO__?.MediaStudioView
+                  ? h(globalThis.__CPH_PRO__.MediaStudioView, {
+                      routes: routes.value,
+                      channelPools: channelPools.value,
+                      channelModels: channelModels.value,
+                      customApiEndpoints: customApiEndpoints.value,
+                      onNotify: (msg, lv) => emit('notify', msg, lv),
+                    })
+                  : h('div', { class: 'text-muted', style: { padding: '24px', 'text-align': 'center' } }, '生图 / 生视频工坊组件未加载'),
               ])),
           ]),
 

@@ -327,7 +327,9 @@ export function createMoBookChannel(transport) {
                         Authorization: `Bearer ${apiKey}`,
                     },
                     body: imgBody,
+                    disguiseReport: `书灵墨宝 Images (${mediaBase}/images/generations)`,
                     upstreamProtocol: 'openai-chat',
+                    rawPassthrough: true,
                 };
             }
             return {
@@ -392,6 +394,9 @@ export function createMoBookChannel(transport) {
                 seen.add(id);
                 const known = MOBOOK_CATALOG_BY_ID.get(id);
                 const live = showMap.get(id);
+                const lower = id.toLowerCase();
+                const isVideo = /^(?:sora|veo|kling|runway|luma|seedance|cogvideo|hailuo|vidu|pixverse|pika)|video/i.test(lower);
+                const isImage = !isVideo && /dall-e|gpt-image|flux|sdxl|imagen|kolors|cogview|image|seedream|jimeng|wanx|recraft|ideogram/i.test(lower);
                 out.push({
                     modelId: id,
                     upstreamId: id,
@@ -399,11 +404,13 @@ export function createMoBookChannel(transport) {
                     aliases: [`mobook/${id}`],
                     capabilities: {
                         ...(known?.capabilities || {
-                            chat: true,
+                            chat: !isImage && !isVideo,
                             vision: false,
-                            tools: true,
+                            tools: !isImage && !isVideo,
                             reasoning: false,
-                            protocols: ['chat', 'messages', 'responses'],
+                            protocols: isImage ? ['images'] : isVideo ? ['videos'] : ['chat', 'messages', 'responses'],
+                            ...(isImage ? { image: true, imageGeneration: true } : {}),
+                            ...(isVideo ? { video: true, videoGeneration: true } : {}),
                             maxInputTokens: 262144,
                             maxOutputTokens: 131072,
                         }),

@@ -452,7 +452,7 @@ export function registerAdminChannelRoutes(app, deps) {
                     mergedCaps.customCredits = true;
                 }
                 if (keepCustomCaps) {
-                    for (const k of ['chat', 'reasoning', 'vision', 'tools', 'image', 'imageGeneration', 'imageEditing', 'canDisableThinking']) {
+                    for (const k of ['chat', 'reasoning', 'vision', 'tools', 'image', 'imageGeneration', 'imageEditing', 'video', 'videoGeneration', 'canDisableThinking']) {
                         if (prevCaps[k] !== undefined) {
                             mergedCaps[k] = prevCaps[k];
                         }
@@ -1995,22 +1995,31 @@ export function registerAdminChannelRoutes(app, deps) {
             discovered[0] ||
             deps.modelRepo.listByChannel('custom-api').find((m) => m.enabled)?.modelId ||
             'gpt-4o-mini';
-        const promptText = String(body.prompt || 'Reply with OK in one word.').trim();
+        const promptText = String(body.prompt || (body.protocol === 'images' || body.protocol === 'videos' ? 'A serene sunrise over misty mountains' : 'Reply with OK in one word.')).trim();
         const maxTok = Math.min(4096, Math.max(8, Math.round(Number(body.maxTokens ?? body.max_tokens ?? 128) || 128)));
-        const testProtocol = body.protocol === 'anthropic' || body.protocol === 'responses' ? body.protocol : 'openai';
+        const testProtocol = body.protocol === 'anthropic' || body.protocol === 'responses' || body.protocol === 'images' || body.protocol === 'videos'
+            ? body.protocol
+            : 'openai';
+        const mediaSize = String(body.size || (testProtocol === 'videos' ? '1280x720' : '1024x1024')).trim();
+        const mediaSeconds = body.seconds != null && String(body.seconds).trim() ? String(body.seconds).trim() : undefined;
         const specificKeyIndex = body.keyIndex != null && String(body.keyIndex).trim() !== '' && Number.isInteger(Number(body.keyIndex))
             ? Number(body.keyIndex)
             : null;
         const t0 = Date.now();
         if (specificKeyIndex !== null) {
             try {
+                const reqBody = testProtocol === 'images'
+                    ? { model: chosenModel, prompt: promptText, n: 1, size: mediaSize }
+                    : testProtocol === 'videos'
+                        ? { model: chosenModel, prompt: promptText, size: mediaSize, ...(mediaSeconds ? { seconds: mediaSeconds } : {}) }
+                        : { model: chosenModel, messages: [{ role: 'user', content: promptText }], max_tokens: maxTok, stream: false };
                 const prep = await pod.prepareChatRequest(acc, {
                     model: chosenModel,
                     upstreamModel: chosenModel,
                     protocol: testProtocol,
                     stream: false,
                     keyIndex: specificKeyIndex,
-                    body: { model: chosenModel, messages: [{ role: 'user', content: promptText }], max_tokens: maxTok, stream: false },
+                    body: reqBody,
                 });
                 const effAcc = prep.transportAccount || acc;
                 const effPx = effAcc.proxyMode === 'bound' && effAcc.proxyId ? deps.proxyRepo.getById(effAcc.proxyId) : null;
@@ -2020,23 +2029,54 @@ export function registerAdminChannelRoutes(app, deps) {
                     url: prep.url,
                     headers: prep.headers,
                     body: prep.body,
-                    timeoutMs: prep.timeoutMsOverride || 30_000,
+                    timeoutMs: prep.timeoutMsOverride || (testProtocol === 'images' || testProtocol === 'videos' ? 90_000 : 30_000),
                 });
                 const latencyMs = Math.max(1, Date.now() - t0);
                 const ok = upRes.status >= 200 && upRes.status < 300;
-                const d = upRes.data && typeof upRes.data === 'object' ? upRes.data : {};
+                let d = upRes.data && typeof upRes.data === 'object' ? upRes.data : {};
+                if (ok && (prep.responseAdapter === 'gemini-imagen' || prep.responseAdapter === 'gemini-inline-image')) {
+                    const { adaptGeminiImageResponseToOpenAi } = await import('../core/protocol/multipart.js');
+                    d = adaptGeminiImageResponseToOpenAi(prep.responseAdapter, d);
+                }
+                else if (ok && prep.responseAdapter === 'gemini-veo-create') {
+                    const { adaptGeminiVeoOperationToOpenAi } = await import('../core/protocol/multipart.js');
+                    d = adaptGeminiVeoOperationToOpenAi(d, { ...(prep.veoMeta || {}), isCreate: true });
+                }
                 let replyText = '';
+                let imagesOut;
+                let videoOut;
                 if (ok) {
-                    const anthText = Array.isArray(d.content)
-                        ? (d.content.find((b) => b?.type === 'text' && typeof b.text === 'string')?.text ?? d.content[0]?.text)
-                        : undefined;
-                    const respText = Array.isArray(d.output)
-                        ? d.output.find((o) => o?.type === 'message')?.content?.find?.((c) => typeof c?.text === 'string')?.text
-                        : undefined;
-                    const gemText = Array.isArray(d.candidates)
-                        ? d.candidates[0]?.content?.parts?.find?.((p) => typeof p?.text === 'string')?.text
-                        : undefined;
-                    replyText = String(d.choices?.[0]?.message?.content ?? anthText ?? d.output_text ?? respText ?? gemText ?? upRes.rawText ?? '');
+                    if (testProtocol === 'images' && Array.isArray(d.data)) {
+                        imagesOut = d.data.map((item) => ({
+                            ...(item?.url ? { url: item.url } : {}),
+                            ...(item?.b64_json ? { b64_json: item.b64_json } : {}),
+                            ...(item?.revised_prompt ? { revised_prompt: item.revised_prompt } : {}),
+                        }));
+                        replyText = imagesOut.length > 0 ? `生图成功（共 ${imagesOut.length} 张）` : '上游返回 200 但未包含图片数据';
+                    }
+                    else if (testProtocol === 'videos') {
+                        const vidId = String(d.id || d.video_id || d.task_id || d.data?.id || d.data?.task_id || '').trim();
+                        videoOut = {
+                            id: vidId,
+                            status: String(d.status || d.state || 'queued'),
+                            progress: Number(d.progress ?? 0) || 0,
+                            model: String(d.model || chosenModel),
+                            raw: d,
+                        };
+                        replyText = vidId ? `视频任务已创建: ${vidId} (${videoOut.status})` : JSON.stringify(d).slice(0, 400);
+                    }
+                    else {
+                        const anthText = Array.isArray(d.content)
+                            ? (d.content.find((b) => b?.type === 'text' && typeof b.text === 'string')?.text ?? d.content[0]?.text)
+                            : undefined;
+                        const respText = Array.isArray(d.output)
+                            ? d.output.find((o) => o?.type === 'message')?.content?.find?.((c) => typeof c?.text === 'string')?.text
+                            : undefined;
+                        const gemText = Array.isArray(d.candidates)
+                            ? d.candidates[0]?.content?.parts?.find?.((p) => typeof p?.text === 'string')?.text
+                            : undefined;
+                        replyText = String(d.choices?.[0]?.message?.content ?? anthText ?? d.output_text ?? respText ?? gemText ?? upRes.rawText ?? '');
+                    }
                 } else {
                     replyText = String(d.error?.message || d.error || d.message || upRes.rawText || `HTTP ${upRes.status}`);
                 }
@@ -2056,6 +2096,8 @@ export function registerAdminChannelRoutes(app, deps) {
                     statusCode: upRes.status,
                     latencyMs,
                     usage: d.usage || null,
+                    ...(imagesOut ? { images: imagesOut } : {}),
+                    ...(videoOut ? { video: videoOut } : {}),
                     replyPreview: replyText.slice(0, 200),
                     fullReply: replyText.slice(0, 2000),
                 };
@@ -2080,27 +2122,55 @@ export function registerAdminChannelRoutes(app, deps) {
         const headers = { 'content-type': 'application/json' };
         if (req.headers.authorization) headers.authorization = String(req.headers.authorization);
         if (req.headers.cookie) headers.cookie = String(req.headers.cookie);
+        const injectPayload = testProtocol === 'images'
+            ? { channelId: 'custom-api', accountId, model: chosenModel, protocol: 'images', prompt: promptText, n: 1, size: mediaSize }
+            : testProtocol === 'videos'
+                ? { channelId: 'custom-api', accountId, model: chosenModel, protocol: 'videos', prompt: promptText, size: mediaSize, ...(mediaSeconds ? { seconds: mediaSeconds } : {}) }
+                : {
+                    channelId: 'custom-api',
+                    accountId,
+                    model: chosenModel,
+                    protocol: testProtocol,
+                    stream: false,
+                    max_tokens: maxTok,
+                    messages: [{ role: 'user', content: promptText }],
+                };
         const injectRes = await app.inject({
             method: 'POST',
             url: '/api/test-model',
             headers,
-            payload: {
-                channelId: 'custom-api',
-                accountId,
-                model: chosenModel,
-                protocol: testProtocol,
-                stream: false,
-                max_tokens: maxTok,
-                messages: [{ role: 'user', content: promptText }],
-            },
+            payload: injectPayload,
         });
         const latencyMs = Math.max(1, Date.now() - t0);
         let parsed = null;
         try { parsed = JSON.parse(injectRes.body); } catch { parsed = injectRes.body; }
         const ok = injectRes.statusCode >= 200 && injectRes.statusCode < 300;
         let replyText = '';
+        let imagesOut;
+        let videoOut;
         if (ok && parsed && typeof parsed === 'object') {
-            replyText = String(parsed.choices?.[0]?.message?.content ?? parsed.content?.[0]?.text ?? parsed.output_text ?? '');
+            if (testProtocol === 'images' && Array.isArray(parsed.data)) {
+                imagesOut = parsed.data.map((item) => ({
+                    ...(item?.url ? { url: item.url } : {}),
+                    ...(item?.b64_json ? { b64_json: item.b64_json } : {}),
+                    ...(item?.revised_prompt ? { revised_prompt: item.revised_prompt } : {}),
+                }));
+                replyText = imagesOut.length > 0 ? `生图成功（共 ${imagesOut.length} 张）` : '上游返回 200 但未包含图片数据';
+            }
+            else if (testProtocol === 'videos') {
+                const vidId = String(parsed.id || parsed.video_id || parsed.task_id || parsed.data?.id || parsed.data?.task_id || '').trim();
+                videoOut = {
+                    id: vidId,
+                    status: String(parsed.status || parsed.state || 'queued'),
+                    progress: Number(parsed.progress ?? 0) || 0,
+                    model: String(parsed.model || chosenModel),
+                    raw: parsed,
+                };
+                replyText = vidId ? `视频任务已创建: ${vidId} (${videoOut.status})` : JSON.stringify(parsed).slice(0, 400);
+            }
+            else {
+                replyText = String(parsed.choices?.[0]?.message?.content ?? parsed.content?.[0]?.text ?? parsed.output_text ?? '');
+            }
         }
         else if (parsed && typeof parsed === 'object') {
             replyText = String(parsed.error?.message || parsed.error || parsed.message || injectRes.body).slice(0, 800);
@@ -2113,7 +2183,10 @@ export function registerAdminChannelRoutes(app, deps) {
             : (rawProtoPreview === 'anthropic-messages' || rawProtoPreview === 'openai-responses' || rawProtoPreview === 'google-gemini' ? rawProtoPreview : 'openai-chat');
         const mappedPrev = resolveCustomApiMappedModel(acc, chosenModel);
         let resolvedUrlPreview = '';
-        try { resolvedUrlPreview = buildCustomApiUrl(acc.credentials?.baseUrl || acc.credentials?.endpoint, upProtoPreview, mappedPrev, false); } catch {}
+        try {
+            const urlKind = testProtocol === 'images' || testProtocol === 'videos' ? testProtocol : upProtoPreview;
+            resolvedUrlPreview = buildCustomApiUrl(acc.credentials?.baseUrl || acc.credentials?.endpoint, urlKind, mappedPrev, false);
+        } catch {}
         const testProxyHeader = injectRes.headers?.['x-cph-proxy'] ? decodeURIComponent(String(injectRes.headers['x-cph-proxy'])) : '';
         return {
             ok,
@@ -2128,6 +2201,8 @@ export function registerAdminChannelRoutes(app, deps) {
             statusCode: injectRes.statusCode,
             latencyMs,
             usage: parsed?.usage || null,
+            ...(imagesOut ? { images: imagesOut } : {}),
+            ...(videoOut ? { video: videoOut } : {}),
             replyPreview: replyText.slice(0, 200),
             fullReply: replyText.slice(0, 2000),
         };

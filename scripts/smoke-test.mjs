@@ -16969,3 +16969,138 @@ test("112. Protocol Hot-Patch Engine, 28-Client Probes, Extractor Grammar Filter
     assert.ok(pwJs.includes("路径重写"), "cph-protocol-watch.js must surface pathRewrites");
     assert.ok(proJs.includes("路径重写"), "cph-pro-views.js must surface pathRewrites");
 });
+
+test("113. Complete Image & Video Generation Pipeline — Google Veo LRO, /v1/videos/generations, ModelScope Edit/b64, Persistent Affinity & Media Studio UI (v1.28.0)", async () => {
+    const fsMod = await import("node:fs");
+    const httpMod = await import("node:http");
+    const {
+        encodeVeoVideoId,
+        decodeVeoVideoId,
+        buildGeminiVeoRequest,
+        adaptGeminiVeoOperationToOpenAi,
+        extractMediaResourceId,
+    } = await import("../dist/core/protocol/multipart.js");
+    const { executeModelScopeAsyncImage } = await import("../dist/core/protocol/modelscope-images.js");
+    const { createModelScopeChannel } = await import("../dist/channels/modelscope-shared/core.js");
+    const { createCustomApiChannel, buildCustomApiUrl } = await import("../dist/channels/custom-api/index.js");
+
+    // 1. Core Veo & media helpers
+    const op = "models/veo-3.0-generate-001/operations/smoke-op-1";
+    const veoId = encodeVeoVideoId(op);
+    assert.ok(veoId.startsWith("veo_") && !veoId.includes("/"));
+    assert.equal(decodeVeoVideoId(veoId), op);
+    assert.equal(decodeVeoVideoId("veo_" + Buffer.from("../evil").toString("base64url")), null);
+    assert.equal(extractMediaResourceId({ task_id: "t_100" }), "t_100");
+    assert.equal(buildCustomApiUrl("https://relay.example.com/v1", "videos-generations"), "https://relay.example.com/v1/videos/generations");
+
+    const tinyPng = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8/5+hHgAHggJ/PchI7wAAAABJRU5ErkJggg==", "base64");
+    const veoBody = buildGeminiVeoRequest({ prompt: "mountain clouds", size: "1920x1080", seconds: "6" }, [{ name: "input_reference", isFile: true, contentType: "image/png", buffer: tinyPng }]);
+    assert.equal(veoBody.parameters.aspectRatio, "16:9");
+    assert.equal(veoBody.parameters.resolution, "1080p");
+    assert.equal(veoBody.parameters.durationSeconds, 6);
+    assert.ok(veoBody.instances[0].image.bytesBase64Encoded.length > 20);
+    assert.equal(adaptGeminiVeoOperationToOpenAi({ name: op, done: false }, { isCreate: true }).status, "queued");
+
+    // 2. ModelScope edits image->image_url + b64_json hydration + Custom API video/edit inference
+    const msPod = createModelScopeChannel({}, "cn");
+    const msEdit = msPod.prepareChatRequest({ id: "ms1", credentials: { accessToken: "ms-k" } }, { protocol: "images-edits", upstreamModel: "Qwen/Qwen-Image-Edit-2511", body: { prompt: "night", image: "data:image/png;base64," + tinyPng.toString("base64") } });
+    assert.ok(msEdit.body.image_url && msEdit.body.image === undefined);
+    const msB64 = await executeModelScopeAsyncImage({
+        transport: {
+            requestJson: async () => ({ status: 200, headers: {}, data: { data: [{ url: "https://cdn.example.com/a.png" }] }, rawText: "{}" }),
+            requestRaw: async () => ({ status: 200, headers: { "content-type": "image/png" }, stream: (async function* () { yield tinyPng; })() }),
+        },
+        account: { id: "ms1" },
+        baseUrl: "https://api-inference.modelscope.cn/v1",
+        endpointPath: "/images/generations",
+        headers: {},
+        body: { model: "Qwen/Qwen-Image", prompt: "cat", response_format: "b64_json" },
+    });
+    assert.equal(msB64.data.data[0].b64_json, tinyPng.toString("base64"));
+
+    const capiPod = createCustomApiChannel({ requestJson: async () => ({ status: 200, headers: {}, data: { data: [{ id: "seedance-1.0" }, { id: "qwen-image-edit" }] }, rawText: "{}" }) });
+    const synced = await capiPod.syncModels({ id: "c1", credentials: { baseUrl: "https://api.example.com/v1", apiKey: "sk-1" } });
+    assert.equal(synced.find((m) => m.modelId === "seedance-1.0").capabilities.videoGeneration, true);
+    assert.equal(synced.find((m) => m.modelId === "qwen-image-edit").capabilities.imageEditing, true);
+
+    // 3. Live Fastify E2E: Veo LRO create -> poll -> content + /v1/videos/generations + /v1/models flags + /api/test-video/*
+    const prevAllowLocal = process.env.ALLOW_LOCAL_UPSTREAM;
+    process.env.ALLOW_LOCAL_UPSTREAM = "1";
+    const fakeMp4 = Buffer.from([0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70, 0x6d, 0x70, 0x34, 0x32]);
+    let mockBaseUrl = "";
+    const mockSrv = httpMod.createServer((req, res) => {
+        if (req.method === "POST" && req.url.includes(":predictLongRunning")) {
+            res.writeHead(200, { "Content-Type": "application/json" });
+            res.end(JSON.stringify({ name: op, done: false }));
+            return;
+        }
+        if (req.method === "GET" && req.url.includes("/operations/smoke-op-1")) {
+            res.writeHead(200, { "Content-Type": "application/json" });
+            res.end(JSON.stringify({ name: op, done: true, response: { generateVideoResponse: { generatedSamples: [{ video: { uri: `${mockBaseUrl}/dl.mp4`, mimeType: "video/mp4" } }] } } }));
+            return;
+        }
+        if (req.method === "GET" && req.url === "/dl.mp4") {
+            res.writeHead(200, { "Content-Type": "video/mp4" });
+            res.end(fakeMp4);
+            return;
+        }
+        if (req.method === "POST" && req.url === "/v1/videos/generations") {
+            res.writeHead(200, { "Content-Type": "application/json" });
+            res.end(JSON.stringify({ task_id: "smoke_vid_99", status: "queued" }));
+            return;
+        }
+        if (req.method === "GET" && req.url === "/v1/videos/generations/smoke_vid_99") {
+            res.writeHead(200, { "Content-Type": "application/json" });
+            res.end(JSON.stringify({ task_id: "smoke_vid_99", status: "completed", progress: 100 }));
+            return;
+        }
+        res.writeHead(404).end("{}");
+    });
+    await new Promise((r) => mockSrv.listen(0, "127.0.0.1", r));
+    mockBaseUrl = `http://127.0.0.1:${mockSrv.address().port}`;
+    const app = await buildApp({ dbPath: ":memory:", disableScheduler: true });
+    try {
+        await app.inject({ method: "POST", url: "/api/channels/custom-api/accounts", payload: { name: "Veo Mock", credentials: { baseUrl: mockBaseUrl, apiKey: "AIza-1", upstreamProtocol: "google-gemini", supportedModels: "veo-3.0-generate-001" } } });
+        await app.inject({ method: "POST", url: "/api/channels/custom-api/accounts", payload: { name: "Gen Mock", credentials: { baseUrl: `${mockBaseUrl}/v1`, apiKey: "sk-1", upstreamProtocol: "openai-chat", supportedModels: "kling-v2" } } });
+        await app.inject({ method: "POST", url: "/api/channels/custom-api/models", payload: { modelId: "veo-3.0-generate-001", upstreamId: "veo-3.0-generate-001", displayName: "Veo 3.0", capabilities: { chat: false, video: true, videoGeneration: true } } });
+
+        const modelsRes = await app.inject({ method: "GET", url: "/custom-api/v1/models" });
+        assert.equal(modelsRes.statusCode, 200);
+        assert.equal(modelsRes.json().data.find((m) => m.id === "veo-3.0-generate-001").supports_video_generation, true);
+
+        const cRes = await app.inject({ method: "POST", url: "/v1/videos", payload: { model: "veo-3.0-generate-001", prompt: "sunset", seconds: "5" } });
+        assert.equal(cRes.statusCode, 200);
+        const createdId = cRes.json().id;
+        assert.equal(createdId, veoId);
+
+        const pRes = await app.inject({ method: "GET", url: `/api/test-video/${createdId}` });
+        assert.equal(pRes.statusCode, 200);
+        assert.equal(pRes.json().status, "completed");
+
+        const bRes = await app.inject({ method: "GET", url: `/api/test-video/${createdId}/content` });
+        assert.equal(bRes.statusCode, 200);
+        assert.equal(bRes.rawPayload.equals(fakeMp4), true);
+
+        const vgRes = await app.inject({ method: "POST", url: "/v1/videos/generations", payload: { model: "kling-v2", prompt: "rain" } });
+        assert.equal(vgRes.statusCode, 200);
+        assert.equal(vgRes.json().task_id, "smoke_vid_99");
+
+        const vgPoll = await app.inject({ method: "GET", url: "/v1/videos/generations/smoke_vid_99" });
+        assert.equal(vgPoll.statusCode, 200);
+        assert.equal(vgPoll.json().status, "completed");
+    } finally {
+        await app.close();
+        mockSrv.closeAllConnections?.();
+        mockSrv.close();
+        if (prevAllowLocal !== undefined) process.env.ALLOW_LOCAL_UPSTREAM = prevAllowLocal;
+        else delete process.env.ALLOW_LOCAL_UPSTREAM;
+    }
+
+    // 4. Media Studio & Console UI parity
+    const mediaJs = fsMod.readFileSync(new URL("../dist/web/assets/cph-media-studio.js", import.meta.url), "utf8");
+    const routerJs = fsMod.readFileSync(new URL("../dist/web/assets/cph-router-pro.js", import.meta.url), "utf8");
+    const proJs2 = fsMod.readFileSync(new URL("../dist/web/assets/cph-pro-views.js", import.meta.url), "utf8");
+    assert.ok(mediaJs.includes("create_MediaStudioView") && mediaJs.includes("/api/test-video/"), "cph-media-studio.js missing MediaStudioView markers");
+    assert.ok(routerJs.includes("MediaStudioView") && routerJs.includes("生图 / 生视频工坊"), "cph-router-pro.js missing Media Studio tab");
+    assert.ok(proJs2.includes("OpenAI 生视频") && proJs2.includes("刷新视频状态"), "cph-pro-views.js missing custom-api media test support");
+});

@@ -25,6 +25,14 @@ const MODELSCOPE_IMAGE_EDIT_IDS = new Set([
     'qwen/qwen-image-edit-2509',
     'qwen/qwen-image-edit-2511',
 ]);
+function isModelScopeImageEditModel(lower) {
+    return MODELSCOPE_IMAGE_EDIT_IDS.has(lower) || /qwen-image-edit|image-edit|kontext/i.test(lower);
+}
+function isModelScopeImageGenModel(lower) {
+    if (isModelScopeImageEditModel(lower))
+        return false;
+    return MODELSCOPE_IMAGE_GEN_IDS.has(lower) || /qwen-image|z-image|flux|sdxl|kolors|cogview|wanx.*image/i.test(lower);
+}
 export const MODELSCOPE_SITES = {
     cn: {
         id: 'modelscope-cn',
@@ -36,7 +44,7 @@ export const MODELSCOPE_SITES = {
         defaultModels: [
             { modelId: 'deepseek-ai/DeepSeek-V3.2', upstreamId: 'deepseek-ai/DeepSeek-V3.2', displayName: 'DeepSeek V3.2 (魔搭国内)', aliases: ['deepseek-v3.2', 'deepseek-v4.1-flash'] },
             { modelId: 'Qwen/Qwen3-Coder-480B-A35B-Instruct', upstreamId: 'Qwen/Qwen3-Coder-480B-A35B-Instruct', displayName: 'Qwen3 Coder 480B (魔搭国内)', aliases: ['qwen3-coder'] },
-            { modelId: 'Qwen/Qwen-Image', upstreamId: 'Qwen/Qwen-Image', displayName: 'Qwen Image 生图 (魔搭国内)', aliases: ['qwen-image'], capabilities: { image: true } },
+            { modelId: 'Qwen/Qwen-Image', upstreamId: 'Qwen/Qwen-Image', displayName: 'Qwen Image 生图 (魔搭国内)', aliases: ['qwen-image'], capabilities: { image: true, imageGeneration: true } },
         ],
     },
     intl: {
@@ -49,7 +57,7 @@ export const MODELSCOPE_SITES = {
         defaultModels: [
             { modelId: 'deepseek-ai/DeepSeek-V3.2', upstreamId: 'deepseek-ai/DeepSeek-V3.2', displayName: 'DeepSeek V3.2 (ModelScope Intl)', aliases: ['deepseek-v3.2-intl'] },
             { modelId: 'Qwen/Qwen3-Coder-480B-A35B-Instruct', upstreamId: 'Qwen/Qwen3-Coder-480B-A35B-Instruct', displayName: 'Qwen3 Coder 480B (ModelScope Intl)', aliases: [] },
-            { modelId: 'Qwen/Qwen-Image', upstreamId: 'Qwen/Qwen-Image', displayName: 'Qwen Image (ModelScope Intl)', aliases: [], capabilities: { image: true } },
+            { modelId: 'Qwen/Qwen-Image', upstreamId: 'Qwen/Qwen-Image', displayName: 'Qwen Image (ModelScope Intl)', aliases: [], capabilities: { image: true, imageGeneration: true } },
         ],
     },
 };
@@ -107,7 +115,7 @@ export async function probeModelScopeSdkToken(doRequest, site, token, endpointOv
         const chatRow = rows.find((r) => {
             const id = String(r?.id || '').trim();
             const lower = id.toLowerCase();
-            return id && !MODELSCOPE_IMAGE_GEN_IDS.has(lower) && !MODELSCOPE_IMAGE_EDIT_IDS.has(lower);
+            return id && !isModelScopeImageGenModel(lower) && !isModelScopeImageEditModel(lower);
         });
         if (chatRow?.id) {
             probeModel = String(chatRow.id).trim();
@@ -185,6 +193,12 @@ export function createModelScopeChannel(transport, region) {
             const body = isImg
                 ? { ...req.body, model: req.upstreamModel }
                 : { ...req.body, model: req.upstreamModel, stream: req.stream };
+            if (req.protocol === 'images-edits' && !body.image_url && body.image !== undefined) {
+                body.image_url = Array.isArray(body.image)
+                    ? (body.image.length === 1 ? body.image[0] : body.image)
+                    : body.image;
+                delete body.image;
+            }
             if (!isImg) {
                 if (body.max_tokens === undefined && body.max_completion_tokens !== undefined) {
                     body.max_tokens = body.max_completion_tokens;
@@ -460,8 +474,8 @@ export function createModelScopeChannel(transport, region) {
                     continue;
                 seen.add(id);
                 const lower = id.toLowerCase();
-                const isImgGen = MODELSCOPE_IMAGE_GEN_IDS.has(lower);
-                const isImgEdit = MODELSCOPE_IMAGE_EDIT_IDS.has(lower);
+                const isImgEdit = isModelScopeImageEditModel(lower);
+                const isImgGen = isModelScopeImageGenModel(lower);
                 const maxInputTokens = Number(row?.context_length ?? row?.max_context_length ?? 0) || (/80k/i.test(id) ? 81920 : /qwen3[.-]coder|qwen3\.5|minimax-m3/i.test(lower) ? 262144 : /deepseek|qwen|glm|kimi|ernie|internvl|llama|mistral/i.test(lower) ? 131072 : undefined);
                 const rawCredits = row?.credits ?? row?.multiplier;
                 const credits = typeof rawCredits === 'string' && rawCredits.trim()

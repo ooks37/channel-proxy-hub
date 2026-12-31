@@ -381,16 +381,17 @@ export async function buildApp(options = {}) {
             else if (v && typeof v.arrayBuffer === 'function') {
                 const buf = Buffer.from(await v.arrayBuffer());
                 const isImageField = k === 'image' || k === 'image[]' || k === 'mask';
-                const mime = v.type || (isImageField ? 'image/png' : 'application/octet-stream');
-                const filename = typeof v.name === 'string' && v.name ? v.name : (isImageField ? 'image.png' : 'upload.bin');
+                const isRefField = k === 'input_reference';
+                const mime = v.type || ((isImageField || isRefField) ? 'image/png' : 'application/octet-stream');
+                const filename = typeof v.name === 'string' && v.name ? v.name : ((isImageField || isRefField) ? 'image.png' : 'upload.bin');
                 rawParts.push({ name: k, isFile: true, filename, contentType: mime, buffer: buf });
-                if (isImageField) {
+                if (isImageField || (isRefField && mime.startsWith('image/') && buf.length <= 20 * 1024 * 1024)) {
                     const dataUrl = `data:${mime};base64,${buf.toString('base64')}`;
                     if (k === 'image' || k === 'image[]') {
                         images.push(dataUrl);
                     }
                     else {
-                        out.mask = dataUrl;
+                        out[k] = dataUrl;
                     }
                 }
                 else {
@@ -758,6 +759,7 @@ export async function buildApp(options = {}) {
         protocolSyncManager,
     });
     const testModel = registerProxyGatewayRoutes(app, {
+        db,
         notifier,
         registry,
         accountRepo,

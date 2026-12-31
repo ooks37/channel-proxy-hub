@@ -1,4 +1,4 @@
-import { AddRoute } from './cph-add-route.js?v=1.27.4';
+import { AddRoute } from './cph-add-route.js?v=1.28.0';
 /* ZYAPI Bespoke Pod Studio Views (OpenCode Zen / ModelScope Studio / Huawei CodeArts Console) */
 /* Breaks out of the legacy ChannelPodView template with domain-native architectures */
 
@@ -1864,6 +1864,7 @@ export function create_ModelScopePodView() {
   function classifyModelScopeModel(m) {
     const id = String(m.modelId || '').toLowerCase();
     const c = m.capabilities || {};
+    if (c.video || c.videoGeneration || /wan2\.[12]|cogvideo|video-gen|t2v|i2v/.test(id)) return 'video';
     if (c.image || c.imageGeneration || c.imageEditing || /image|flux|kontext|sdxl|kolors|cogview/.test(id)) return 'image';
     if (c.vision || /-vl\b|internvl|qvq|vision|multimodal|omni/.test(id)) return 'vision';
     if (c.reasoning || /r1\b|qwq|thinking|reasoner|deepseek-r/.test(id)) return 'reasoning';
@@ -1964,7 +1965,7 @@ export function create_ModelScopePodView() {
         return vals.length ? Math.round(vals.reduce((s, a) => s + Number(a.remainCredits || 0), 0) * 100) / 100 : null;
       });
       const catCounts = computed(() => {
-        const cnt = { all: models.value.length, chat: 0, reasoning: 0, vision: 0, image: 0 };
+        const cnt = { all: models.value.length, chat: 0, reasoning: 0, vision: 0, image: 0, video: 0 };
         for (const m of models.value) cnt[classifyModelScopeModel(m)]++;
         return cnt;
       });
@@ -2381,6 +2382,7 @@ export function create_ModelScopePodView() {
                           h('button', { type: 'button', class: wt(['cph-seg-sm-btn', { active: modCat.value === 'reasoning' }]), onClick: () => { modCat.value = 'reasoning'; } }, `推理 (${catCounts.value.reasoning})`),
                           h('button', { type: 'button', class: wt(['cph-seg-sm-btn', { active: modCat.value === 'vision' }]), onClick: () => { modCat.value = 'vision'; } }, `视觉 (${catCounts.value.vision})`),
                           h('button', { type: 'button', class: wt(['cph-seg-sm-btn', { active: modCat.value === 'image' }]), onClick: () => { modCat.value = 'image'; } }, `生图/编辑 (${catCounts.value.image})`),
+                          catCounts.value.video > 0 ? h('button', { type: 'button', class: wt(['cph-seg-sm-btn', { active: modCat.value === 'video' }]), onClick: () => { modCat.value = 'video'; } }, `生视频 (${catCounts.value.video})`) : null,
                         ]),
                         h('div', { class: 'row', style: { gap: '6px', flex: '1', 'justify-content': 'flex-end', 'flex-wrap': 'wrap' } }, [
                           h('select', { class: 'input', style: { width: '140px', height: '32px' }, value: modOrg.value, onChange: (e) => { modOrg.value = e.target.value; } }, [

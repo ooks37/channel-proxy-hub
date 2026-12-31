@@ -9,7 +9,7 @@ import { applyAnthropicContextManagementPreEdits, buildAnthropicCompactionChatBo
 import { aggregateCanonicalStreamToJson, formatCanonicalStreamForClient, inferJsonErrorStatus, openGatedCanonicalStream, parseUpstreamStreamToCanonical, StreamIdleTimeoutError, UpstreamStreamError, withIdleStallGuard, } from '../core/protocol/stream-translator.js';
 import { executeModelScopeAsyncImage, UncertainImageChargeError, } from '../core/protocol/modelscope-images.js';
 import { readAllBuffer } from '../core/egress/account-transport.js';
-import { adaptGeminiImageResponseToOpenAi } from '../core/protocol/multipart.js';
+import { adaptGeminiImageResponseToOpenAi, adaptGeminiVeoOperationToOpenAi, extractGeminiVeoVideoAsset, extractMediaResourceId, parseBase64DataUrl } from '../core/protocol/multipart.js';
 import { computeOutputTps, parseCreditMultiplier } from '../db/repos/stats-repo.js';
 const NON_CHAT_PROTOCOLS = new Set([
     'images',
@@ -22,10 +22,11 @@ const NON_CHAT_PROTOCOLS = new Set([
     'moderations',
     'rerank',
     'videos',
+    'videos-generations',
     'files',
     'responses-resource',
 ]);
-const RESOURCE_OPTIONAL_MODEL_PROTOCOLS = new Set(['videos', 'files', 'responses-resource']);
+const RESOURCE_OPTIONAL_MODEL_PROTOCOLS = new Set(['videos', 'videos-generations', 'files', 'responses-resource']);
 const DEFAULT_MODEL_BY_PROTOCOL = {
     'images-variations': 'dall-e-2',
     moderations: 'omni-moderation-latest',
@@ -626,6 +627,71 @@ export function registerProxyGatewayRoutes(app, deps) {
     let failureAlertActive = false;
     const resourceAffinityMap = new Map();
     const RESOURCE_AFFINITY_TTL_MS = 24 * 3600_000;
+    const RESOURCE_AFFINITY_META_KEY = 'media_resource_affinity_v1';
+    const RESOURCE_AFFINITY_PERSIST_MAX = 200;
+    // Hydrate recent non-secret video/file affinity from SQLite so in-flight async video tasks survive restarts
+    if (deps.db) {
+        try {
+            const row = deps.db.prepare('SELECT value FROM app_meta WHERE key = ?').get(RESOURCE_AFFINITY_META_KEY);
+            if (row && typeof row.value === 'string' && row.value.trim()) {
+                const parsed = JSON.parse(row.value);
+                const now = Date.now();
+                if (Array.isArray(parsed)) {
+                    for (const item of parsed) {
+                        if (!item || typeof item.k !== 'string' || !item.channelId || !item.accountId)
+                            continue;
+                        const createdAt = Number(item.createdAt || 0);
+                        if (!createdAt || now - createdAt > RESOURCE_AFFINITY_TTL_MS)
+                            continue;
+                        resourceAffinityMap.set(item.k, {
+                            channelId: String(item.channelId),
+                            accountId: String(item.accountId),
+                            keyIndex: Number.isInteger(item.keyIndex) ? item.keyIndex : undefined,
+                            model: typeof item.model === 'string' ? item.model : undefined,
+                            seconds: typeof item.seconds === 'string' ? item.seconds : undefined,
+                            size: typeof item.size === 'string' ? item.size : undefined,
+                            createdAt,
+                        });
+                    }
+                }
+            }
+        }
+        catch {
+            // ignore corrupted/missing meta row
+        }
+    }
+    const persistResourceAffinity = () => {
+        if (!deps.db)
+            return;
+        try {
+            const now = Date.now();
+            const rows = [];
+            for (const [ek, ev] of resourceAffinityMap.entries()) {
+                if (!ev || now - ev.createdAt > RESOURCE_AFFINITY_TTL_MS) {
+                    resourceAffinityMap.delete(ek);
+                    continue;
+                }
+                if (!ek.startsWith('videos:') && !ek.startsWith('files:'))
+                    continue;
+                rows.push({
+                    k: ek,
+                    channelId: ev.channelId,
+                    accountId: ev.accountId,
+                    ...(Number.isInteger(ev.keyIndex) ? { keyIndex: ev.keyIndex } : {}),
+                    ...(ev.model ? { model: ev.model } : {}),
+                    ...(ev.seconds ? { seconds: ev.seconds } : {}),
+                    ...(ev.size ? { size: ev.size } : {}),
+                    createdAt: ev.createdAt,
+                });
+            }
+            rows.sort((a, b) => b.createdAt - a.createdAt);
+            const bounded = rows.slice(0, RESOURCE_AFFINITY_PERSIST_MAX);
+            deps.db.prepare('INSERT OR REPLACE INTO app_meta (key, value) VALUES (?, ?)').run(RESOURCE_AFFINITY_META_KEY, JSON.stringify(bounded));
+        }
+        catch {
+            // best-effort persistence
+        }
+    };
     const rememberResourceAffinity = (kind, id, info) => {
         const k = `${String(kind || '').trim()}:${String(id || '').trim()}`;
         if (!kind || !id || !info?.channelId || !info?.accountId)
@@ -642,12 +708,19 @@ export function registerProxyGatewayRoutes(app, deps) {
                     resourceAffinityMap.delete(oldestKey);
             }
         }
+        const prev = resourceAffinityMap.get(k);
         resourceAffinityMap.set(k, {
             channelId: info.channelId,
             accountId: info.accountId,
-            keyIndex: Number.isInteger(info.keyIndex) ? info.keyIndex : undefined,
-            createdAt: Date.now(),
+            keyIndex: Number.isInteger(info.keyIndex) ? info.keyIndex : prev?.keyIndex,
+            model: info.model || prev?.model,
+            seconds: info.seconds != null ? String(info.seconds) : prev?.seconds,
+            size: info.size != null ? String(info.size) : prev?.size,
+            createdAt: prev?.createdAt || Date.now(),
         });
+        if (kind === 'videos' || kind === 'files') {
+            persistResourceAffinity();
+        }
     };
     const lookupResourceAffinity = (kind, id) => {
         if (!kind || !id)
@@ -909,6 +982,8 @@ export function registerProxyGatewayRoutes(app, deps) {
         }
         const statModelLabel = requestedModel || protocol;
         const isImageReq = protocol === 'images' || protocol === 'images-edits' || protocol === 'images-variations';
+        const isVideoReq = protocol === 'videos' || protocol === 'videos-generations';
+        const isBillableVideoCreate = isVideoReq && (!httpMethod || String(httpMethod).toUpperCase() === 'POST') && !upstreamSubpath;
         const isNonChatReq = NON_CHAT_PROTOCOLS.has(protocol);
         const isResponsesCompactionV2 = protocol === 'responses' && (compactionEndpointMode || hasResponsesCompactionTrigger(rawBody));
         const customToolNames = protocol === 'responses' ? extractResponsesCustomToolNames(rawBody) : null;
@@ -1994,6 +2069,7 @@ export function registerProxyGatewayRoutes(app, deps) {
                         endpointPath: ep,
                         headers: prepared.headers,
                         body: prepared.body,
+                        responseFormat: rawBody?.response_format,
                         signal: abortController.signal,
                     });
                     const latencyMs = Date.now() - startMs;
@@ -2220,12 +2296,18 @@ export function registerProxyGatewayRoutes(app, deps) {
                         try { parsedData = JSON.parse(rawText); } catch { parsedData = null; }
                         const latencyMs = Date.now() - startMs;
                         const usage = extractUsageTokens(parsedData);
-                        if ((protocol === 'videos' || protocol === 'files' || protocol === 'responses-resource') && typeof parsedData?.id === 'string' && parsedData.id) {
-                            const affKind = protocol === 'responses-resource' ? 'responses' : protocol;
-                            rememberResourceAffinity(affKind, parsedData.id, {
+                        const extractedResId = extractMediaResourceId(parsedData);
+                        if ((protocol === 'videos' || protocol === 'videos-generations' || protocol === 'files' || protocol === 'responses-resource') && extractedResId) {
+                            const affKind = (protocol === 'videos' || protocol === 'videos-generations')
+                                ? 'videos'
+                                : (protocol === 'responses-resource' ? 'responses' : protocol);
+                            rememberResourceAffinity(affKind, extractedResId, {
                                 channelId: lease.channelId,
                                 accountId: lease.account.id,
                                 keyIndex: prepared.selectedKeyIndex,
+                                model: requestedModel || undefined,
+                                seconds: rawBody?.seconds ?? rawBody?.duration,
+                                size: rawBody?.size,
                             });
                         }
                         attemptsTrace.push({
@@ -2374,6 +2456,7 @@ export function registerProxyGatewayRoutes(app, deps) {
                     return;
                 }
                 // ── Path B: Unified Streaming / Translated / Stream-Aggregated Pipeline ─
+                const isStreamToImageBridge = isImageReq && prepared.responseAdapter === 'stream-to-openai-image';
                 const needsCrossProtocolTranslation = !isNonChatReq &&
                     ((protocol === 'anthropic' && upstreamProto !== 'anthropic-messages') ||
                         (protocol === 'openai' && upstreamProto !== 'openai-chat') ||
@@ -2381,8 +2464,8 @@ export function registerProxyGatewayRoutes(app, deps) {
                 const needsAnthropicPostProcess = !isNonChatReq &&
                     protocol === 'anthropic' &&
                     (anthropicCompactionMode || Boolean(prefixCompactionBlock) || appliedAnthropicEdits.length > 0);
-                const useStreamPipeline = !isNonChatReq &&
-                    (clientWantsStream || Boolean(prepared.forceUpstreamStream) || needsCrossProtocolTranslation || needsAnthropicPostProcess);
+                const useStreamPipeline = isStreamToImageBridge || (!isNonChatReq &&
+                    (clientWantsStream || Boolean(prepared.forceUpstreamStream) || needsCrossProtocolTranslation || needsAnthropicPostProcess));
                 if (useStreamPipeline) {
                     prepared = streamPrepared(prepared);
                     currentPrepared = prepared;
@@ -2583,6 +2666,155 @@ export function registerProxyGatewayRoutes(app, deps) {
                         }
                     }
                     const ttftMs = Date.now() - startMs;
+                    if (isStreamToImageBridge) {
+                        const collectedImages = [];
+                        const seenImgKeys = new Set();
+                        let textBuf = '';
+                        const usageState = { input: 0, output: 0, cached: 0 };
+                        const pushImg = (item) => {
+                            const key = item.b64_json ? `b64:${item.b64_json.slice(0, 64)}` : `url:${item.url || ''}`;
+                            if (!key || key === 'url:' || seenImgKeys.has(key))
+                                return;
+                            seenImgKeys.add(key);
+                            collectedImages.push(item);
+                        };
+                        for await (const ev of gated.stream) {
+                            if (!ev)
+                                continue;
+                            if (ev.type === 'image' && !ev.partial) {
+                                if (typeof ev.b64Json === 'string' && ev.b64Json) {
+                                    pushImg({ b64_json: ev.b64Json, ...(ev.revisedPrompt ? { revised_prompt: ev.revisedPrompt } : {}) });
+                                }
+                                else if (typeof ev.url === 'string' && ev.url) {
+                                    const parsedDataUrl = parseBase64DataUrl(ev.url);
+                                    if (parsedDataUrl) {
+                                        pushImg({ b64_json: parsedDataUrl.data, ...(ev.revisedPrompt ? { revised_prompt: ev.revisedPrompt } : {}) });
+                                    }
+                                    else {
+                                        pushImg({ url: ev.url, ...(ev.revisedPrompt ? { revised_prompt: ev.revisedPrompt } : {}) });
+                                    }
+                                }
+                            }
+                            else if (ev.type === 'text' && typeof ev.text === 'string') {
+                                textBuf += ev.text;
+                            }
+                            else if (ev.type === 'usage') {
+                                usageState.input = Number(ev.inputTokens || ev.input || 0) || usageState.input;
+                                usageState.output = Number(ev.outputTokens || ev.output || 0) || usageState.output;
+                                usageState.cached = Number(ev.cachedTokens || ev.cached || 0) || usageState.cached;
+                            }
+                        }
+                        // Fallback: extract markdown image links (`![alt](url-or-data)`) if no structured image event arrived
+                        const mdImgRe = /!\[([^\]]*)\]\(([^)\s]+)\)/g;
+                        let mdMatch;
+                        while ((mdMatch = mdImgRe.exec(textBuf)) !== null) {
+                            const alt = String(mdMatch[1] || '').trim();
+                            const link = String(mdMatch[2] || '').trim();
+                            if (!link)
+                                continue;
+                            const parsedDataUrl = parseBase64DataUrl(link);
+                            if (parsedDataUrl) {
+                                pushImg({ b64_json: parsedDataUrl.data, ...(alt ? { revised_prompt: alt } : {}) });
+                            }
+                            else if (/^https?:\/\//i.test(link)) {
+                                pushImg({ url: link, ...(alt ? { revised_prompt: alt } : {}) });
+                            }
+                        }
+                        const cleanText = textBuf.replace(/!\[[^\]]*\]\([^)\s]+\)/g, '').trim();
+                        const latencyMs = Date.now() - startMs;
+                        if (collectedImages.length === 0) {
+                            const errMsg = cleanText
+                                ? `上游未返回生成图片，文本回复: ${cleanText.slice(0, 260)}`
+                                : '上游流式会话未返回任何生成图片';
+                            safeRecordRequest({
+                                channelId: lease.channelId,
+                                accountId: lease.account.id,
+                                proxyId: effectiveProxyId,
+                                proxyLabel,
+                                model: requestedModel,
+                                upstreamModel: lease.upstreamModel,
+                                routeSource,
+                                statusCode: 422,
+                                inputTokens: usageState.input,
+                                outputTokens: usageState.output,
+                                cachedTokens: usageState.cached,
+                                latencyMs,
+                                ttftMs,
+                                outputTps: null,
+                                apiKeyId: apiKey?.id ?? null,
+                                apiKeyName: auth?.keyLabel ?? null,
+                                isTest,
+                                stickyHit: lease.stickyHit,
+                                attemptsCount: attemptsTrace.length + 1,
+                                creditMultiplier: resolveCreditMultiplier(lease),
+                                trace: [...attemptsTrace, { attempt: attempt + 1, routeModel: lease.routeTargetModel || lease.upstreamModel, outboundModel: lease.outboundModel || lease.upstreamModel, channelId: lease.channelId, accountId: lease.account.id, accountName: lease.account.name, proxyLabel, statusCode: 422, latencyMs, error: errMsg, stickyHit: lease.stickyHit }],
+                                disguiseReport: prepared.disguiseReport,
+                                errorMsg: errMsg,
+                                debugReqJson: shouldCaptureDebug(true) ? buildRedactedDebugReq(prepared, inboundSnapshot) : null,
+                                debugResJson: shouldCaptureDebug(true) ? buildRedactedDebugRes(422, { text: cleanText }) : null,
+                            }, apiKey);
+                            releaseOutcome = { cancelled: true, breakSticky: true };
+                            exposeHeaders(reply.code(422), attemptsTrace.length + 1).send(formatProtocolError(protocol, errMsg, 'invalid_request_error'));
+                            return;
+                        }
+                        if (cleanText) {
+                            for (const img of collectedImages) {
+                                if (!img.revised_prompt)
+                                    img.revised_prompt = cleanText.slice(0, 500);
+                            }
+                        }
+                        const imgPayload = {
+                            created: Math.floor(Date.now() / 1000),
+                            data: collectedImages,
+                            ...(usageState.input + usageState.output > 0
+                                ? { usage: { input_tokens: usageState.input, output_tokens: usageState.output, total_tokens: usageState.input + usageState.output } }
+                                : {}),
+                        };
+                        attemptsTrace.push({
+                            attempt: attempt + 1,
+                            routeModel: lease.routeTargetModel || lease.upstreamModel,
+                            outboundModel: lease.outboundModel || lease.upstreamModel,
+                            channelId: lease.channelId,
+                            accountId: lease.account.id,
+                            accountName: lease.account.name,
+                            proxyLabel,
+                            statusCode: 200,
+                            latencyMs,
+                            stickyHit: lease.stickyHit,
+                        });
+                        safeRecordRequest({
+                            channelId: lease.channelId,
+                            accountId: lease.account.id,
+                            proxyId: effectiveProxyId,
+                            proxyLabel,
+                            model: requestedModel,
+                            upstreamModel: lease.upstreamModel,
+                            routeSource,
+                            statusCode: 200,
+                            inputTokens: usageState.input,
+                            outputTokens: usageState.output,
+                            cachedTokens: usageState.cached,
+                            latencyMs,
+                            ttftMs,
+                            outputTps: null,
+                            apiKeyId: apiKey?.id ?? null,
+                            apiKeyName: auth?.keyLabel ?? null,
+                            isTest,
+                            stickyHit: lease.stickyHit,
+                            attemptsCount: attemptsTrace.length,
+                            creditMultiplier: resolveCreditMultiplier(lease),
+                            trace: [...attemptsTrace],
+                            disguiseReport: prepared.disguiseReport,
+                            errorMsg: null,
+                            debugReqJson: shouldCaptureDebug(false) ? buildRedactedDebugReq(prepared, inboundSnapshot) : null,
+                            debugResJson: shouldCaptureDebug(false) ? buildRedactedDebugRes(200, imgPayload) : null,
+                        }, apiKey);
+                        if (lease.account.lastError) {
+                            try { deps.accountRepo.update(lease.channelId, lease.account.id, { lastError: null }); } catch {}
+                        }
+                        exposeHeaders(reply.code(200), attemptsTrace.length).send(imgPayload);
+                        return;
+                    }
                     const streamFormatOptions = {
                         compactionMode: isResponsesCompactionV2,
                         ...(compactionEndpointMode ? { compactionObjectType: 'response.compaction' } : {}),
@@ -2718,7 +2950,7 @@ export function registerProxyGatewayRoutes(app, deps) {
                         return true;
                     if (r.data.error)
                         return true;
-                    const hasCompletion = Boolean(r.data.choices || r.data.content || r.data.output || r.data.data || r.data.candidates || r.data.predictions || r.data.results);
+                    const hasCompletion = Boolean(r.data.choices || r.data.content || r.data.output || r.data.data || r.data.candidates || r.data.predictions || r.data.results || r.data.name || typeof r.data.done === 'boolean');
                     if (!hasCompletion && typeof r.data.error_code === 'string' && r.data.error_code.trim())
                         return true;
                     if (!hasCompletion && r.data.code != null) {
@@ -2905,11 +3137,220 @@ export function registerProxyGatewayRoutes(app, deps) {
                     }
                 }
                 const latencyMs = Date.now() - startMs;
+                if (prepared.responseAdapter === 'gemini-veo-content') {
+                    const opData = res.data && typeof res.data === 'object' ? res.data : {};
+                    if (opData.error) {
+                        const errMsg = String(opData.error?.message || 'Veo 视频生成失败');
+                        exposeHeaders(reply.code(502), attemptsTrace.length + 1).send(formatProtocolError(protocol, errMsg, 'server_error'));
+                        return;
+                    }
+                    if (opData.done !== true) {
+                        exposeHeaders(reply.code(409), attemptsTrace.length + 1).send(formatProtocolError(protocol, '视频仍在生成中，请等待任务状态变为 completed 后再下载', 'invalid_request_error', 'video_not_ready'));
+                        return;
+                    }
+                    const asset = extractGeminiVeoVideoAsset(opData);
+                    if (!asset) {
+                        exposeHeaders(reply.code(404), attemptsTrace.length + 1).send(formatProtocolError(protocol, 'Veo 操作已完成但未找到可下载的视频内容', 'not_found_error'));
+                        return;
+                    }
+                    const safeFileId = String(prepared.veoMeta?.videoId || 'veo-video').replace(/[^A-Za-z0-9._-]/g, '_').slice(0, 64);
+                    if (asset.b64) {
+                        const videoBuf = Buffer.from(asset.b64, 'base64');
+                        attemptsTrace.push({
+                            attempt: attempt + 1,
+                            routeModel: lease.routeTargetModel || lease.upstreamModel,
+                            outboundModel: lease.outboundModel || lease.upstreamModel,
+                            channelId: lease.channelId,
+                            accountId: lease.account.id,
+                            accountName: lease.account.name,
+                            proxyLabel,
+                            statusCode: 200,
+                            latencyMs,
+                            stickyHit: lease.stickyHit,
+                        });
+                        safeRecordRequest({
+                            channelId: lease.channelId,
+                            accountId: lease.account.id,
+                            proxyId: effectiveProxyId,
+                            proxyLabel,
+                            model: statModelLabel,
+                            upstreamModel: lease.upstreamModel || statModelLabel,
+                            routeSource,
+                            statusCode: 200,
+                            inputTokens: 0,
+                            outputTokens: 0,
+                            cachedTokens: 0,
+                            latencyMs,
+                            ttftMs: latencyMs,
+                            outputTps: null,
+                            apiKeyId: apiKey?.id ?? null,
+                            apiKeyName: auth?.keyLabel ?? null,
+                            isTest,
+                            stickyHit: lease.stickyHit,
+                            attemptsCount: attemptsTrace.length,
+                            creditMultiplier: resolveCreditMultiplier(lease),
+                            trace: [...attemptsTrace],
+                            disguiseReport: prepared.disguiseReport,
+                            _customApiKey: prepared?.selectedKey || undefined,
+                            errorMsg: null,
+                            debugReqJson: null,
+                            debugResJson: null,
+                        }, apiKey);
+                        exposeHeaders(reply.code(200), attemptsTrace.length)
+                            .header('Content-Type', asset.mimeType || 'video/mp4')
+                            .header('Content-Disposition', `inline; filename="${safeFileId}.mp4"`)
+                            .send(videoBuf);
+                        return;
+                    }
+                    // Stream video binary from Veo file URI (following up to 1 safe redirect)
+                    const dlHeaders = {
+                        Accept: 'video/mp4,application/octet-stream,*/*',
+                        ...(prepared.headers?.['x-goog-api-key'] ? { 'x-goog-api-key': prepared.headers['x-goog-api-key'] } : {}),
+                        ...(prepared.headers?.Authorization ? { Authorization: prepared.headers.Authorization } : {}),
+                        ...(prepared.headers?.['User-Agent'] ? { 'User-Agent': prepared.headers['User-Agent'] } : {}),
+                    };
+                    let downloadRes = await deps.transport.requestRaw(getEffTransportAccount(prepared), {
+                        method: 'GET',
+                        url: asset.uri,
+                        headers: dlHeaders,
+                        headerTimeoutMs: effReqTimeoutMs,
+                        timeoutMs: effReqTimeoutMs,
+                        signal: abortController.signal,
+                        skipProtocolOverrides: true,
+                    });
+                    if (downloadRes.status >= 300 && downloadRes.status < 400 && downloadRes.headers?.location) {
+                        const redirUrl = new URL(String(downloadRes.headers.location), asset.uri).toString();
+                        const sameOrigin = new URL(redirUrl).origin === new URL(asset.uri).origin;
+                        const redirHeaders = sameOrigin
+                            ? dlHeaders
+                            : { Accept: 'video/mp4,application/octet-stream,*/*', ...(dlHeaders['User-Agent'] ? { 'User-Agent': dlHeaders['User-Agent'] } : {}) };
+                        downloadRes = await deps.transport.requestRaw(getEffTransportAccount(prepared), {
+                            method: 'GET',
+                            url: redirUrl,
+                            headers: redirHeaders,
+                            headerTimeoutMs: effReqTimeoutMs,
+                            timeoutMs: effReqTimeoutMs,
+                            signal: abortController.signal,
+                            skipProtocolOverrides: true,
+                        });
+                    }
+                    if (downloadRes.status < 200 || downloadRes.status >= 300 || !downloadRes.stream) {
+                        const dlErr = String(downloadRes.rawErrorText || `HTTP ${downloadRes.status}`).slice(0, 300);
+                        exposeHeaders(reply.code(downloadRes.status || 502), attemptsTrace.length + 1).send(formatProtocolError(protocol, `下载 Veo 视频内容失败: ${dlErr}`, 'server_error'));
+                        return;
+                    }
+                    leaseTransferredToStream = true;
+                    const ttftMs = Date.now() - startMs;
+                    const outHeaders = {
+                        'Content-Type': String(downloadRes.headers?.['content-type'] || asset.mimeType || 'video/mp4'),
+                        'Content-Disposition': `inline; filename="${safeFileId}.mp4"`,
+                        'X-Content-Type-Options': 'nosniff',
+                        'Referrer-Policy': 'strict-origin-when-cross-origin',
+                        'Access-Control-Allow-Origin': '*',
+                        'Access-Control-Expose-Headers': 'X-CPH-Request-Id,X-CPH-Channel,X-CPH-Account,X-CPH-Proxy,X-CPH-Upstream-Model,X-CPH-Sticky,X-CPH-Attempts',
+                        'X-CPH-Request-Id': cphRequestId,
+                        'X-CPH-Channel': lease.channelId,
+                        'X-CPH-Account': encodeURIComponent(lease.account.name),
+                        'X-CPH-Proxy': encodeURIComponent(proxyLabel),
+                        'X-CPH-Upstream-Model': encodeURIComponent(lease.outboundModel || lease.upstreamModel || statModelLabel),
+                        'X-CPH-Sticky': lease.stickyHit ? 'hit' : 'miss',
+                        'X-CPH-Attempts': String(attemptsTrace.length + 1),
+                    };
+                    if (!downloadRes.headers?.['content-encoding'] && downloadRes.headers?.['content-length']) {
+                        outHeaders['Content-Length'] = String(downloadRes.headers['content-length']);
+                    }
+                    let pipeErr = null;
+                    const capturedSlot = activeCustomKeySlot;
+                    activeCustomKeySlot = null;
+                    try {
+                        reply.hijack();
+                        try { reply.raw.socket?.setNoDelay?.(true); } catch {}
+                        reply.raw.writeHead(downloadRes.status, outHeaders);
+                        try { reply.raw.flushHeaders?.(); } catch {}
+                        for await (const chunk of downloadRes.stream) {
+                            if (reply.raw.destroyed || abortController.signal.aborted)
+                                break;
+                            const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+                            if (!reply.raw.write(buf)) {
+                                await new Promise((r) => reply.raw.once('drain', r));
+                            }
+                        }
+                    }
+                    catch (err) {
+                        if (!clientDisconnected && !abortController.signal.aborted) {
+                            pipeErr = err?.message || String(err);
+                        }
+                    }
+                    finally {
+                        deps.router.unregisterInFlightRequest(inFlightId);
+                        detachPreStreamListeners();
+                        try {
+                            if (!reply.raw.writableEnded)
+                                reply.raw.end();
+                        } catch {}
+                        if (capturedSlot)
+                            releaseCustomApiKeySlot(capturedSlot);
+                        const totalLatency = Date.now() - startMs;
+                        const wasAborted = !pipeErr && Boolean(clientDisconnected || abortController.signal.aborted);
+                        const finalCode = pipeErr ? 502 : (wasAborted ? 499 : downloadRes.status);
+                        deps.router.releaseLease(lease, pipeErr
+                            ? { failed: true, cooldownMs: 15_000, reason: pipeErr.slice(0, 120), breakSticky: true }
+                            : (wasAborted ? { cancelled: true, clientAborted: true } : { success: true, latencyMs: totalLatency, ttftMs }));
+                        safeRecordRequest({
+                            channelId: lease.channelId,
+                            accountId: lease.account.id,
+                            proxyId: effectiveProxyId,
+                            proxyLabel,
+                            model: statModelLabel,
+                            upstreamModel: lease.upstreamModel || statModelLabel,
+                            routeSource,
+                            statusCode: finalCode,
+                            inputTokens: 0,
+                            outputTokens: 0,
+                            cachedTokens: 0,
+                            latencyMs: totalLatency,
+                            ttftMs,
+                            outputTps: null,
+                            apiKeyId: apiKey?.id ?? null,
+                            apiKeyName: auth?.keyLabel ?? null,
+                            isTest,
+                            stickyHit: lease.stickyHit,
+                            attemptsCount: attemptsTrace.length + 1,
+                            creditMultiplier: resolveCreditMultiplier(lease),
+                            trace: [...attemptsTrace, { attempt: attemptsTrace.length + 1, routeModel: lease.routeTargetModel || lease.upstreamModel, outboundModel: lease.outboundModel || lease.upstreamModel, channelId: lease.channelId, accountId: lease.account.id, accountName: lease.account.name, proxyLabel, statusCode: finalCode, latencyMs: totalLatency, error: pipeErr, stickyHit: lease.stickyHit }],
+                            disguiseReport: prepared.disguiseReport,
+                            _customApiKey: prepared?.selectedKey || undefined,
+                            errorMsg: pipeErr || (wasAborted ? '客户端中途断开连接' : null),
+                            debugReqJson: null,
+                            debugResJson: null,
+                        }, apiKey);
+                    }
+                    return;
+                }
+                const storedVeoAff = (prepared.responseAdapter === 'gemini-veo-poll' && prepared.veoMeta?.videoId)
+                    ? lookupResourceAffinity('videos', prepared.veoMeta.videoId)
+                    : null;
                 const adaptedResData = (prepared.responseAdapter === 'gemini-imagen' || prepared.responseAdapter === 'gemini-inline-image')
                     ? adaptGeminiImageResponseToOpenAi(prepared.responseAdapter, res.data)
-                    : (prepared.responseAdapter === 'unwrap-data-envelope' && res.data && typeof res.data === 'object' && Array.isArray(res.data.data?.choices))
-                        ? res.data.data
-                        : res.data;
+                    : (prepared.responseAdapter === 'gemini-veo-create' || prepared.responseAdapter === 'gemini-veo-poll')
+                        ? adaptGeminiVeoOperationToOpenAi(res.data, {
+                            ...(storedVeoAff ? { model: storedVeoAff.model, seconds: storedVeoAff.seconds, size: storedVeoAff.size, createdAt: Math.floor(storedVeoAff.createdAt / 1000) } : {}),
+                            ...(prepared.veoMeta || {}),
+                            isCreate: prepared.responseAdapter === 'gemini-veo-create',
+                        })
+                        : (prepared.responseAdapter === 'unwrap-data-envelope' && res.data && typeof res.data === 'object' && Array.isArray(res.data.data?.choices))
+                            ? res.data.data
+                            : res.data;
+                if ((prepared.responseAdapter === 'gemini-veo-create' || prepared.responseAdapter === 'gemini-veo-poll') && adaptedResData?.id) {
+                    rememberResourceAffinity('videos', adaptedResData.id, {
+                        channelId: lease.channelId,
+                        accountId: lease.account.id,
+                        keyIndex: prepared.selectedKeyIndex,
+                        model: adaptedResData.model || requestedModel || undefined,
+                        seconds: adaptedResData.seconds,
+                        size: adaptedResData.size,
+                    });
+                }
                 const usage = extractUsageTokens(adaptedResData);
                 const outputTps = computeOutputTps(usage.output, latencyMs, latencyMs);
                 const outPayload = adaptedResData && typeof adaptedResData === 'object' && !Array.isArray(adaptedResData) && !isNonChatReq
@@ -3082,12 +3523,21 @@ export function registerProxyGatewayRoutes(app, deps) {
                         ? buildRedactedDebugRes(statusCode, err?.rawPayload ?? null, { error: msg, errorName: err?.name || 'Error' })
                         : null,
                 };
-                // Anti-double-charge guard: NEVER retry an uncertain image generation/edit task!
-                if (err instanceof UncertainImageChargeError) {
+                // Anti-double-charge guard: NEVER retry an uncertain image/video creation task after request bytes were sent!
+                const isUncertainVideoSubmit = isBillableVideoCreate &&
+                    !err?._neverConnected &&
+                    !err?._reusedSocket &&
+                    err?.name !== 'EgressProxyUnreachableError' &&
+                    err?.name !== 'EgressProxyMissingError';
+                if (err instanceof UncertainImageChargeError || isUncertainVideoSubmit) {
+                    const finalChargeMsg = isUncertainVideoSubmit
+                        ? `视频生成任务提交出现不确定网络中断（为防重复提交扣费已停止自动重试）: ${msg}`
+                        : msg;
+                    pendingFailureRecord.errorMsg = finalChargeMsg;
                     safeRecordRequest(pendingFailureRecord, apiKey);
                     pendingFailureRecord = null;
                     releaseOutcome = { cancelled: true };
-                    reply.code(502).send(formatProtocolError(protocol, msg));
+                    reply.code(502).send(formatProtocolError(protocol, finalChargeMsg));
                     return;
                 }
                 // Fast-fail deterministic in-stream client errors only when no other failover candidate exists
@@ -3523,6 +3973,8 @@ export function registerProxyGatewayRoutes(app, deps) {
                     ...(primaryCaps.maxOutputTokens ? { max_output_tokens: primaryCaps.maxOutputTokens } : {}),
                     ...(typeof primaryCaps.vision === 'boolean' ? { supports_images: primaryCaps.vision } : {}),
                     ...(primaryCaps.imageGeneration || primaryCaps.image ? { supports_image_generation: true } : {}),
+                    ...(primaryCaps.imageEditing ? { supports_image_editing: true } : {}),
+                    ...(primaryCaps.videoGeneration || primaryCaps.video ? { supports_video_generation: true } : {}),
                     ...(typeof primaryCaps.reasoning === 'boolean' ? { supports_reasoning: primaryCaps.reasoning } : {}),
                     ...(typeof primaryCaps.tools === 'boolean' ? { supports_tool_call: primaryCaps.tools } : {}),
                 });
@@ -3564,6 +4016,8 @@ export function registerProxyGatewayRoutes(app, deps) {
                             ...(caps.maxOutputTokens ? { max_output_tokens: caps.maxOutputTokens } : {}),
                             ...(typeof caps.vision === 'boolean' ? { supports_images: caps.vision } : {}),
                             ...(caps.imageGeneration || caps.image ? { supports_image_generation: true } : {}),
+                            ...(caps.imageEditing ? { supports_image_editing: true } : {}),
+                            ...(caps.videoGeneration || caps.video ? { supports_video_generation: true } : {}),
                             ...(typeof caps.reasoning === 'boolean' ? { supports_reasoning: caps.reasoning } : {}),
                             ...(typeof caps.tools === 'boolean' ? { supports_tool_call: caps.tools } : {}),
                         });
@@ -3633,6 +4087,8 @@ export function registerProxyGatewayRoutes(app, deps) {
                     ...(primaryCaps.maxOutputTokens ? { max_output_tokens: primaryCaps.maxOutputTokens } : {}),
                     ...(typeof primaryCaps.vision === 'boolean' ? { supports_images: primaryCaps.vision } : {}),
                     ...(primaryCaps.imageGeneration || primaryCaps.image ? { supports_image_generation: true } : {}),
+                    ...(primaryCaps.imageEditing ? { supports_image_editing: true } : {}),
+                    ...(primaryCaps.videoGeneration || primaryCaps.video ? { supports_video_generation: true } : {}),
                     ...(typeof primaryCaps.reasoning === 'boolean' ? { supports_reasoning: primaryCaps.reasoning } : {}),
                     ...(typeof primaryCaps.tools === 'boolean' ? { supports_tool_call: primaryCaps.tools } : {}),
                 };
@@ -3658,6 +4114,8 @@ export function registerProxyGatewayRoutes(app, deps) {
                     ...(caps.maxOutputTokens ? { max_output_tokens: caps.maxOutputTokens } : {}),
                     ...(typeof caps.vision === 'boolean' ? { supports_images: caps.vision } : {}),
                     ...(caps.imageGeneration || caps.image ? { supports_image_generation: true } : {}),
+                    ...(caps.imageEditing ? { supports_image_editing: true } : {}),
+                    ...(caps.videoGeneration || caps.video ? { supports_video_generation: true } : {}),
                     ...(typeof caps.reasoning === 'boolean' ? { supports_reasoning: caps.reasoning } : {}),
                     ...(typeof caps.tools === 'boolean' ? { supports_tool_call: caps.tools } : {}),
                 };
@@ -3765,6 +4223,16 @@ export function registerProxyGatewayRoutes(app, deps) {
         app.post(`${prefix}/embeddings`, (req, reply) => handleExtended(req, reply, { protocol: 'embeddings' }));
         app.post(`${prefix}/moderations`, (req, reply) => handleExtended(req, reply, { protocol: 'moderations' }));
         app.post(`${prefix}/rerank`, (req, reply) => handleExtended(req, reply, { protocol: 'rerank' }));
+        // Alternate OpenAI-compatible Video Generations API (NewAPI / OneAPI / Kling / Seedance / CogVideoX / Wan)
+        app.post(`${prefix}/videos/generations`, (req, reply) => handleExtended(req, reply, { protocol: 'videos-generations', resourceKind: 'videos', upstreamSubpath: rawQuerySuffix(req) }));
+        app.get(`${prefix}/videos/generations/:videoId`, (req, reply) => {
+            const vid = encodeURIComponent(String(req.params.videoId || ''));
+            return handleExtended(req, reply, { protocol: 'videos-generations', resourceKind: 'videos', resourceId: String(req.params.videoId || ''), upstreamSubpath: `/${vid}${rawQuerySuffix(req)}` });
+        });
+        app.get(`${prefix}/videos/generations/:videoId/content`, (req, reply) => {
+            const vid = encodeURIComponent(String(req.params.videoId || ''));
+            return handleExtended(req, reply, { protocol: 'videos-generations', resourceKind: 'videos', resourceId: String(req.params.videoId || ''), upstreamSubpath: `/${vid}/content${rawQuerySuffix(req)}` });
+        });
         // OpenAI Sora Videos API
         app.post(`${prefix}/videos`, (req, reply) => handleExtended(req, reply, { protocol: 'videos', resourceKind: 'videos', upstreamSubpath: rawQuerySuffix(req) }));
         app.get(`${prefix}/videos`, (req, reply) => handleExtended(req, reply, { protocol: 'videos', resourceKind: 'videos', upstreamSubpath: rawQuerySuffix(req) }));
@@ -3819,21 +4287,40 @@ export function registerProxyGatewayRoutes(app, deps) {
     };
     registerOpenAiExtendedRoutes('/v1', false);
     // ── 2. Real-Pipeline Interactive Model Tester (Admin Console API) ───
+    const ALLOWED_TEST_PROTOCOLS = new Set([
+        'openai',
+        'anthropic',
+        'responses',
+        'images',
+        'images-edits',
+        'images-variations',
+        'videos',
+        'videos-generations',
+    ]);
     const testModel = async (req, reply, analysisOnly = false) => {
-        const body = req.body || {};
+        const body = req.body && typeof req.body === 'object' ? req.body : {};
         const rawChannel = body.channelId ? String(body.channelId).trim() : '';
         const forcedChannelId = rawChannel && isChannelId(rawChannel) ? rawChannel : undefined;
         const pinnedAccountId = body.accountId ? String(body.accountId).trim() : undefined;
         if (pinnedAccountId && !forcedChannelId) {
             return reply.code(400).send({ error: '指定测试账号 accountId 时必须同时提供有效的 channelId' });
         }
-        const protocol = body.protocol === 'anthropic'
-            ? 'anthropic'
-            : body.protocol === 'responses'
-                ? 'responses'
-                : body.protocol === 'images'
-                    ? 'images'
-                    : 'openai';
+        const rawProto = String(body.protocol || 'openai').trim();
+        const protocol = ALLOWED_TEST_PROTOCOLS.has(rawProto) ? rawProto : 'openai';
+        // Strip admin control fields from multipart & non-chat payloads so strict upstream APIs (OpenAI Images/Videos) never reject them
+        if (NON_CHAT_PROTOCOLS.has(protocol)) {
+            if (Array.isArray(req._multipartParts)) {
+                req._multipartParts = req._multipartParts.filter((p) => p && p.name !== 'channelId' && p.name !== 'accountId' && p.name !== 'protocol');
+            }
+            if (req.body && typeof req.body === 'object') {
+                const cleanBody = { ...req.body };
+                delete cleanBody.channelId;
+                delete cleanBody.accountId;
+                delete cleanBody.protocol;
+                req.body = cleanBody;
+            }
+        }
+        const isVideoProto = protocol === 'videos' || protocol === 'videos-generations';
         await dispatchRequest({
             req,
             reply,
@@ -3844,10 +4331,61 @@ export function registerProxyGatewayRoutes(app, deps) {
             ignoreModelGate: true,
             isTest: true,
             protocol,
+            ...(isVideoProto ? { resourceKind: 'videos', httpMethod: 'POST' } : {}),
             auth: { ok: true, apiKey: null, keyLabel: '控制台实测' },
         });
     };
     app.post('/api/test-model', testModel);
+    app.get('/api/test-video/:videoId', async (req, reply) => {
+        const videoId = String(req.params.videoId || '').trim();
+        if (!videoId)
+            return reply.code(400).send({ error: '缺少 videoId' });
+        const q = req.query || {};
+        const rawChannel = q.channelId ? String(q.channelId).trim() : '';
+        const forcedChannelId = rawChannel && isChannelId(rawChannel) ? rawChannel : undefined;
+        const pinnedAccountId = q.accountId ? String(q.accountId).trim() : undefined;
+        const protocol = q.endpoint === 'videos-generations' ? 'videos-generations' : 'videos';
+        await dispatchRequest({
+            req,
+            reply,
+            routeSource: 'test',
+            forcedChannelId,
+            pinnedAccountId,
+            ignoreModelGate: true,
+            isTest: true,
+            protocol,
+            resourceKind: 'videos',
+            resourceId: videoId,
+            upstreamSubpath: `/${encodeURIComponent(videoId)}`,
+            httpMethod: 'GET',
+            auth: { ok: true, apiKey: null, keyLabel: '控制台实测' },
+        });
+    });
+    app.get('/api/test-video/:videoId/content', async (req, reply) => {
+        const videoId = String(req.params.videoId || '').trim();
+        if (!videoId)
+            return reply.code(400).send({ error: '缺少 videoId' });
+        const q = req.query || {};
+        const rawChannel = q.channelId ? String(q.channelId).trim() : '';
+        const forcedChannelId = rawChannel && isChannelId(rawChannel) ? rawChannel : undefined;
+        const pinnedAccountId = q.accountId ? String(q.accountId).trim() : undefined;
+        const protocol = q.endpoint === 'videos-generations' ? 'videos-generations' : 'videos';
+        await dispatchRequest({
+            req,
+            reply,
+            routeSource: 'test',
+            forcedChannelId,
+            pinnedAccountId,
+            ignoreModelGate: true,
+            isTest: true,
+            protocol,
+            resourceKind: 'videos',
+            resourceId: videoId,
+            upstreamSubpath: `/${encodeURIComponent(videoId)}/content`,
+            httpMethod: 'GET',
+            auth: { ok: true, apiKey: null, keyLabel: '控制台实测' },
+        });
+    });
     // ── 3. Backward-Compatible Channel Routes (/:channelId/v1/*) ────────
     app.get('/:channelId/v1/models', async (req, reply) => {
         const cid = String(req.params.channelId || '');
@@ -3886,6 +4424,8 @@ export function registerProxyGatewayRoutes(app, deps) {
                     ...(caps.maxOutputTokens ? { max_output_tokens: caps.maxOutputTokens } : {}),
                     ...(typeof caps.vision === 'boolean' ? { supports_images: caps.vision } : {}),
                     ...(caps.imageGeneration || caps.image ? { supports_image_generation: true } : {}),
+                    ...(caps.imageEditing ? { supports_image_editing: true } : {}),
+                    ...(caps.videoGeneration || caps.video ? { supports_video_generation: true } : {}),
                     ...(typeof caps.reasoning === 'boolean' ? { supports_reasoning: caps.reasoning } : {}),
                     ...(typeof caps.tools === 'boolean' ? { supports_tool_call: caps.tools } : {}),
                 };
@@ -3940,6 +4480,9 @@ export function registerProxyGatewayRoutes(app, deps) {
             ...(caps.maxInputTokens ? { max_input_tokens: caps.maxInputTokens, context_window: caps.maxInputTokens } : {}),
             ...(caps.maxOutputTokens ? { max_output_tokens: caps.maxOutputTokens } : {}),
             ...(typeof caps.vision === 'boolean' ? { supports_images: caps.vision } : {}),
+            ...(caps.imageGeneration || caps.image ? { supports_image_generation: true } : {}),
+            ...(caps.imageEditing ? { supports_image_editing: true } : {}),
+            ...(caps.videoGeneration || caps.video ? { supports_video_generation: true } : {}),
             ...(typeof caps.reasoning === 'boolean' ? { supports_reasoning: caps.reasoning } : {}),
             ...(typeof caps.tools === 'boolean' ? { supports_tool_call: caps.tools } : {}),
         };

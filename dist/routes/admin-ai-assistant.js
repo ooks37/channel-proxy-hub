@@ -245,7 +245,7 @@ export function listAssistantModels(deps) {
             if (!m.enabled)
                 continue;
             const caps = m.capabilities || {};
-            if (caps.chat === false || ((caps.image || caps.imageGeneration || caps.imageEditing) && !caps.chat))
+            if (caps.chat === false || ((caps.image || caps.imageGeneration || caps.imageEditing || caps.video || caps.videoGeneration) && !caps.chat))
                 continue;
             const key = `${cid}::${m.modelId}`;
             if (seenKeys.has(key))

@@ -87,7 +87,7 @@ export function parseBase64DataUrl(raw) {
 }
 
 /**
- * Maps OpenAI image size strings (e.g. `1024x1024`, `1792x1024`, `1024x1536`) to Gemini `aspectRatio`.
+ * Maps OpenAI image/video size strings (e.g. `1024x1024`, `1792x1024`, `1280x720`, `720x1280`) to Gemini `aspectRatio`.
  */
 export function openAiSizeToGeminiAspectRatio(size) {
     const s = String(size || '').trim().toLowerCase();
@@ -95,14 +95,16 @@ export function openAiSizeToGeminiAspectRatio(size) {
         return undefined;
     if (s === '1024x1024' || s === '512x512' || s === '256x256' || s === '1:1')
         return '1:1';
-    if (s === '1792x1024' || s === '1536x1024' || s === '16:9')
+    if (s === '1792x1024' || s === '1536x1024' || s === '1280x720' || s === '1920x1080' || s === '16:9')
         return '16:9';
-    if (s === '1024x1792' || s === '1024x1536' || s === '9:16')
+    if (s === '1024x1792' || s === '1024x1536' || s === '720x1280' || s === '1080x1920' || s === '9:16')
         return '9:16';
     if (s === '1344x768' || s === '4:3')
         return '4:3';
     if (s === '768x1344' || s === '3:4')
         return '3:4';
+    if (s === '3:2' || s === '2:3' || s === '4:5' || s === '5:4' || s === '21:9')
+        return s;
     const m = /^(\d+)x(\d+)$/.exec(s);
     if (m) {
         const w = Number(m[1]);
@@ -122,6 +124,247 @@ export function openAiSizeToGeminiAspectRatio(size) {
         }
     }
     return undefined;
+}
+
+/**
+ * Maps explicit OpenAI image resolution/quality hints into Gemini `imageConfig.imageSize` (`1K` | `2K` | `4K`).
+ */
+export function openAiQualityToGeminiImageSize(quality, explicitSize) {
+    const exp = String(explicitSize || '').trim().toUpperCase();
+    if (exp === '1K' || exp === '2K' || exp === '4K')
+        return exp;
+    const q = String(quality || '').trim().toLowerCase();
+    if (q === '4k' || q === 'ultra')
+        return '4K';
+    if (q === '2k' || q === 'hd' || q === 'high')
+        return '2K';
+    if (q === '1k')
+        return '1K';
+    return undefined;
+}
+
+/**
+ * Extracts a media resource / async task identifier from OpenAI & third-party JSON responses.
+ */
+export function extractMediaResourceId(data) {
+    if (!data || typeof data !== 'object')
+        return '';
+    const candidates = [
+        data.id,
+        data.video_id,
+        data.task_id,
+        data.data?.id,
+        data.data?.video_id,
+        data.data?.task_id,
+    ];
+    for (const c of candidates) {
+        if (typeof c === 'string' && c.trim())
+            return c.trim();
+        if (typeof c === 'number' && Number.isFinite(c))
+            return String(c);
+    }
+    return '';
+}
+
+const VEO_OP_NAME_RE = /^(?:models\/[A-Za-z0-9._-]+\/operations\/[A-Za-z0-9._-]+|operations\/[A-Za-z0-9._-]+)$/;
+
+export function isVeoVideoModel(model) {
+    return /^veo(?:[-_.]|\d|$)/i.test(String(model || '').trim().replace(/^models\//i, ''));
+}
+
+/**
+ * Encodes a Google Gemini Veo LRO operation name (`models/veo-.../operations/...`)
+ * into a single URL-safe OpenAI video ID (`veo_<base64url>`).
+ */
+export function encodeVeoVideoId(operationName) {
+    const op = String(operationName || '').trim().replace(/^\/+/, '');
+    if (!op || !VEO_OP_NAME_RE.test(op))
+        return '';
+    return `veo_${Buffer.from(op, 'utf8').toString('base64url')}`;
+}
+
+/**
+ * Decodes a `veo_<base64url>` ID back into a validated Gemini LRO operation path, or null.
+ */
+export function decodeVeoVideoId(videoId) {
+    const raw = String(videoId || '').trim();
+    if (!raw.startsWith('veo_') || raw.length < 8 || raw.length > 512)
+        return null;
+    try {
+        const op = Buffer.from(raw.slice(4), 'base64url').toString('utf8').trim();
+        if (!VEO_OP_NAME_RE.test(op) || op.includes('..'))
+            return null;
+        return op;
+    }
+    catch {
+        return null;
+    }
+}
+
+/**
+ * Builds a Google Gemini Veo `:predictLongRunning` JSON request body from an OpenAI `/v1/videos`
+ * (or `/v1/videos/generations`) JSON or multipart request.
+ */
+export function buildGeminiVeoRequest(body, multipartParts) {
+    const src = body && typeof body === 'object' ? body : {};
+    const prompt = String(src.prompt || '').trim();
+    const instance = { prompt };
+
+    // Optional reference image for Image-to-Video (I2V): prefer multipart binary part, fallback to data URL
+    const mpFiles = Array.isArray(multipartParts)
+        ? multipartParts.filter((p) => p && p.isFile && p.buffer && (p.name === 'input_reference' || p.name === 'image' || p.name === 'image[]'))
+        : [];
+    if (mpFiles.length > 0) {
+        const f = mpFiles[0];
+        instance.image = {
+            bytesBase64Encoded: f.buffer.toString('base64'),
+            mimeType: f.contentType || 'image/png',
+        };
+    }
+    else {
+        const rawRef = src.input_reference || (Array.isArray(src.image) ? src.image[0] : src.image);
+        const parsed = parseBase64DataUrl(rawRef);
+        if (parsed) {
+            instance.image = {
+                bytesBase64Encoded: parsed.data,
+                mimeType: parsed.mimeType,
+            };
+        }
+    }
+
+    const parameters = {};
+    const rawRatio = openAiSizeToGeminiAspectRatio(src.size || src.aspect_ratio);
+    if (rawRatio) {
+        // Veo supports 16:9 / 9:16 natively; map landscape/portrait variants cleanly
+        parameters.aspectRatio = rawRatio === '9:16' || rawRatio === '3:4' || rawRatio === '2:3' || rawRatio === '4:5'
+            ? '9:16'
+            : '16:9';
+    }
+    const rawDuration = Number(src.seconds ?? src.duration ?? src.durationSeconds ?? 0);
+    if (Number.isFinite(rawDuration) && rawDuration > 0) {
+        parameters.durationSeconds = Math.max(4, Math.min(8, Math.round(rawDuration)));
+    }
+    const rawRes = String(src.resolution || '').trim().toLowerCase();
+    const rawSize = String(src.size || '').trim().toLowerCase();
+    if (rawRes === '720p' || rawRes === '1080p') {
+        parameters.resolution = rawRes;
+    }
+    else if (rawSize === '1920x1080' || rawSize === '1080x1920') {
+        parameters.resolution = '1080p';
+    }
+    else if (rawSize === '1280x720' || rawSize === '720x1280') {
+        parameters.resolution = '720p';
+    }
+    const sampleCount = Number(src.n ?? src.sampleCount ?? 0);
+    if (Number.isFinite(sampleCount) && sampleCount >= 1) {
+        parameters.sampleCount = Math.max(1, Math.min(4, Math.round(sampleCount)));
+    }
+    if (typeof src.negative_prompt === 'string' && src.negative_prompt.trim()) {
+        parameters.negativePrompt = src.negative_prompt.trim();
+    }
+    if (typeof src.person_generation === 'string' && src.person_generation.trim()) {
+        parameters.personGeneration = src.person_generation.trim();
+    }
+    return {
+        instances: [instance],
+        ...(Object.keys(parameters).length > 0 ? { parameters } : {}),
+    };
+}
+
+/**
+ * Extracts the upstream downloadable video URI (or inline base64 payload) from a completed Gemini Veo LRO response.
+ */
+export function extractGeminiVeoVideoAsset(opData) {
+    const resp = opData?.response;
+    if (!resp || typeof resp !== 'object')
+        return null;
+    const samples = Array.isArray(resp.generateVideoResponse?.generatedSamples)
+        ? resp.generateVideoResponse.generatedSamples
+        : [];
+    for (const s of samples) {
+        const vid = s?.video;
+        if (!vid || typeof vid !== 'object')
+            continue;
+        if (typeof vid.uri === 'string' && vid.uri.trim()) {
+            return { uri: vid.uri.trim(), mimeType: String(vid.mimeType || 'video/mp4') };
+        }
+        if (typeof vid.bytesBase64Encoded === 'string' && vid.bytesBase64Encoded.trim()) {
+            return { b64: vid.bytesBase64Encoded.trim(), mimeType: String(vid.mimeType || 'video/mp4') };
+        }
+    }
+    const altList = Array.isArray(resp.videos) ? resp.videos : (Array.isArray(resp.predictions) ? resp.predictions : []);
+    for (const v of altList) {
+        if (!v || typeof v !== 'object')
+            continue;
+        const uri = v.gcsUri || v.uri || v.video?.uri;
+        if (typeof uri === 'string' && uri.trim()) {
+            return { uri: uri.trim(), mimeType: String(v.mimeType || v.video?.mimeType || 'video/mp4') };
+        }
+        const b64 = v.bytesBase64Encoded || v.video?.bytesBase64Encoded;
+        if (typeof b64 === 'string' && b64.trim()) {
+            return { b64: b64.trim(), mimeType: String(v.mimeType || v.video?.mimeType || 'video/mp4') };
+        }
+    }
+    return null;
+}
+
+/**
+ * Translates a Google Gemini Veo LRO JSON object (`operations/*`) into a standard OpenAI Video object.
+ */
+export function adaptGeminiVeoOperationToOpenAi(opData, meta = {}) {
+    const nowSec = Math.floor(Date.now() / 1000);
+    const opName = String(opData?.name || meta.operationName || '').trim();
+    const id = String(meta.videoId || (opName ? encodeVeoVideoId(opName) : '')).trim();
+    const modelFromOp = /^models\/([^/]+)\/operations\//i.exec(opName)?.[1] || '';
+    const model = String(meta.model || modelFromOp || 'veo').trim();
+    const base = {
+        id,
+        object: 'video',
+        model,
+        created_at: Number(meta.createdAt) || nowSec,
+        ...(meta.seconds ? { seconds: String(meta.seconds) } : {}),
+        ...(meta.size ? { size: String(meta.size) } : {}),
+    };
+    if (opData?.error && typeof opData.error === 'object') {
+        return {
+            ...base,
+            status: 'failed',
+            progress: 0,
+            error: {
+                code: String(opData.error.code ?? 'veo_error'),
+                message: String(opData.error.message || 'Veo 视频生成失败'),
+            },
+        };
+    }
+    if (opData?.done === true) {
+        const asset = extractGeminiVeoVideoAsset(opData);
+        const filteredReasons = opData?.response?.generateVideoResponse?.raiMediaFilteredReasons;
+        if (!asset && Array.isArray(filteredReasons) && filteredReasons.length > 0) {
+            return {
+                ...base,
+                status: 'failed',
+                progress: 100,
+                error: {
+                    code: 'content_policy_violation',
+                    message: String(filteredReasons.join('; ')),
+                },
+            };
+        }
+        return {
+            ...base,
+            status: 'completed',
+            progress: 100,
+            completed_at: nowSec,
+            ...(asset?.b64 ? { b64_json: asset.b64 } : {}),
+        };
+    }
+    const rawProg = Number(opData?.metadata?.progressPercent ?? opData?.metadata?.progress ?? (meta.isCreate ? 0 : 50));
+    const progress = Number.isFinite(rawProg) ? Math.max(0, Math.min(99, Math.round(rawProg))) : (meta.isCreate ? 0 : 50);
+    return {
+        ...base,
+        status: meta.isCreate ? 'queued' : 'in_progress',
+        progress,
+    };
 }
 
 /**

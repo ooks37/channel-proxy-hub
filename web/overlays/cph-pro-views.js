@@ -1,10 +1,10 @@
-import { quotaLines, quotaWindow } from './cph-quota-windows.js?v=1.27.4';
-import { AddRoute } from './cph-add-route.js?v=1.27.4';
-import { healthPanel } from './cph-update-health.js?v=1.27.4';
-import { createVisibility } from './cph-visibility.js?v=1.27.4';
+import { quotaLines, quotaWindow } from './cph-quota-windows.js?v=1.28.0';
+import { AddRoute } from './cph-add-route.js?v=1.28.0';
+import { healthPanel } from './cph-update-health.js?v=1.28.0';
+import { createVisibility } from './cph-visibility.js?v=1.28.0';
 /* Auto-compiled via @vue/compiler-sfc 3.5.46 */
-import { create_CreditTokenRatioTab } from './cph-ratio-calc.js?v=1.27.4';
-export { create_GlobalRouterView } from './cph-router-pro.js?v=1.27.4';
+import { create_CreditTokenRatioTab } from './cph-ratio-calc.js?v=1.28.0';
+export { create_GlobalRouterView } from './cph-router-pro.js?v=1.28.0';
 // ── Shared UX helpers (single source for version / units / danger confirms / skeleton / pager) ──
 function checkinOutcome(res) {
   return `本次成功 ${res.totalSucceeded || 0} · 今日已完成 ${res.skippedAlreadyDone || 0} · 无活动或不适用 ${res.totalSkipped || 0} · 暂缓 ${res.totalDeferred || 0} · 失败 ${res.totalFailed || 0}`;
@@ -1077,6 +1077,7 @@ async function copyCurlReplay(row) {
     else if (rawUrl.includes('/embeddings')) { subPath = '/v1/embeddings'; protoTag = 'embeddings'; }
     else if (rawUrl.includes('/moderations')) { subPath = '/v1/moderations'; protoTag = 'moderations'; }
     else if (rawUrl.includes('/rerank')) { subPath = '/v1/rerank'; protoTag = 'rerank'; }
+    else if (rawUrl.includes('/videos/generations')) { subPath = '/v1/videos/generations'; protoTag = 'videos'; }
     else if (rawUrl.includes('/videos')) { subPath = '/v1/videos'; protoTag = 'videos'; }
     else if (rawUrl.includes('/files')) { subPath = '/v1/files'; protoTag = 'files'; }
     else if (rawProto === 'anthropic' || rawUrl.includes('/v1/messages')) { subPath = '/v1/messages'; protoTag = 'anthropic'; }
@@ -5038,16 +5039,57 @@ return defineComponent({
       const firstDisc = (ep.discoveredModels && ep.discoveredModels[0]) || '';
       const firstSup = String(ep.supportedModels || '').split(/[,，;\r\n]+/).map((x) => x.trim()).find((x) => x && !x.includes('*')) || '';
       const defModel = presetModel || firstSup || firstDisc || (models.value.find((m) => m.enabled)?.modelId) || 'gpt-4o-mini';
+      const lowDef = String(defModel || '').toLowerCase();
+      const autoMediaProto = /^(?:sora|veo|kling|runway|luma|seedance|cogvideo|hailuo|vidu|pixverse|pika)|(?:minimax|hunyuan|step|grok|jimeng|wanx?)[-_./].*video|^wan[-_.]?2\.[12]/i.test(lowDef)
+        ? 'videos'
+        : /dall-e|gpt-image|flux|sdxl|sd-?3|stable-diffusion|imagen|kolors|cogview|recraft|ideogram|seedream|qwen-image|z-image|grok-.*image|midjourney/i.test(lowDef)
+          ? 'images'
+          : (ep.upstreamProtocol === 'anthropic-messages' ? 'anthropic' : ep.upstreamProtocol === 'openai-responses' ? 'responses' : 'openai');
       testForm.value = {
         accountId: ep.id,
         model: defModel,
-        protocol: ep.upstreamProtocol === 'anthropic-messages' ? 'anthropic' : ep.upstreamProtocol === 'openai-responses' ? 'responses' : 'openai',
+        protocol: autoMediaProto,
         keyIndex: keyIdx === '' ? '' : String(keyIdx),
         maxTokens: 128,
-        prompt: '请回复 OK 并简述你的模型身份。',
+        size: autoMediaProto === 'videos' ? '1280x720' : '1024x1024',
+        seconds: '5',
+        prompt: autoMediaProto === 'images' || autoMediaProto === 'videos' ? 'A serene sunrise over misty mountains, cinematic natural light' : '请回复 OK 并简述你的模型身份。',
       };
       testResult.value = null;
       testModalOpen.value = true;
+    }
+    const testVideoPolling = ref(false);
+    async function pollTestVideoStatus() {
+      const vid = testResult.value?.video?.id;
+      if (!vid || testVideoPolling.value) return;
+      testVideoPolling.value = true;
+      try {
+        const qs = new URLSearchParams({ channelId: 'custom-api', accountId: testForm.value.accountId || '', model: testForm.value.model || '' });
+        const resp = await fetch(`/api/test-video/${encodeURIComponent(vid)}?${qs.toString()}`, { credentials: 'include' });
+        const data = await resp.json().catch(() => ({}));
+        if (!resp.ok) {
+          emit('notify', data?.error?.message || `查询视频状态失败 (HTTP ${resp.status})`, 'error');
+          return;
+        }
+        const st = String(data?.status || data?.state || 'in_progress').toLowerCase();
+        const prog = Number(data?.progress ?? (st === 'completed' ? 100 : 0)) || 0;
+        const done = st === 'completed' || st === 'succeeded' || st === 'success';
+        testResult.value = {
+          ...testResult.value,
+          video: {
+            ...testResult.value.video,
+            status: done ? 'completed' : st,
+            progress: prog,
+            contentUrl: done ? (data?.b64_json ? `data:video/mp4;base64,${data.b64_json}` : (data?.video_url || data?.url || `/api/test-video/${encodeURIComponent(vid)}/content?${qs.toString()}`)) : '',
+            raw: data,
+          },
+          fullReply: `视频任务 ${vid} · 状态: ${done ? 'completed' : st} (${prog}%)`,
+        };
+      } catch (err) {
+        emit('notify', err?.message || '轮询失败', 'error');
+      } finally {
+        testVideoPolling.value = false;
+      }
     }
     const testModalEndpoint = computed(() => endpoints.value.find((e) => e.id === testForm.value.accountId) || null);
     const testCandidateModels = computed(() => {
@@ -5072,6 +5114,8 @@ return defineComponent({
           protocol: testForm.value.protocol,
           prompt: testForm.value.prompt,
           maxTokens: Number(testForm.value.maxTokens || 128),
+          ...(testForm.value.protocol === 'images' || testForm.value.protocol === 'videos' ? { size: testForm.value.size || (testForm.value.protocol === 'videos' ? '1280x720' : '1024x1024') } : {}),
+          ...(testForm.value.protocol === 'videos' ? { seconds: String(testForm.value.seconds || '5') } : {}),
           ...(testForm.value.keyIndex !== '' ? { keyIndex: Number(testForm.value.keyIndex) } : {}),
         };
         const res = await zt(`/api/channels/custom-api/accounts/${testForm.value.accountId}/test-chat`, { method: 'POST', body: JSON.stringify(payload) });
@@ -6121,11 +6165,22 @@ return defineComponent({
               h('datalist', { id: 'cph-capi-test-models' }, testCandidateModels.value.map((m) => h('option', { key: m, value: m }))),
             ]),
             h('div', { class: 'field', style: { margin: 0 } }, [
-              h('label', null, '入站测试协议（可测跨协议互转）'),
-              h('select', { class: 'select', value: testForm.value.protocol, onChange: (ev) => { testForm.value.protocol = ev.target.value; } }, [
+              h('label', null, '入站测试协议（支持对话 / 生图 / 生视频）'),
+              h('select', {
+                class: 'select',
+                value: testForm.value.protocol,
+                onChange: (ev) => {
+                  const nextP = ev.target.value;
+                  testForm.value.protocol = nextP;
+                  if (nextP === 'videos') testForm.value.size = '1280x720';
+                  else if (nextP === 'images') testForm.value.size = '1024x1024';
+                },
+              }, [
                 h('option', { value: 'openai' }, 'OpenAI Chat (/v1/chat/completions)'),
                 h('option', { value: 'anthropic' }, 'Anthropic (/v1/messages)'),
                 h('option', { value: 'responses' }, 'OpenAI Responses (/v1/responses)'),
+                h('option', { value: 'images' }, 'OpenAI 生图 (/v1/images/generations)'),
+                h('option', { value: 'videos' }, 'OpenAI 生视频 (/v1/videos · Sora/Veo)'),
               ]),
             ]),
             h('div', { class: 'field', style: { margin: 0 } }, [
@@ -6135,10 +6190,24 @@ return defineComponent({
                 ...(testModalEndpoint.value.keyStatuses || []).map((k) => h('option', { key: k.index, value: String(k.index) }, `Key #${k.index + 1}${k.label ? '·' + k.label : ''} (${k.maskedKey}) [${k.proxyLabel || '继承'}]${!k.enabled ? ' [停用]' : k.inCooldown ? ' [冷却中]' : ''}`)),
               ]),
             ]),
-            h('div', { class: 'field', style: { margin: 0 } }, [
-              h('label', null, 'Max Tokens'),
-              h('input', { class: 'input tabular', type: 'number', min: '8', max: '4096', value: testForm.value.maxTokens, onInput: (ev) => { testForm.value.maxTokens = Number(ev.target.value) || 128; } }),
-            ]),
+            testForm.value.protocol === 'images' || testForm.value.protocol === 'videos'
+              ? h('div', { class: 'field', style: { margin: 0 } }, [
+                  h('label', null, testForm.value.protocol === 'videos' ? '画幅尺寸 · 时长(s)' : '图片尺寸 (size)'),
+                  h('div', { class: 'row', style: { gap: '6px' } }, [
+                    h('select', { class: 'select mono', style: { flex: 1 }, value: testForm.value.size || '1024x1024', onChange: (ev) => { testForm.value.size = ev.target.value; } },
+                      testForm.value.protocol === 'videos'
+                        ? [h('option', { value: '1280x720' }, '1280x720'), h('option', { value: '720x1280' }, '720x1280'), h('option', { value: '1920x1080' }, '1920x1080')]
+                        : [h('option', { value: '1024x1024' }, '1024x1024'), h('option', { value: '1536x1024' }, '1536x1024'), h('option', { value: '1024x1536' }, '1024x1536'), h('option', { value: '1792x1024' }, '1792x1024')]
+                    ),
+                    testForm.value.protocol === 'videos'
+                      ? h('input', { class: 'input tabular', style: { width: '68px' }, type: 'number', min: '4', max: '12', value: testForm.value.seconds || '5', onInput: (ev) => { testForm.value.seconds = ev.target.value; } })
+                      : null,
+                  ]),
+                ])
+              : h('div', { class: 'field', style: { margin: 0 } }, [
+                  h('label', null, 'Max Tokens'),
+                  h('input', { class: 'input tabular', type: 'number', min: '8', max: '4096', value: testForm.value.maxTokens, onInput: (ev) => { testForm.value.maxTokens = Number(ev.target.value) || 128; } }),
+                ]),
           ]),
           h('div', { class: 'field' }, [
             h('div', { class: 'row', style: { 'justify-content': 'space-between', 'margin-bottom': '4px' } }, [
@@ -6164,6 +6233,25 @@ return defineComponent({
               h('button', { type: 'button', class: 'btn ghost sm', style: { height: '22px', 'font-size': '11px' }, onClick: () => copyAny(testResult.value.fullReply || testResult.value.replyPreview || '', '实测回复') }, '复制'),
             ]),
             testResult.value.resolvedUrl ? h('div', { class: 'mono text-muted', style: { 'font-size': '11px', 'margin-bottom': '6px', 'word-break': 'break-all' } }, `上游请求：POST ${testResult.value.resolvedUrl}`) : null,
+            Array.isArray(testResult.value.images) && testResult.value.images.length > 0
+              ? h('div', { style: { display: 'grid', 'grid-template-columns': 'repeat(auto-fill, minmax(160px, 1fr))', gap: '8px', 'margin-bottom': '8px' } }, testResult.value.images.map((im, idx) => {
+                  const src = im.b64_json ? `data:image/png;base64,${im.b64_json}` : im.url;
+                  return h('div', { key: idx, style: { border: '1px solid var(--border)', 'border-radius': '6px', overflow: 'hidden', background: '#fff' } }, [
+                    src ? h('img', { src, alt: 'generated', style: { width: '100%', 'max-height': '200px', 'object-fit': 'contain', display: 'block', cursor: 'zoom-in' }, onClick: () => window.open(src, '_blank', 'noopener,noreferrer') }) : null,
+                  ]);
+                }))
+              : null,
+            testResult.value.video?.id
+              ? h('div', { style: { display: 'flex', 'flex-direction': 'column', gap: '8px', 'margin-bottom': '8px', padding: '8px 10px', border: '1px solid var(--border)', 'border-radius': '6px', background: 'var(--surface, #fff)' } }, [
+                  h('div', { class: 'row', style: { 'justify-content': 'space-between', gap: '6px', 'flex-wrap': 'wrap' } }, [
+                    h('span', { class: 'mono', style: { 'font-size': '12px' } }, `任务 ID: ${testResult.value.video.id} · ${testResult.value.video.status} (${testResult.value.video.progress || 0}%)`),
+                    h('button', { type: 'button', class: 'btn sm', disabled: testVideoPolling.value, onClick: pollTestVideoStatus }, testVideoPolling.value ? '查询中…' : '刷新视频状态'),
+                  ]),
+                  testResult.value.video.contentUrl
+                    ? h('video', { src: testResult.value.video.contentUrl, controls: true, playsinline: true, style: { width: '100%', 'max-height': '240px', 'border-radius': '6px', background: '#000' } })
+                    : null,
+                ])
+              : null,
             h('pre', { class: 'mono', style: { margin: 0, 'white-space': 'pre-wrap', 'word-break': 'break-word', 'font-size': '12px', color: 'var(--ink)', 'max-height': '200px', 'overflow-y': 'auto' } }, testResult.value.fullReply || testResult.value.replyPreview || '无文本返回'),
           ]) : null,
           h('div', { class: 'row', style: { 'justify-content': 'flex-end', gap: '8px' } }, [

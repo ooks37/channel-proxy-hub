@@ -354,8 +354,17 @@ export function createGeminiChannel(transport) {
                 throw new Error('Gemini Web 账号缺少有效 Cookie（需包含 __Secure-1PSID），请重新登录 gemini.google.com 并粘贴 Cookie');
             }
             const model = resolveRequestModel(req, creds);
-            const toolTurn = buildGeminiWebToolTurn(req.body || {});
-            let prompt = toolTurn.prompt || '你好';
+            const isImageGen = req.protocol === 'images';
+            const toolTurn = isImageGen ? { active: false, prompt: '' } : buildGeminiWebToolTurn(req.body || {});
+            let prompt = isImageGen
+                ? (() => {
+                    const p = String(req.body?.prompt || '').trim();
+                    const sz = String(req.body?.size || req.body?.aspect_ratio || '').trim();
+                    if (!p)
+                        return 'Generate an image';
+                    return sz ? `Generate an image (${sz}): ${p}` : `Generate an image: ${p}`;
+                })()
+                : (toolTurn.prompt || '你好');
             const extendedThinking = Boolean(
                 req.modelCapabilities?.extendedThinking ||
                 /thinking|reasoning/i.test(String(req.upstreamModel || req.model || '')) ||
@@ -425,8 +434,9 @@ export function createGeminiChannel(transport) {
                 body: built.body,
                 upstreamProtocol: 'gemini-web',
                 forceUpstreamStream: true,
+                ...(isImageGen ? { responseAdapter: 'stream-to-openai-image' } : {}),
                 streamOptions: toolTurn.active ? { toolTurn } : undefined,
-                disguiseReport: `Gemini Web (gemini.google.com, model=${model.modelId}, mode=${modeLabel}, think=${built.thinkWire}, tier=${tier || '?'}, lang=${creds.language || GEMINI_WEB_DEFAULT_LANGUAGE}, at=${creds.at ? 'cookie' : 'guest'}${attachmentNote})`,
+                disguiseReport: `Gemini Web (gemini.google.com, model=${model.modelId}, mode=${modeLabel}, think=${built.thinkWire}, tier=${tier || '?'}, lang=${creds.language || GEMINI_WEB_DEFAULT_LANGUAGE}, at=${creds.at ? 'cookie' : 'guest'}${isImageGen ? ' images' : ''}${attachmentNote})`,
             };
         },
 
