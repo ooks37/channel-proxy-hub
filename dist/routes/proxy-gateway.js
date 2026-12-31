@@ -8,6 +8,7 @@ import { getAdminPassword, timingSafeEqualStr } from '../core/auth/admin-auth.js
 import { applyAnthropicContextManagementPreEdits, buildAnthropicCompactionChatBody, buildAnthropicPostCompactionBody, estimateAnthropicInputTokens, extractAnthropicCompactionConfig, extractResponsesCustomToolNames, hasResponsesCompactionTrigger, isOfficialAnthropicEndpoint, normalizeInboundToCanonicalChat, } from '../core/protocol/canonical.js';
 import { aggregateCanonicalStreamToJson, formatCanonicalStreamForClient, inferJsonErrorStatus, openGatedCanonicalStream, parseUpstreamStreamToCanonical, StreamIdleTimeoutError, UpstreamStreamError, withIdleStallGuard, } from '../core/protocol/stream-translator.js';
 import { executeModelScopeAsyncImage, UncertainImageChargeError, } from '../core/protocol/modelscope-images.js';
+import { executeJimengAsyncImage, adaptJimengHistoryToOpenAiVideo, extractJimengHistoryId, extractJimengHistoryRecord, extractJimengVideoUrlFromRecord } from '../core/protocol/jimeng-media.js';
 import { readAllBuffer } from '../core/egress/account-transport.js';
 import { adaptGeminiImageResponseToOpenAi, adaptGeminiVeoOperationToOpenAi, extractGeminiVeoVideoAsset, extractMediaResourceId, parseBase64DataUrl } from '../core/protocol/multipart.js';
 import { computeOutputTps, parseCreditMultiplier } from '../db/repos/stats-repo.js';
@@ -2058,6 +2059,86 @@ export function registerProxyGatewayRoutes(app, deps) {
                 syncCustomKeySlot(prepared);
                 const effReqTimeoutMs = prepared.timeoutMsOverride || requestTimeoutMs;
                 const upstreamProto = prepared.upstreamProtocol ?? 'openai-chat';
+                // ── Path A-Jimeng: 即梦 AI Async Image Generation ──────────
+                if (isImageReq && lease.channelId === 'jimeng') {
+                    const imgRes = await executeJimengAsyncImage({
+                        transport: deps.transport,
+                        account: lease.account,
+                        creds: prepared.jimengCreds,
+                        model: prepared.jimengModel || lease.upstreamModel,
+                        body: prepared.body,
+                        signal: abortController.signal,
+                    });
+                    const latencyMs = Date.now() - startMs;
+                    attemptsTrace.push({
+                        attempt: attempt + 1,
+                        routeModel: lease.routeTargetModel || lease.upstreamModel,
+                        outboundModel: lease.outboundModel || lease.upstreamModel,
+                        channelId: lease.channelId,
+                        accountId: lease.account.id,
+                        accountName: lease.account.name,
+                        proxyLabel,
+                        statusCode: imgRes.status,
+                        latencyMs,
+                        error: imgRes.status >= 400 ? JSON.stringify(imgRes.data).slice(0, 200) : null,
+                        stickyHit: lease.stickyHit,
+                    });
+                    const imgRecord = {
+                        channelId: lease.channelId,
+                        accountId: lease.account.id,
+                        proxyId: lease.account.proxyId,
+                        proxyLabel,
+                        model: requestedModel,
+                        upstreamModel: lease.upstreamModel,
+                        routeSource,
+                        statusCode: imgRes.status,
+                        inputTokens: 0,
+                        outputTokens: 0,
+                        cachedTokens: 0,
+                        latencyMs,
+                        ttftMs: latencyMs,
+                        apiKeyId: apiKey?.id ?? null,
+                        apiKeyName: auth?.keyLabel ?? null,
+                        isTest,
+                        stickyHit: lease.stickyHit,
+                        attemptsCount: attemptsTrace.length,
+                        trace: [...attemptsTrace],
+                        disguiseReport: `${prepared.disguiseReport} [Async Image Poll]`,
+                        errorMsg: imgRes.status >= 400 ? JSON.stringify(imgRes.data).slice(0, 200) : null,
+                        outputTps: null,
+                        debugReqJson: shouldCaptureDebug(imgRes.status >= 400) ? buildRedactedDebugReq(prepared, inboundSnapshot) : null,
+                        debugResJson: shouldCaptureDebug(imgRes.status >= 400) ? buildRedactedDebugRes(imgRes.status, imgRes.data) : null,
+                    };
+                    if (imgRes.status >= 200 && imgRes.status < 300) {
+                        safeRecordRequest(imgRecord, apiKey);
+                        if (lease.account.lastError) {
+                            try { deps.accountRepo.update(lease.channelId, lease.account.id, { lastError: null }); } catch {}
+                        }
+                        exposeHeaders(reply.code(imgRes.status), attemptsTrace.length).send(imgRes.data);
+                        return;
+                    }
+                    const imgErrSnippet = JSON.stringify(imgRes.data ?? '').slice(0, 300);
+                    const imgErrKind = classifyChatError(imgRes.status, imgRes.data);
+                    if (isFatal4xxError(imgRes.status, imgErrKind) &&
+                        imgRes.status !== 403 &&
+                        !(attempt + 1 < maxAttempts && hasRouteFailoverCandidate(lease, imgRes.status, imgErrKind))) {
+                        safeRecordRequest(imgRecord, apiKey);
+                        releaseOutcome = { cancelled: true, breakSticky: true };
+                        exposeHeaders(reply.code(imgRes.status), attemptsTrace.length).send(imgRes.data);
+                        return;
+                    }
+                    pendingFailureRecord = imgRecord;
+                    excludeChannelIfScopedFatal(lease, imgRes.status, imgErrKind);
+                    excludedAccountIds.add(lease.account.id);
+                    rememberRetry(imgRes.status, imgRes.headers);
+                    lastErrorStatus = imgRes.status;
+                    lastErrorBody = imgRes.data;
+                    releaseOutcome = buildFailureReleaseOutcome(pod, imgRes.status, imgErrKind, imgRes.data, imgRes.headers, imgErrSnippet);
+                    if (!shouldRetryError(imgRes.status, imgErrKind, attempt, lease, imgErrSnippet))
+                        break;
+                    scheduleRetry(imgErrKind);
+                    continue;
+                }
                 // ── Path A: ModelScope Official Async Image Generation / Edit ──────────
                 if (isImageReq && (lease.channelId === 'modelscope-cn' || lease.channelId === 'modelscope-intl')) {
                     const base = prepared.url.replace(/\/images\/(generations|edits)$/, '');
@@ -2457,6 +2538,7 @@ export function registerProxyGatewayRoutes(app, deps) {
                 }
                 // ── Path B: Unified Streaming / Translated / Stream-Aggregated Pipeline ─
                 const isStreamToImageBridge = isImageReq && prepared.responseAdapter === 'stream-to-openai-image';
+                const isStreamToVideoBridge = isVideoReq && prepared.responseAdapter === 'stream-to-openai-video';
                 const needsCrossProtocolTranslation = !isNonChatReq &&
                     ((protocol === 'anthropic' && upstreamProto !== 'anthropic-messages') ||
                         (protocol === 'openai' && upstreamProto !== 'openai-chat') ||
@@ -2464,7 +2546,7 @@ export function registerProxyGatewayRoutes(app, deps) {
                 const needsAnthropicPostProcess = !isNonChatReq &&
                     protocol === 'anthropic' &&
                     (anthropicCompactionMode || Boolean(prefixCompactionBlock) || appliedAnthropicEdits.length > 0);
-                const useStreamPipeline = isStreamToImageBridge || (!isNonChatReq &&
+                const useStreamPipeline = isStreamToImageBridge || isStreamToVideoBridge || (!isNonChatReq &&
                     (clientWantsStream || Boolean(prepared.forceUpstreamStream) || needsCrossProtocolTranslation || needsAnthropicPostProcess));
                 if (useStreamPipeline) {
                     prepared = streamPrepared(prepared);
@@ -2815,6 +2897,87 @@ export function registerProxyGatewayRoutes(app, deps) {
                         exposeHeaders(reply.code(200), attemptsTrace.length).send(imgPayload);
                         return;
                     }
+                    if (isStreamToVideoBridge) {
+                        let videoUrl = '';
+                        let coverUrl = '';
+                        let taskId = '';
+                        let textBuf = '';
+                        for await (const ev of gated.stream) {
+                            if (!ev) continue;
+                            if (ev.type === 'video') {
+                                if (ev.url && !videoUrl) videoUrl = String(ev.url).trim();
+                                if (ev.coverUrl && !coverUrl) coverUrl = String(ev.coverUrl).trim();
+                                if (ev.taskId && !taskId) taskId = String(ev.taskId).trim();
+                            }
+                            else if (ev.type === 'text' && typeof ev.text === 'string') {
+                                textBuf += ev.text;
+                            }
+                        }
+                        if (!videoUrl) {
+                            const mp4Hit = /https?:\/\/[^\s"'<>)]+\.(?:mp4|mov|webm)(?:\?[^\s"'<>)]*)?/i.exec(textBuf);
+                            if (mp4Hit) videoUrl = mp4Hit[0];
+                        }
+                        const latencyMs = Date.now() - startMs;
+                        if (!videoUrl && !taskId) {
+                            const errMsg = textBuf.trim()
+                                ? `上游未返回视频结果，回复: ${textBuf.trim().slice(0, 260)}`
+                                : '上游流式会话未返回视频数据';
+                            releaseOutcome = { cancelled: true, breakSticky: true };
+                            exposeHeaders(reply.code(422), attemptsTrace.length + 1).send(formatProtocolError(protocol, errMsg, 'invalid_request_error'));
+                            return;
+                        }
+                        const vidPayload = {
+                            id: taskId || `vid_${crypto.randomBytes(8).toString('hex')}`,
+                            object: 'video',
+                            model: requestedModel || lease.upstreamModel,
+                            status: videoUrl ? 'completed' : 'in_progress',
+                            progress: videoUrl ? 100 : 25,
+                            created_at: Math.floor(Date.now() / 1000),
+                            ...(videoUrl ? { completed_at: Math.floor(Date.now() / 1000), video_url: videoUrl } : {}),
+                            ...(coverUrl ? { cover_url: coverUrl } : {}),
+                        };
+                        attemptsTrace.push({
+                            attempt: attempt + 1,
+                            routeModel: lease.routeTargetModel || lease.upstreamModel,
+                            outboundModel: lease.outboundModel || lease.upstreamModel,
+                            channelId: lease.channelId,
+                            accountId: lease.account.id,
+                            accountName: lease.account.name,
+                            proxyLabel,
+                            statusCode: 200,
+                            latencyMs,
+                            stickyHit: lease.stickyHit,
+                        });
+                        safeRecordRequest({
+                            channelId: lease.channelId,
+                            accountId: lease.account.id,
+                            proxyId: effectiveProxyId,
+                            proxyLabel,
+                            model: requestedModel,
+                            upstreamModel: lease.upstreamModel,
+                            routeSource,
+                            statusCode: 200,
+                            inputTokens: 0,
+                            outputTokens: 0,
+                            cachedTokens: 0,
+                            latencyMs,
+                            ttftMs,
+                            outputTps: null,
+                            apiKeyId: apiKey?.id ?? null,
+                            apiKeyName: auth?.keyLabel ?? null,
+                            isTest,
+                            stickyHit: lease.stickyHit,
+                            attemptsCount: attemptsTrace.length,
+                            creditMultiplier: resolveCreditMultiplier(lease),
+                            trace: [...attemptsTrace],
+                            disguiseReport: prepared.disguiseReport,
+                            errorMsg: null,
+                            debugReqJson: shouldCaptureDebug(false) ? buildRedactedDebugReq(prepared, inboundSnapshot) : null,
+                            debugResJson: shouldCaptureDebug(false) ? buildRedactedDebugRes(200, vidPayload) : null,
+                        }, apiKey);
+                        exposeHeaders(reply.code(200), attemptsTrace.length).send(vidPayload);
+                        return;
+                    }
                     const streamFormatOptions = {
                         compactionMode: isResponsesCompactionV2,
                         ...(compactionEndpointMode ? { compactionObjectType: 'response.compaction' } : {}),
@@ -2950,7 +3113,7 @@ export function registerProxyGatewayRoutes(app, deps) {
                         return true;
                     if (r.data.error)
                         return true;
-                    const hasCompletion = Boolean(r.data.choices || r.data.content || r.data.output || r.data.data || r.data.candidates || r.data.predictions || r.data.results || r.data.name || typeof r.data.done === 'boolean');
+                    const hasCompletion = Boolean(r.data.choices || r.data.content || r.data.output || r.data.data || r.data.candidates || r.data.predictions || r.data.results || r.data.name || typeof r.data.done === 'boolean' || String(r.data.ret ?? '') === '0');
                     if (!hasCompletion && typeof r.data.error_code === 'string' && r.data.error_code.trim())
                         return true;
                     if (!hasCompletion && r.data.code != null) {
@@ -3137,6 +3300,101 @@ export function registerProxyGatewayRoutes(app, deps) {
                     }
                 }
                 const latencyMs = Date.now() - startMs;
+                if (prepared.responseAdapter === 'jimeng-video-content') {
+                    const rec = extractJimengHistoryRecord(res.data, prepared.jimengMeta?.historyId);
+                    const stNum = Number(rec?.status ?? 20);
+                    if (stNum === 30) {
+                        exposeHeaders(reply.code(502), attemptsTrace.length + 1).send(formatProtocolError(protocol, String(rec?.fail_msg || '即梦视频生成失败'), 'server_error'));
+                        return;
+                    }
+                    if (stNum !== 50) {
+                        exposeHeaders(reply.code(409), attemptsTrace.length + 1).send(formatProtocolError(protocol, '即梦视频仍在渲染中，请待 status 变为 completed 后再下载', 'invalid_request_error', 'video_not_ready'));
+                        return;
+                    }
+                    const jmVidUrl = extractJimengVideoUrlFromRecord(rec);
+                    if (!jmVidUrl) {
+                        exposeHeaders(reply.code(404), attemptsTrace.length + 1).send(formatProtocolError(protocol, '即梦任务已完成但未找到可下载的视频地址', 'not_found_error'));
+                        return;
+                    }
+                    const safeFileId = String(prepared.jimengMeta?.videoId || 'jimeng-video').replace(/[^A-Za-z0-9._-]/g, '_').slice(0, 64);
+                    const downloadRes = await deps.transport.requestRaw(getEffTransportAccount(prepared), {
+                        method: 'GET',
+                        url: jmVidUrl,
+                        headers: { Accept: 'video/mp4,application/octet-stream,*/*' },
+                        headerTimeoutMs: effReqTimeoutMs,
+                        timeoutMs: effReqTimeoutMs,
+                        signal: abortController.signal,
+                        skipProtocolOverrides: true,
+                    });
+                    if (downloadRes.status < 200 || downloadRes.status >= 300 || !downloadRes.stream) {
+                        exposeHeaders(reply.code(downloadRes.status || 502), attemptsTrace.length + 1).send(formatProtocolError(protocol, `下载即梦视频失败 (HTTP ${downloadRes.status})`, 'server_error'));
+                        return;
+                    }
+                    leaseTransferredToStream = true;
+                    const ttftMs = Date.now() - startMs;
+                    const outHeaders = {
+                        'Content-Type': String(downloadRes.headers?.['content-type'] || 'video/mp4'),
+                        'Content-Disposition': `inline; filename="${safeFileId}.mp4"`,
+                        'X-Content-Type-Options': 'nosniff',
+                        'Access-Control-Allow-Origin': '*',
+                        'X-CPH-Request-Id': cphRequestId,
+                        'X-CPH-Channel': lease.channelId,
+                        'X-CPH-Account': encodeURIComponent(lease.account.name),
+                    };
+                    if (!downloadRes.headers?.['content-encoding'] && downloadRes.headers?.['content-length']) {
+                        outHeaders['Content-Length'] = String(downloadRes.headers['content-length']);
+                    }
+                    let pipeErr = null;
+                    try {
+                        reply.hijack();
+                        reply.raw.writeHead(downloadRes.status, outHeaders);
+                        for await (const chunk of downloadRes.stream) {
+                            if (reply.raw.destroyed || abortController.signal.aborted) break;
+                            const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+                            if (!reply.raw.write(buf)) await new Promise((r) => reply.raw.once('drain', r));
+                        }
+                    }
+                    catch (err) {
+                        if (!clientDisconnected && !abortController.signal.aborted) pipeErr = err?.message || String(err);
+                    }
+                    finally {
+                        deps.router.unregisterInFlightRequest(inFlightId);
+                        detachPreStreamListeners();
+                        try { if (!reply.raw.writableEnded) reply.raw.end(); } catch {}
+                        const totalLatency = Date.now() - startMs;
+                        const wasAborted = !pipeErr && Boolean(clientDisconnected || abortController.signal.aborted);
+                        const finalCode = pipeErr ? 502 : (wasAborted ? 499 : downloadRes.status);
+                        deps.router.releaseLease(lease, pipeErr ? { failed: true, cooldownMs: 15_000, reason: pipeErr.slice(0, 120) } : (wasAborted ? { cancelled: true, clientAborted: true } : { success: true, latencyMs: totalLatency, ttftMs }));
+                        safeRecordRequest({
+                            channelId: lease.channelId,
+                            accountId: lease.account.id,
+                            proxyId: effectiveProxyId,
+                            proxyLabel,
+                            model: statModelLabel,
+                            upstreamModel: lease.upstreamModel || statModelLabel,
+                            routeSource,
+                            statusCode: finalCode,
+                            inputTokens: 0,
+                            outputTokens: 0,
+                            cachedTokens: 0,
+                            latencyMs: totalLatency,
+                            ttftMs,
+                            outputTps: null,
+                            apiKeyId: apiKey?.id ?? null,
+                            apiKeyName: auth?.keyLabel ?? null,
+                            isTest,
+                            stickyHit: lease.stickyHit,
+                            attemptsCount: attemptsTrace.length + 1,
+                            creditMultiplier: resolveCreditMultiplier(lease),
+                            trace: [...attemptsTrace, { attempt: attemptsTrace.length + 1, routeModel: lease.routeTargetModel || lease.upstreamModel, outboundModel: lease.outboundModel || lease.upstreamModel, channelId: lease.channelId, accountId: lease.account.id, accountName: lease.account.name, proxyLabel, statusCode: finalCode, latencyMs: totalLatency, error: pipeErr, stickyHit: lease.stickyHit }],
+                            disguiseReport: prepared.disguiseReport,
+                            errorMsg: pipeErr || (wasAborted ? '客户端中途断开连接' : null),
+                            debugReqJson: null,
+                            debugResJson: null,
+                        }, apiKey);
+                    }
+                    return;
+                }
                 if (prepared.responseAdapter === 'gemini-veo-content') {
                     const opData = res.data && typeof res.data === 'object' ? res.data : {};
                     if (opData.error) {
@@ -3327,8 +3585,8 @@ export function registerProxyGatewayRoutes(app, deps) {
                     }
                     return;
                 }
-                const storedVeoAff = (prepared.responseAdapter === 'gemini-veo-poll' && prepared.veoMeta?.videoId)
-                    ? lookupResourceAffinity('videos', prepared.veoMeta.videoId)
+                const storedVeoAff = ((prepared.responseAdapter === 'gemini-veo-poll' && prepared.veoMeta?.videoId) || (prepared.responseAdapter === 'jimeng-video-poll' && prepared.jimengMeta?.videoId))
+                    ? lookupResourceAffinity('videos', prepared.veoMeta?.videoId || prepared.jimengMeta?.videoId)
                     : null;
                 const adaptedResData = (prepared.responseAdapter === 'gemini-imagen' || prepared.responseAdapter === 'gemini-inline-image')
                     ? adaptGeminiImageResponseToOpenAi(prepared.responseAdapter, res.data)
@@ -3338,10 +3596,16 @@ export function registerProxyGatewayRoutes(app, deps) {
                             ...(prepared.veoMeta || {}),
                             isCreate: prepared.responseAdapter === 'gemini-veo-create',
                         })
-                        : (prepared.responseAdapter === 'unwrap-data-envelope' && res.data && typeof res.data === 'object' && Array.isArray(res.data.data?.choices))
-                            ? res.data.data
-                            : res.data;
-                if ((prepared.responseAdapter === 'gemini-veo-create' || prepared.responseAdapter === 'gemini-veo-poll') && adaptedResData?.id) {
+                        : (prepared.responseAdapter === 'jimeng-video-create' || prepared.responseAdapter === 'jimeng-video-poll')
+                            ? adaptJimengHistoryToOpenAiVideo(res.data, {
+                                ...(storedVeoAff ? { model: storedVeoAff.model, seconds: storedVeoAff.seconds, size: storedVeoAff.size, createdAt: Math.floor(storedVeoAff.createdAt / 1000) } : {}),
+                                ...(prepared.jimengMeta || {}),
+                                ...(prepared.responseAdapter === 'jimeng-video-create' ? { historyId: extractJimengHistoryId(res.data), isCreate: true } : {}),
+                            })
+                            : (prepared.responseAdapter === 'unwrap-data-envelope' && res.data && typeof res.data === 'object' && Array.isArray(res.data.data?.choices))
+                                ? res.data.data
+                                : res.data;
+                if ((prepared.responseAdapter === 'gemini-veo-create' || prepared.responseAdapter === 'gemini-veo-poll' || prepared.responseAdapter === 'jimeng-video-create' || prepared.responseAdapter === 'jimeng-video-poll') && adaptedResData?.id) {
                     rememberResourceAffinity('videos', adaptedResData.id, {
                         channelId: lease.channelId,
                         accountId: lease.account.id,

@@ -11,6 +11,7 @@ import { isContextLengthError } from '../../core/router/context-window.js';
 import { getDynamicClientVersion } from '../../core/disguise/version-sync.js';
 import { getDynamicRuntimeVersion } from '../../core/disguise/protocol-sync-manager.js';
 import { openAiChatToResponsesBody, codexStableUuid } from '../codex/body.js';
+import { parseBase64DataUrl } from '../../core/protocol/multipart.js';
 
 export const MUSE_AUTH_ORIGIN = 'https://auth.meta.com';
 export const MUSE_API_ORIGIN = 'https://api.meta.ai';
@@ -45,30 +46,51 @@ const MUSE_ALLOWED_TOOLS = new Set([
 const EFFORTS_MAX = ['minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
 const EFFORTS_XHIGH = ['minimal', 'low', 'medium', 'high', 'xhigh'];
 
-export const MUSE_DEFAULT_MODELS = [
-    ['muse-wonder-1.0', 'Muse Wonder 1.0 (1M)', EFFORTS_MAX, 1007997, 128000],
-    ['muse-wonder-1.0-contributor', 'Muse Wonder 1.0 Contributor (1M)', EFFORTS_MAX, 1007997, 128000],
-    ['muse-wonder-full-1.0', 'Muse Wonder Full 1.0 (1M)', EFFORTS_MAX, 1007997, 128000],
-    ['muse-spark-1.3', 'Muse Spark 1.3 (1M)', EFFORTS_MAX, 1048576, 128000],
-    ['muse-spark-1.3-contributor', 'Muse Spark 1.3 Contributor (1M)', EFFORTS_MAX, 1048576, 128000],
-    ['muse-spark-1.2', 'Muse Spark 1.2 (1M)', EFFORTS_XHIGH, 1048576, 65536],
-    ['muse-spark-1.2-contributor', 'Muse Spark 1.2 Contributor (1M)', EFFORTS_XHIGH, 1048576, 65536],
-].map(([id, displayName, efforts, maxInputTokens, maxOutputTokens]) => ({
-    modelId: id,
-    upstreamId: id,
-    displayName,
-    aliases: [`muse/${id}`],
+const MUSE_IMAGE_MODEL = {
+    modelId: 'muse-image',
+    upstreamId: 'muse-spark-1.3',
+    displayName: 'Meta Muse · 原生生图 / 改图 (Responses)',
+    aliases: ['muse/image', 'muse-spark-image'],
     capabilities: {
-        chat: true,
+        chat: false,
+        image: true,
+        imageGeneration: true,
+        imageEditing: true,
         vision: true,
-        tools: true,
-        reasoning: true,
-        protocols: ['chat', 'responses', 'messages'],
-        maxInputTokens,
-        maxOutputTokens,
-        reasoningEfforts: efforts,
+        tools: false,
+        reasoning: false,
+        protocols: ['images'],
+        description: '通过 Meta Muse /v1/responses 内置 image_generation 工具生成与编辑图片',
     },
-}));
+};
+
+export const MUSE_DEFAULT_MODELS = [
+    ...[
+        ['muse-wonder-1.0', 'Muse Wonder 1.0 (1M)', EFFORTS_MAX, 1007997, 128000],
+        ['muse-wonder-1.0-contributor', 'Muse Wonder 1.0 Contributor (1M)', EFFORTS_MAX, 1007997, 128000],
+        ['muse-wonder-full-1.0', 'Muse Wonder Full 1.0 (1M)', EFFORTS_MAX, 1007997, 128000],
+        ['muse-spark-1.3', 'Muse Spark 1.3 (1M)', EFFORTS_MAX, 1048576, 128000],
+        ['muse-spark-1.3-contributor', 'Muse Spark 1.3 Contributor (1M)', EFFORTS_MAX, 1048576, 128000],
+        ['muse-spark-1.2', 'Muse Spark 1.2 (1M)', EFFORTS_XHIGH, 1048576, 65536],
+        ['muse-spark-1.2-contributor', 'Muse Spark 1.2 Contributor (1M)', EFFORTS_XHIGH, 1048576, 65536],
+    ].map(([id, displayName, efforts, maxInputTokens, maxOutputTokens]) => ({
+        modelId: id,
+        upstreamId: id,
+        displayName,
+        aliases: [`muse/${id}`],
+        capabilities: {
+            chat: true,
+            vision: true,
+            tools: true,
+            reasoning: true,
+            protocols: ['chat', 'responses', 'messages'],
+            maxInputTokens,
+            maxOutputTokens,
+            reasoningEfforts: efforts,
+        },
+    })),
+    MUSE_IMAGE_MODEL,
+];
 
 function str(obj, key) {
     const v = obj?.[key];
@@ -507,6 +529,77 @@ export function createMuseChannel(transport) {
                 throw new Error('Muse Code 账号缺少 apiKey (LLM|...) 或 accessToken (dca:...)');
             }
             const upstreamModel = String(req.upstreamModel || req.model || 'muse-spark-1.3').replace(/^muse\//i, '').trim();
+            const isImgProto = req.protocol === 'images' || req.protocol === 'images-edits' || req.protocol === 'images-variations';
+            if (isImgProto) {
+                const effectiveModel = upstreamModel === 'muse-image' || upstreamModel === 'muse-spark-image'
+                    ? 'muse-spark-1.3'
+                    : upstreamModel;
+                const content = [];
+                if (req.protocol === 'images-edits' || req.protocol === 'images-variations') {
+                    const mpFiles = Array.isArray(req.multipartParts)
+                        ? req.multipartParts.filter((p) => p && p.isFile && p.buffer && (p.name === 'image' || p.name === 'image[]'))
+                        : [];
+                    if (mpFiles.length > 0) {
+                        for (const f of mpFiles) {
+                            content.push({ type: 'input_image', image_url: `data:${f.contentType || 'image/png'};base64,${f.buffer.toString('base64')}` });
+                        }
+                    }
+                    else {
+                        const rawImgs = Array.isArray(req.body?.image) ? req.body.image : (req.body?.image ? [req.body.image] : []);
+                        for (const rawImg of rawImgs) {
+                            const s = String(rawImg || '').trim();
+                            if (parseBase64DataUrl(s) || /^https?:\/\//i.test(s)) {
+                                content.push({ type: 'input_image', image_url: s });
+                            }
+                        }
+                    }
+                }
+                const promptText = String(req.body?.prompt || (req.protocol === 'images-variations' ? 'Create an artistic variation of this image.' : 'Generate an image')).trim();
+                content.push({ type: 'input_text', text: promptText });
+                const imgTool = {
+                    type: 'image_generation',
+                    ...(req.body?.size ? { size: String(req.body.size) } : {}),
+                    ...(req.body?.quality ? { quality: String(req.body.quality) } : {}),
+                    ...(req.body?.output_format ? { output_format: String(req.body.output_format) } : {}),
+                };
+                const imgResponsesBody = rewriteMuseResponsesBody({
+                    model: effectiveModel,
+                    input: [{ type: 'message', role: 'user', content }],
+                    tools: [imgTool],
+                    tool_choice: 'auto',
+                    stream: true,
+                }, effectiveModel);
+                const sessionId = codexStableUuid(`muse:${account.id}:${req.stickyKey || 'image'}`);
+                return {
+                    method: 'POST',
+                    url: `${baseUrl}/responses`,
+                    headers: buildMuseHeaders(apiKey, effectiveModel, sessionId),
+                    body: imgResponsesBody,
+                    upstreamProtocol: 'openai-responses',
+                    forceUpstreamStream: true,
+                    responseAdapter: 'stream-to-openai-image',
+                    disguiseReport: `Meta Muse Image Generation (${effectiveModel} · Responses image_generation)`,
+                };
+            }
+            if (req.protocol === 'videos' || req.protocol === 'videos-generations') {
+                const method = String(req.httpMethod || 'POST').toUpperCase();
+                const sub = String(req.upstreamSubpath || '');
+                const pathPrefix = req.protocol === 'videos-generations' ? '/videos/generations' : '/videos';
+                const headers = buildMuseHeaders(apiKey, upstreamModel);
+                if (method === 'GET' || method === 'DELETE') {
+                    delete headers['Content-Type'];
+                    headers.Accept = '*/*';
+                }
+                return {
+                    method,
+                    url: `${baseUrl}${pathPrefix}${sub}`,
+                    headers,
+                    body: method === 'GET' || method === 'DELETE' ? undefined : { ...(req.body || {}), ...(upstreamModel ? { model: upstreamModel } : {}) },
+                    upstreamProtocol: 'openai-chat',
+                    rawPassthrough: true,
+                    disguiseReport: `Meta Muse Videos (${pathPrefix}${sub})`,
+                };
+            }
             const rawBody = req.rawProtocol === 'responses' && req.rawBody && typeof req.rawBody === 'object'
                 ? req.rawBody
                 : openAiChatToResponsesBody(req.body || {}, upstreamModel);
@@ -576,7 +669,10 @@ export function createMuseChannel(transport) {
                 const meta = item.metadata?.['muse-code'] && typeof item.metadata['muse-code'] === 'object' ? item.metadata['muse-code'] : null;
                 if (meta?.is_hidden === true) continue;
                 const outMods = Array.isArray(meta?.modalities?.output) ? meta.modalities.output : ['text'];
-                if (!outMods.includes('text')) continue;
+                const hasText = outMods.includes('text');
+                const hasImage = outMods.includes('image') || /image|imagen|emu|imagine/i.test(id);
+                const hasVideo = outMods.includes('video') || /video|movie-?gen/i.test(id);
+                if (!hasText && !hasImage && !hasVideo) continue;
                 const inMods = Array.isArray(meta?.modalities?.input) ? meta.modalities.input : ['text', 'image'];
                 const variants = meta?.variants && typeof meta.variants === 'object' ? Object.keys(meta.variants) : EFFORTS_MAX;
                 models.push({
@@ -585,16 +681,21 @@ export function createMuseChannel(transport) {
                     displayName: str(meta, 'name') || id,
                     aliases: [`muse/${id}`],
                     capabilities: {
-                        chat: true,
+                        chat: hasText,
                         vision: inMods.includes('image') || meta?.attachment !== false,
-                        tools: meta?.tool_call !== false,
-                        reasoning: meta?.reasoning !== false,
-                        protocols: ['chat', 'responses', 'messages'],
+                        tools: hasText && meta?.tool_call !== false,
+                        reasoning: hasText && meta?.reasoning !== false,
+                        ...(hasImage ? { image: true, imageGeneration: true } : {}),
+                        ...(hasVideo ? { video: true, videoGeneration: true } : {}),
+                        protocols: hasText ? ['chat', 'responses', 'messages', ...(hasImage ? ['images'] : [])] : (hasVideo ? ['videos'] : ['images']),
                         maxInputTokens: Number(meta?.limit?.context) || 1007997,
                         maxOutputTokens: Number(meta?.limit?.output) || 128000,
                         reasoningEfforts: variants,
                     },
                 });
+            }
+            if (models.length > 0 && !models.some((m) => m.modelId === MUSE_IMAGE_MODEL.modelId)) {
+                models.push({ ...MUSE_IMAGE_MODEL, capabilities: { ...MUSE_IMAGE_MODEL.capabilities, syncedAt: Date.now() } });
             }
             return models.length > 0 ? models : MUSE_DEFAULT_MODELS;
         },

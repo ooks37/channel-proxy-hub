@@ -274,6 +274,14 @@ export const CHANNEL_BILLING_PROFILES = {
         outputWeight: 4,
         note: 'Nous Research Portal（Hermes OAuth 设备码）：原生 OpenAI 兼容推理与轮换 JWT 自动续期',
     },
+    jimeng: {
+        billingKind: 'free_quota',
+        billingUnit: '即梦积分',
+        isFree: true,
+        cacheWeight: 0.1,
+        outputWeight: 4,
+        note: '即梦 AI（jimeng.jianying.com）：每日签到赠送免费积分，支持 Seedream 4.0/3.1 文生图与 Seedance 3.0 文生视频',
+    },
     'custom-api': {
         billingKind: 'custom',
         billingUnit: '自定义/余额',

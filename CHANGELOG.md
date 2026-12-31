@@ -7,6 +7,23 @@ All notable releases of **Channel Proxy Hub** follow [Semantic Versioning](https
 
 ---
 
+## [v1.29.0] — 2026-12-31
+
+### 内置生图与生视频模型全景补全、即梦 AI（第 40 专区）与豆包原生画图/生视频
+
+- **新增第 40 个一等专区：即梦 AI（`jimeng` — `jimeng.jianying.com`）**：
+  - 完整实现字节即梦 AI 原生签名协议（`Sign`/`Appid: 513695`），支持 `sessionid` Cookie 粘贴及云端同代理浏览器登录，内置每日免费积分领取（`/commerce/v1/benefits/credit_receive`）与积分余额查询（`/commerce/v1/benefits/user_credit`）。
+  - 内置 4 款文生图模型（`jimeng-4.0` / `jimeng-3.1` / `jimeng-3.0` / `jimeng-2.1`）与 3 款文生视频模型（`jimeng-video-3.0` / `jimeng-video-3.0-pro` / `jimeng-video-2.0-pro`），完整打通异步轮询生图（含 `b64_json` 回填与防重复扣积分护栏）及 `/v1/videos`（`jm_<historyId>` 创建、进度轮询、MP4 二进制下载）。
+- **既有专区原生补齐生图与生视频模型目录及协议**：
+  - **豆包 / 豆包工作（`doubao` / `doubao-work`）**：`parseDoubaoSseStream` 新增解析 `block_type: 2074`（`creation_block` 图片与视频流），内置 `doubao-seedream` / `doubao-work-seedream`（`skill_type: 3` 生图）与 `doubao-seedance` / `doubao-work-seedance`（`skill_type: 17` 生视频）模型并在 `syncModels` 中持久保留。
+  - **魔搭 ModelScope（`modelscope-cn` / `modelscope-intl`）**：内置并保留 7 款官方异步 AIGC 生图/改图模型（`Qwen/Qwen-Image`、`Qwen/Qwen-Image-2512`、`Tongyi-MAI/Z-Image-Turbo`、`black-forest-labs/FLUX.1-Krea-dev`、`Qwen/Qwen-Image-Edit` / `2509` / `2511`），修复同步 `/v1/models` 时误删生图模型的问题，并优化未绑定阿里云账号时的中文错误提示。
+  - **Meta Muse Code（`muse`）**：新增 `muse-image` 原生生图/改图模型（基于 `/v1/responses` 内置 `image_generation` 工具 + `stream-to-openai-image` 桥接，并支持 `/v1/videos` 透传）；修复 `syncModels` 误过滤非纯文本（`image`/`video` 输出模态）模型的缺陷，并接入媒体工坊就绪栏。
+  - **Gemini Web（`gemini`）与书灵墨宝（`mobook`）**：分别内置 `imagen-3`（Nano Banana 生图）与 `mobook-image`（`/v3/images/generations`）默认模型；启动时通过一次性幂等回填哨兵（`media_models_backfill_v1290`）自动为存量数据库补齐内置生图/生视频模型。
+  - **控制台鉴权容错加固（`cph-session.js`、`cph-media-studio.js`）**：测试上游模型返回 401 时不再误清管理员会话（由 `/api/auth/status` 二次确认），媒体工坊与视频轮询请求同步携带管理端 Bearer Token。
+- **「生图 / 生视频工坊」体验升级与自定义 API 媒体预设**：
+  - 媒体工坊顶部新增「支持生图/生视频的渠道」实时就绪栏（展示已启用账号数并支持一键直达登录/配置），严格按当前模式仅展示真实生图/改图/生视频模型并区分「可用 / 待配账号」（不再误退回展示对话模型）。
+  - 自定义 API 预设新增 `Gemini 原生 (含 Imagen/Veo)`、`OpenAI 生图/Sora`、`硅基流动 生图/视频`、`火山方舟 Seedream/Seedance`、`智谱 CogView/CogVideoX`。
+
 ## [v1.28.0] — 2026-12-31
 
 ### 全链路生图 / 改图 / 生视频能力完善与原生媒体工坊

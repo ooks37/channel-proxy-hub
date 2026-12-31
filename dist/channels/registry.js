@@ -37,6 +37,7 @@ import { createOpenDesignChannel } from './opendesign/index.js';
 import { createClineChannel } from './cline/index.js';
 import { createFactoryChannel } from './factory/index.js';
 import { createNousChannel } from './nous/index.js';
+import { createJimengChannel } from './jimeng/index.js';
 import { createCustomApiChannel } from './custom-api/index.js';
 export function createChannelRegistry(transport) {
     const raw = {
@@ -78,6 +79,7 @@ export function createChannelRegistry(transport) {
         cline: createClineChannel(transport),
         factory: createFactoryChannel(transport),
         nous: createNousChannel(transport),
+        jimeng: createJimengChannel(transport),
         'custom-api': createCustomApiChannel(transport),
     };
     for (const pod of Object.values(raw)) {

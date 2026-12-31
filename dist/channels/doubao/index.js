@@ -15,11 +15,17 @@ import {
     isValidDoubaoDeviceId,
 } from '../doubao-shared/index.js';
 
+export const DOUBAO_MEDIA_MODELS = [
+    { modelId: 'doubao-seedream', upstreamId: 'doubao-seedream', displayName: '豆包 · Seedream 生图', aliases: ['doubao/seedream', 'doubao-image'], capabilities: { chat: false, image: true, imageGeneration: true, vision: false, reasoning: false, tools: false, protocols: ['images'], credits: 'Free', description: '豆包原生 Seedream 图片生成（skill_type=3）' } },
+    { modelId: 'doubao-seedance', upstreamId: 'doubao-seedance', displayName: '豆包 · Seedance 生视频', aliases: ['doubao/seedance', 'doubao-video'], capabilities: { chat: false, video: true, videoGeneration: true, vision: false, reasoning: false, tools: false, protocols: ['videos'], credits: 'Free', description: '豆包原生 Seedance 视频生成（skill_type=17）' } },
+];
+
 export const DOUBAO_DEFAULT_MODELS = [
     { modelId: 'doubao-auto', upstreamId: 'doubao-auto', displayName: '豆包 · 自动模式', aliases: ['doubao/auto', 'doubao'], capabilities: { chat: true, vision: false, reasoning: true, tools: true, maxInputTokens: 256000, maxOutputTokens: 16384, credits: 'Free', description: '按问题复杂度自动切换快速/深度思考模式' } },
     { modelId: 'doubao-fast', upstreamId: 'doubao-fast', displayName: '豆包 · 极速回复', aliases: ['doubao/fast'], capabilities: { chat: true, vision: false, reasoning: false, tools: true, maxInputTokens: 256000, maxOutputTokens: 16384, credits: 'Free', description: '关闭深度思考，低延迟极速输出' } },
     { modelId: 'doubao-think', upstreamId: 'doubao-think', displayName: '豆包 · 深度思考', aliases: ['doubao/think', 'doubao-thinking'], capabilities: { chat: true, vision: false, reasoning: true, tools: true, maxInputTokens: 256000, maxOutputTokens: 32768, credits: 'Free', description: '开启豆包深度思考链式推理' } },
     { modelId: 'doubao-expert', upstreamId: 'doubao-expert', displayName: '豆包 · 专家推理', aliases: ['doubao/expert'], capabilities: { chat: true, vision: false, reasoning: true, tools: true, maxInputTokens: 256000, maxOutputTokens: 32768, credits: 'Free', description: '豆包高阶专家推理模式' } },
+    ...DOUBAO_MEDIA_MODELS,
 ];
 
 const MODE_PRESETS = {
@@ -104,8 +110,23 @@ export function createDoubaoChannel(transport) {
             if (!creds.cookieHeader) {
                 throw new Error('豆包账号缺少有效 Cookie（需包含 sessionid），请扫码登录或重新导入 Cookie');
             }
-            const modelInfo = resolveDoubaoModelInfo(req.upstreamModel || req.model, creds.modelCatalog);
-            const { payload, toolTurn } = buildDoubaoChatPayload({ account, creds, req, isWork: false, resolvedModelInfo: modelInfo });
+            const isImgGen = req.protocol === 'images' || req.protocol === 'images-edits';
+            const isVidGen = req.protocol === 'videos' || req.protocol === 'videos-generations';
+            const modelInfo = (isImgGen || isVidGen)
+                ? MODE_PRESETS['doubao-fast']
+                : resolveDoubaoModelInfo(req.upstreamModel || req.model, creds.modelCatalog);
+            const effectiveReq = isImgGen
+                ? { ...req, body: { messages: [{ role: 'user', content: `生成一张图片：${String(req.body?.prompt || '').trim()}${req.body?.size ? `（比例/尺寸 ${req.body.size}）` : ''}` }] } }
+                : isVidGen
+                    ? { ...req, body: { messages: [{ role: 'user', content: `生成一段视频：${String(req.body?.prompt || '').trim()}${req.body?.size ? `（比例/尺寸 ${req.body.size}）` : ''}${req.body?.seconds ? `（时长 ${req.body.seconds}秒）` : ''}` }] } }
+                    : req;
+            const { payload, toolTurn } = buildDoubaoChatPayload({ account, creds, req: effectiveReq, isWork: false, resolvedModelInfo: modelInfo });
+            if (isImgGen) {
+                payload.ext = { ...(payload.ext || {}), input_skill: JSON.stringify({ skill_id: '3', skill_type: 3, variables: {} }) };
+            }
+            else if (isVidGen) {
+                payload.ext = { ...(payload.ext || {}), input_skill: JSON.stringify({ skill_id: '17', skill_type: 17, variables: {} }) };
+            }
             return {
                 url: buildDoubaoEndpointUrl('chat', creds, { isWork: false }),
                 method: 'POST',
@@ -113,8 +134,9 @@ export function createDoubaoChannel(transport) {
                 body: payload,
                 upstreamProtocol: 'doubao-native',
                 forceUpstreamStream: true,
+                ...(isImgGen ? { responseAdapter: 'stream-to-openai-image' } : isVidGen ? { responseAdapter: 'stream-to-openai-video' } : {}),
                 streamOptions: toolTurn ? { toolTurn } : undefined,
-                disguiseReport: `Doubao Web (aid=${creds.appId}, pc_version=${creds.clientVersion || 'auto'}, deepThink=${modelInfo.deepThink})`,
+                disguiseReport: `Doubao Web (aid=${creds.appId}, pc_version=${creds.clientVersion || 'auto'}${isImgGen ? ', skill=image' : isVidGen ? ', skill=video' : `, deepThink=${modelInfo.deepThink}`})`,
             };
         },
 

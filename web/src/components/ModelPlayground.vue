@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { ref, computed, watch, nextTick, onUnmounted } from 'vue';
 import Icon from './Icon.vue';
+import { checkAdminSession } from '../../overlays/cph-session.js';
 
 const props = defineProps<{
   modelId: string;
@@ -271,6 +272,7 @@ async function sendMessage(presetText?: string) {
     const attempts = Number(res.headers.get('X-CPH-Attempts') || 1);
 
     if (!res.ok) {
+      if (res.status === 401) await checkAdminSession(adminToken);
       const errRaw = await res.text();
       let errMsg = errRaw;
       try {

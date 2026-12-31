@@ -46,22 +46,42 @@ const MOBOOK_CATALOG = [
     ['hy4-flash', 'Tencent-Hy4-Flash', 0.03, 960000, 65536, true],
 ];
 
-export const MOBOOK_DEFAULT_MODELS = MOBOOK_CATALOG.map(([id, displayName, rate, maxInputTokens, maxOutputTokens, vision]) => ({
-    modelId: id,
-    upstreamId: id,
-    displayName,
-    aliases: [`mobook/${id}`],
+const MOBOOK_IMAGE_MODEL = {
+    modelId: 'mobook-image',
+    upstreamId: 'mobook-image',
+    displayName: '书灵墨宝 · 文生图 (v3)',
+    aliases: ['mobook/image'],
     capabilities: {
-        chat: true,
-        vision,
-        tools: true,
+        chat: false,
+        image: true,
+        imageGeneration: true,
+        vision: false,
+        tools: false,
         reasoning: false,
-        protocols: ['chat', 'messages', 'responses'],
-        maxInputTokens,
-        maxOutputTokens,
-        creditMultiplier: `${rate}x`,
+        protocols: ['images'],
+        description: '书灵墨宝模型网关 /v3/images/generations 文生图接口',
     },
-}));
+};
+
+export const MOBOOK_DEFAULT_MODELS = [
+    ...MOBOOK_CATALOG.map(([id, displayName, rate, maxInputTokens, maxOutputTokens, vision]) => ({
+        modelId: id,
+        upstreamId: id,
+        displayName,
+        aliases: [`mobook/${id}`],
+        capabilities: {
+            chat: true,
+            vision,
+            tools: true,
+            reasoning: false,
+            protocols: ['chat', 'messages', 'responses'],
+            maxInputTokens,
+            maxOutputTokens,
+            creditMultiplier: `${rate}x`,
+        },
+    })),
+    MOBOOK_IMAGE_MODEL,
+];
 
 const MOBOOK_CATALOG_BY_ID = new Map(MOBOOK_DEFAULT_MODELS.map((m) => [m.modelId, m]));
 
@@ -420,6 +440,9 @@ export function createMoBookChannel(transport) {
             };
             for (const id of liveIds) addOne(id);
             for (const id of showMap.keys()) addOne(id);
+            if (!seen.has(MOBOOK_IMAGE_MODEL.modelId)) {
+                out.push({ ...MOBOOK_IMAGE_MODEL, capabilities: { ...MOBOOK_IMAGE_MODEL.capabilities, syncedAt: Date.now() } });
+            }
             return out.length > 0 ? out : MOBOOK_DEFAULT_MODELS;
         },
 

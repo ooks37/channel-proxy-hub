@@ -149,6 +149,28 @@ export async function buildApp(options = {}) {
             setMetaSentinel(modelSeedKey);
         }
     }
+    // One-time idempotent backfill: populate newly added built-in image/video models on existing databases without overwriting user customizations
+    if (!hasMetaSentinel('media_models_backfill_v1290')) {
+        for (const cid of CHANNEL_IDS) {
+            const pod = registry[cid];
+            const existing = new Set(modelRepo.listByChannel(cid).map((m) => String(m.modelId || '').toLowerCase()));
+            for (const m of (pod?.meta?.defaultModels || [])) {
+                const c = m.capabilities || {};
+                const isMedia = Boolean(c.image || c.imageGeneration || c.imageEditing || c.video || c.videoGeneration);
+                if (!isMedia || existing.has(String(m.modelId || '').toLowerCase()))
+                    continue;
+                modelRepo.upsert(cid, {
+                    modelId: m.modelId,
+                    upstreamId: m.upstreamId,
+                    displayName: m.displayName,
+                    aliases: m.aliases,
+                    enabled: true,
+                    capabilities: c,
+                });
+            }
+        }
+        setMetaSentinel('media_models_backfill_v1290');
+    }
     // Seed a starter DeepSeek V4.1 Flash cross-channel route once on initial install
     if (!hasMetaSentinel('initial_global_route_seeded')) {
         if (routerRepo.listAll().length === 0) {

@@ -37,6 +37,7 @@ export const CHANNEL_IDS = [
     'cline',
     'factory',
     'nous',
+    'jimeng',
     'custom-api',
 ];
 export function isChannelId(value) {

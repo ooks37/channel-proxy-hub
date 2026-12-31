@@ -16,9 +16,15 @@ import {
     isValidDoubaoDeviceId,
 } from '../doubao-shared/index.js';
 
+export const DOUBAO_WORK_MEDIA_MODELS = [
+    { modelId: 'doubao-work-seedream', upstreamId: 'doubao-work-seedream', displayName: '豆包工作 · Seedream 生图', aliases: ['doubao-work/seedream'], capabilities: { chat: false, image: true, imageGeneration: true, vision: false, reasoning: false, tools: false, protocols: ['images'], description: '豆包工作桌面端原生 Seedream 图片生成（skill_type=3）' } },
+    { modelId: 'doubao-work-seedance', upstreamId: 'doubao-work-seedance', displayName: '豆包工作 · Seedance 生视频', aliases: ['doubao-work/seedance'], capabilities: { chat: false, video: true, videoGeneration: true, vision: false, reasoning: false, tools: false, protocols: ['videos'], description: '豆包工作桌面端原生 Seedance 视频生成（skill_type=17）' } },
+];
+
 export const DOUBAO_WORK_DEFAULT_MODELS = [
     { modelId: 'doubao-work-pro', upstreamId: '5', displayName: '豆包工作 · 豆包 2.1 Pro', aliases: ['doubao-work/5', 'doubao-2.1-pro', '5'], capabilities: { chat: true, vision: false, reasoning: true, tools: true, maxInputTokens: 256000, maxOutputTokens: 32768, description: '豆包工作桌面模式旗舰 2.1 Pro（含深度思考与工具调用）' } },
     { modelId: 'doubao-work-auto', upstreamId: '9', displayName: '豆包工作 · 自动模型', aliases: ['doubao-work/9', '9'], capabilities: { chat: true, vision: false, reasoning: true, tools: true, maxInputTokens: 256000, maxOutputTokens: 32768, description: '豆包工作桌面模式智能自动路由模型' } },
+    ...DOUBAO_WORK_MEDIA_MODELS,
 ];
 
 const WORK_PRESETS = {
@@ -114,8 +120,23 @@ export function createDoubaoWorkChannel(transport) {
             if (!creds.cookieHeader) {
                 throw new Error('豆包工作账号缺少有效 Cookie（需包含 sessionid），请扫码登录或导入电脑版 Cookie');
             }
-            const modelInfo = resolveDoubaoWorkModelInfo(req.upstreamModel || req.model, creds.modelCatalog);
-            const { payload, toolTurn } = buildDoubaoChatPayload({ account, creds, req, isWork: true, resolvedModelInfo: modelInfo });
+            const isImgGen = req.protocol === 'images' || req.protocol === 'images-edits';
+            const isVidGen = req.protocol === 'videos' || req.protocol === 'videos-generations';
+            const modelInfo = (isImgGen || isVidGen)
+                ? WORK_PRESETS['doubao-work-auto']
+                : resolveDoubaoWorkModelInfo(req.upstreamModel || req.model, creds.modelCatalog);
+            const effectiveReq = isImgGen
+                ? { ...req, body: { messages: [{ role: 'user', content: `生成一张图片：${String(req.body?.prompt || '').trim()}${req.body?.size ? `（比例/尺寸 ${req.body.size}）` : ''}` }] } }
+                : isVidGen
+                    ? { ...req, body: { messages: [{ role: 'user', content: `生成一段视频：${String(req.body?.prompt || '').trim()}${req.body?.size ? `（比例/尺寸 ${req.body.size}）` : ''}${req.body?.seconds ? `（时长 ${req.body.seconds}秒）` : ''}` }] } }
+                    : req;
+            const { payload, toolTurn } = buildDoubaoChatPayload({ account, creds, req: effectiveReq, isWork: !(isImgGen || isVidGen), resolvedModelInfo: modelInfo });
+            if (isImgGen) {
+                payload.ext = { ...(payload.ext || {}), input_skill: JSON.stringify({ skill_id: '3', skill_type: 3, variables: {} }) };
+            }
+            else if (isVidGen) {
+                payload.ext = { ...(payload.ext || {}), input_skill: JSON.stringify({ skill_id: '17', skill_type: 17, variables: {} }) };
+            }
             return {
                 url: buildDoubaoEndpointUrl('chat', creds, { isWork: true }),
                 method: 'POST',
@@ -123,8 +144,9 @@ export function createDoubaoWorkChannel(transport) {
                 body: payload,
                 upstreamProtocol: 'doubao-native',
                 forceUpstreamStream: true,
+                ...(isImgGen ? { responseAdapter: 'stream-to-openai-image' } : isVidGen ? { responseAdapter: 'stream-to-openai-video' } : {}),
                 streamOptions: toolTurn ? { toolTurn } : undefined,
-                disguiseReport: `Doubao Work (${creds.clientProfile === 'web' ? 'WebFallback' : 'Desktop pc_client'}, aid=${creds.appId}, model_item_key=${modelInfo.modelItemKey || '9'})`,
+                disguiseReport: `Doubao Work (${creds.clientProfile === 'web' ? 'WebFallback' : 'Desktop pc_client'}, aid=${creds.appId}${isImgGen ? ', skill=image' : isVidGen ? ', skill=video' : `, model_item_key=${modelInfo.modelItemKey || '9'}`})`,
             };
         },
 
@@ -154,6 +176,12 @@ export function createDoubaoWorkChannel(transport) {
                     aliases: [`doubao-work/${key}`, key],
                     capabilities: { chat: true, vision: false, reasoning: true, tools: true, maxInputTokens: 256000, maxOutputTokens: 32768, syncedAt: Date.now() },
                 });
+            }
+            for (const mm of DOUBAO_WORK_MEDIA_MODELS) {
+                if (!seen.has(mm.modelId)) {
+                    seen.add(mm.modelId);
+                    out.push({ ...mm, capabilities: { ...mm.capabilities, syncedAt: Date.now() } });
+                }
             }
             return out.length > 0 ? out : DOUBAO_WORK_DEFAULT_MODELS;
         },

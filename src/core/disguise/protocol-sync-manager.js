@@ -114,6 +114,7 @@ export const BUILTIN_CLIENT_CATALOG = Object.freeze([
     { key: 'cline', label: 'Cline', channelId: 'cline', version: CLIENT_VERSION_DEFAULTS.cline.version, autoProbe: true },
     { key: 'factory', label: 'Factory Droid CLI', channelId: 'factory', version: CLIENT_VERSION_DEFAULTS.factory.version, autoProbe: true },
     { key: 'nous', label: 'Nous Portal', channelId: 'nous', version: '1.0.0', autoProbe: false },
+    { key: 'jimeng', label: '即梦 AI (生图/生视频)', channelId: 'jimeng', version: '5.8.0', autoProbe: false },
 ]);
 
 // Work is a channel of the same desktop client, not a second release. Never widen a legacy channel-only override.

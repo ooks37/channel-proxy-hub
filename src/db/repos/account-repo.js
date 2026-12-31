@@ -471,6 +471,20 @@ export function evaluateAccountRenewal(acc) {
             tokenExpiresAt: null,
         };
     }
+    if (channelId === 'jimeng') {
+        const hasSess = Boolean(str('sessionid') || str('cookieHeader'));
+        return {
+            channelSupportsRefresh: false,
+            renewable: false,
+            status: hasSess ? 'permanent' : 'missing_material',
+            badge: hasSess ? 'sessionid Cookie' : '缺少凭据',
+            method: '即梦网页 sessionid Cookie',
+            detail: hasSess
+                ? '已配置即梦 sessionid，支持 Seedream 文生图、Seedance 生视频、每日免费积分领取与余额查询'
+                : '缺少 sessionid Cookie，请粘贴 sessionid 或使用云端浏览器登录 jimeng.jianying.com',
+            tokenExpiresAt: null,
+        };
+    }
     if (channelId === 'meoo') {
         const hasAk = Boolean(str('apiKey'));
         const hasPak = Boolean(str('projectAk'));

@@ -123,8 +123,28 @@ const webModel = (modelId, displayName, hexId, modelNumber, aliases = []) => ({
     },
 });
 
-export const GEMINI_WEB_DEFAULT_MODELS = GEMINI_WEB_SEED_MODELS.map(([modelId, displayName, hexId, modelNumber, aliases]) =>
-    webModel(modelId, displayName, hexId, modelNumber, aliases));
+const GEMINI_WEB_IMAGE_MODEL = {
+    modelId: 'imagen-3',
+    upstreamId: GEMINI_WEB_DEFAULT_MODEL_ID,
+    displayName: 'Gemini Web · Imagen 3 / Nano Banana 生图',
+    aliases: ['nano-banana', 'gemini-image', 'gemini/imagen-3'],
+    capabilities: {
+        chat: false,
+        image: true,
+        imageGeneration: true,
+        vision: false,
+        tools: false,
+        reasoning: false,
+        protocols: ['images'],
+        description: '通过 Gemini Web 会话调用 Imagen 3 / Nano Banana 生成图片',
+    },
+};
+
+export const GEMINI_WEB_DEFAULT_MODELS = [
+    ...GEMINI_WEB_SEED_MODELS.map(([modelId, displayName, hexId, modelNumber, aliases]) =>
+        webModel(modelId, displayName, hexId, modelNumber, aliases)),
+    GEMINI_WEB_IMAGE_MODEL,
+];
 
 // Backward-compatible alias (older tests / imports referenced GEMINI_DEFAULT_MODELS).
 export const GEMINI_DEFAULT_MODELS = GEMINI_WEB_DEFAULT_MODELS;
@@ -486,6 +506,9 @@ export function createGeminiChannel(transport) {
             const models = modelsFromUserStatus(statusRes);
             if (models.length === 0) {
                 throw new Error('Gemini Web 未返回可用模型列表');
+            }
+            if (!models.some((m) => m.modelId === GEMINI_WEB_IMAGE_MODEL.modelId)) {
+                models.push({ ...GEMINI_WEB_IMAGE_MODEL, capabilities: { ...GEMINI_WEB_IMAGE_MODEL.capabilities, syncedAt: Date.now() } });
             }
             return models;
         },

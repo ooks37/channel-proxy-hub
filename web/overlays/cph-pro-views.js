@@ -1,10 +1,10 @@
-import { quotaLines, quotaWindow } from './cph-quota-windows.js?v=1.28.0';
-import { AddRoute } from './cph-add-route.js?v=1.28.0';
-import { healthPanel } from './cph-update-health.js?v=1.28.0';
-import { createVisibility } from './cph-visibility.js?v=1.28.0';
+import { quotaLines, quotaWindow } from './cph-quota-windows.js?v=1.29.0';
+import { AddRoute } from './cph-add-route.js?v=1.29.0';
+import { healthPanel } from './cph-update-health.js?v=1.29.0';
+import { createVisibility } from './cph-visibility.js?v=1.29.0';
 /* Auto-compiled via @vue/compiler-sfc 3.5.46 */
-import { create_CreditTokenRatioTab } from './cph-ratio-calc.js?v=1.28.0';
-export { create_GlobalRouterView } from './cph-router-pro.js?v=1.28.0';
+import { create_CreditTokenRatioTab } from './cph-ratio-calc.js?v=1.29.0';
+export { create_GlobalRouterView } from './cph-router-pro.js?v=1.29.0';
 // ── Shared UX helpers (single source for version / units / danger confirms / skeleton / pager) ──
 function checkinOutcome(res) {
   return `本次成功 ${res.totalSucceeded || 0} · 今日已完成 ${res.skippedAlreadyDone || 0} · 无活动或不适用 ${res.totalSkipped || 0} · 暂缓 ${res.totalDeferred || 0} · 失败 ${res.totalFailed || 0}`;
@@ -3816,8 +3816,12 @@ const CAPI_PRESETS = [
   { label: '智谱 GLM', tag: '国内', prefix: 'BigModel', baseUrl: 'https://open.bigmodel.cn/api/paas/v4', proto: 'openai-chat', auth: 'bearer', models: 'glm-*' },
   { label: 'Moonshot Kimi', tag: '国内', prefix: 'Kimi', baseUrl: 'https://api.moonshot.cn/v1', proto: 'openai-chat', auth: 'bearer', models: 'moonshot-*,kimi-*' },
   { label: '通义百炼', tag: '国内', prefix: 'DashScope', baseUrl: 'https://dashscope.aliyuncs.com/compatible-mode/v1', proto: 'openai-chat', auth: 'bearer', models: 'qwen*' },
-  { label: 'Gemini 原生', tag: 'Google', prefix: 'Gemini-Native', baseUrl: 'https://generativelanguage.googleapis.com/v1beta', proto: 'google-gemini', auth: 'x-goog-api-key', models: 'gemini-*' },
+  { label: 'Gemini 原生 (含 Imagen/Veo)', tag: 'Google', prefix: 'Gemini-Native', baseUrl: 'https://generativelanguage.googleapis.com/v1beta', proto: 'google-gemini', auth: 'x-goog-api-key', models: 'gemini-*,imagen-*,veo-*' },
   { label: 'Gemini 兼容', tag: 'Google', prefix: 'Gemini', baseUrl: 'https://generativelanguage.googleapis.com/v1beta/openai', proto: 'openai-chat', auth: 'bearer', models: 'gemini-*' },
+  { label: 'OpenAI 生图/Sora', tag: '媒体', prefix: 'OpenAI-Media', baseUrl: 'https://api.openai.com/v1', proto: 'auto', auth: 'bearer', models: 'gpt-image-1,dall-e-3,sora-2' },
+  { label: '硅基流动 生图/视频', tag: '媒体', prefix: 'SiliconFlow-Media', baseUrl: 'https://api.siliconflow.cn/v1', proto: 'auto', auth: 'bearer', models: 'black-forest-labs/FLUX.1-schnell,Kwai-Kolors/Kolors,Wan-AI/Wan2.2-T2V-A14B' },
+  { label: '火山方舟 Seedream/Seedance', tag: '媒体', prefix: 'Ark-Media', baseUrl: 'https://ark.cn-beijing.volces.com/api/v3', proto: 'auto', auth: 'bearer', models: 'doubao-seedream-3-0-t2i-250415,doubao-seedance-1-0-pro-250528' },
+  { label: '智谱 CogView/CogVideoX', tag: '媒体', prefix: 'BigModel-Media', baseUrl: 'https://open.bigmodel.cn/api/paas/v4', proto: 'auto', auth: 'bearer', models: 'cogview-4,cogvideox-3' },
   { label: 'Groq', tag: '极速', prefix: 'Groq', baseUrl: 'https://api.groq.com/openai/v1', proto: 'openai-chat', auth: 'bearer', models: '' },
   { label: 'NewAPI / OneAPI', tag: '中转', prefix: 'NewAPI', baseUrl: 'https://your-relay.example.com/v1', proto: 'auto', auth: 'bearer', models: '' },
   { label: 'Ollama 本地', tag: '本地', prefix: 'Ollama', baseUrl: 'http://127.0.0.1:11434/v1', proto: 'openai-chat', auth: 'bearer', models: '' },
@@ -5065,7 +5069,11 @@ return defineComponent({
       testVideoPolling.value = true;
       try {
         const qs = new URLSearchParams({ channelId: 'custom-api', accountId: testForm.value.accountId || '', model: testForm.value.model || '' });
-        const resp = await fetch(`/api/test-video/${encodeURIComponent(vid)}?${qs.toString()}`, { credentials: 'include' });
+        const admTok = typeof localStorage !== 'undefined' ? (localStorage.getItem('cph_admin_token') || '') : '';
+        const resp = await fetch(`/api/test-video/${encodeURIComponent(vid)}?${qs.toString()}`, {
+          credentials: 'include',
+          headers: admTok ? { Authorization: `Bearer ${admTok}` } : {},
+        });
         const data = await resp.json().catch(() => ({}));
         if (!resp.ok) {
           emit('notify', data?.error?.message || `查询视频状态失败 (HTTP ${resp.status})`, 'error');

@@ -33,6 +33,15 @@ function isModelScopeImageGenModel(lower) {
         return false;
     return MODELSCOPE_IMAGE_GEN_IDS.has(lower) || /qwen-image|z-image|flux|sdxl|kolors|cogview|wanx.*image/i.test(lower);
 }
+const MODELSCOPE_AIGC_MEDIA_MODELS = [
+    { modelId: 'Qwen/Qwen-Image', upstreamId: 'Qwen/Qwen-Image', displayName: 'Qwen Image 文生图', aliases: ['qwen-image'], capabilities: { chat: false, image: true, imageGeneration: true, tools: false, reasoning: false, credits: '每日免费额度' } },
+    { modelId: 'Qwen/Qwen-Image-2512', upstreamId: 'Qwen/Qwen-Image-2512', displayName: 'Qwen Image 2512 高清文生图', aliases: ['qwen-image-2512'], capabilities: { chat: false, image: true, imageGeneration: true, tools: false, reasoning: false, credits: '每日免费额度' } },
+    { modelId: 'Tongyi-MAI/Z-Image-Turbo', upstreamId: 'Tongyi-MAI/Z-Image-Turbo', displayName: 'Z-Image Turbo 极速文生图', aliases: ['z-image-turbo'], capabilities: { chat: false, image: true, imageGeneration: true, tools: false, reasoning: false, credits: '每日免费额度' } },
+    { modelId: 'black-forest-labs/FLUX.1-Krea-dev', upstreamId: 'black-forest-labs/FLUX.1-Krea-dev', displayName: 'FLUX.1 Krea 文生图', aliases: ['flux-krea'], capabilities: { chat: false, image: true, imageGeneration: true, tools: false, reasoning: false, credits: '每日免费额度' } },
+    { modelId: 'Qwen/Qwen-Image-Edit', upstreamId: 'Qwen/Qwen-Image-Edit', displayName: 'Qwen Image Edit 图像编辑', aliases: ['qwen-image-edit'], capabilities: { chat: false, image: true, imageGeneration: false, imageEditing: true, vision: true, tools: false, reasoning: false, credits: '每日免费额度' } },
+    { modelId: 'Qwen/Qwen-Image-Edit-2509', upstreamId: 'Qwen/Qwen-Image-Edit-2509', displayName: 'Qwen Image Edit 2509 图像编辑', aliases: [], capabilities: { chat: false, image: true, imageGeneration: false, imageEditing: true, vision: true, tools: false, reasoning: false, credits: '每日免费额度' } },
+    { modelId: 'Qwen/Qwen-Image-Edit-2511', upstreamId: 'Qwen/Qwen-Image-Edit-2511', displayName: 'Qwen Image Edit 2511 图像编辑', aliases: [], capabilities: { chat: false, image: true, imageGeneration: false, imageEditing: true, vision: true, tools: false, reasoning: false, credits: '每日免费额度' } },
+];
 export const MODELSCOPE_SITES = {
     cn: {
         id: 'modelscope-cn',
@@ -44,7 +53,7 @@ export const MODELSCOPE_SITES = {
         defaultModels: [
             { modelId: 'deepseek-ai/DeepSeek-V3.2', upstreamId: 'deepseek-ai/DeepSeek-V3.2', displayName: 'DeepSeek V3.2 (魔搭国内)', aliases: ['deepseek-v3.2', 'deepseek-v4.1-flash'] },
             { modelId: 'Qwen/Qwen3-Coder-480B-A35B-Instruct', upstreamId: 'Qwen/Qwen3-Coder-480B-A35B-Instruct', displayName: 'Qwen3 Coder 480B (魔搭国内)', aliases: ['qwen3-coder'] },
-            { modelId: 'Qwen/Qwen-Image', upstreamId: 'Qwen/Qwen-Image', displayName: 'Qwen Image 生图 (魔搭国内)', aliases: ['qwen-image'], capabilities: { image: true, imageGeneration: true } },
+            ...MODELSCOPE_AIGC_MEDIA_MODELS,
         ],
     },
     intl: {
@@ -57,7 +66,7 @@ export const MODELSCOPE_SITES = {
         defaultModels: [
             { modelId: 'deepseek-ai/DeepSeek-V3.2', upstreamId: 'deepseek-ai/DeepSeek-V3.2', displayName: 'DeepSeek V3.2 (ModelScope Intl)', aliases: ['deepseek-v3.2-intl'] },
             { modelId: 'Qwen/Qwen3-Coder-480B-A35B-Instruct', upstreamId: 'Qwen/Qwen3-Coder-480B-A35B-Instruct', displayName: 'Qwen3 Coder 480B (ModelScope Intl)', aliases: [] },
-            { modelId: 'Qwen/Qwen-Image', upstreamId: 'Qwen/Qwen-Image', displayName: 'Qwen Image (ModelScope Intl)', aliases: [], capabilities: { image: true, imageGeneration: true } },
+            ...MODELSCOPE_AIGC_MEDIA_MODELS.map((m) => ({ ...m, aliases: [] })),
         ],
     },
 };
@@ -490,6 +499,7 @@ export function createModelScopeChannel(transport, region) {
                     aliases: [],
                     capabilities: isImgGen || isImgEdit
                         ? {
+                            chat: false,
                             image: true,
                             imageGeneration: isImgGen,
                             imageEditing: isImgEdit,
@@ -507,6 +517,17 @@ export function createModelScopeChannel(transport, region) {
                             syncedAt: Date.now(),
                         },
                 });
+            }
+            // ModelScope's /v1/models omits dedicated AIGC async image-gen endpoints; preserve curated AIGC catalog
+            for (const mm of MODELSCOPE_AIGC_MEDIA_MODELS) {
+                if (!seen.has(mm.modelId)) {
+                    seen.add(mm.modelId);
+                    out.push({
+                        ...mm,
+                        aliases: region === 'cn' ? mm.aliases : [],
+                        capabilities: { ...mm.capabilities, syncedAt: Date.now() },
+                    });
+                }
             }
             return out;
         },

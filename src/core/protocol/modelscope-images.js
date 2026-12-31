@@ -75,12 +75,19 @@ export async function executeModelScopeAsyncImage(params) {
         signal,
     });
     if (submitRes.status < 200 || submitRes.status >= 300) {
+        const rawErrMsg = String(submitRes.data?.errors?.message || submitRes.data?.error?.message || submitRes.rawText || '');
+        const enrichedData = /bind your alibaba cloud account/i.test(rawErrMsg)
+            ? {
+                error: {
+                    message: '魔搭 ModelScope 账号需先在 modelscope.cn 绑定阿里云账号后才能调用异步生图/改图接口（原始提示: Please bind your Alibaba Cloud account before use.）',
+                    type: 'authentication_error',
+                },
+            }
+            : (submitRes.data ?? { error: { message: submitRes.rawText.slice(0, 300) } });
         return {
             status: submitRes.status || 502,
             headers: submitRes.headers,
-            data: submitRes.data ?? {
-                error: { message: submitRes.rawText.slice(0, 300) },
-            },
+            data: enrichedData,
         };
     }
     // Some endpoints may return synchronous OpenAI `{ data: [...] }` directly

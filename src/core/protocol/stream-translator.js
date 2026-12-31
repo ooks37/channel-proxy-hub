@@ -1436,6 +1436,7 @@ async function* parseDoubaoSseStream(chunks, options = {}) {
     let activeBlockKey = "";
     let inThinkingBlock = false;
     let finished = false;
+    const seenMediaUrls = new Set();
     const toolTurn = options?.toolTurn && options.toolTurn.active ? options.toolTurn : null;
     let bufferedToolText = "";
 
@@ -1492,6 +1493,53 @@ async function* parseDoubaoSseStream(chunks, options = {}) {
                 const tb = item?.content?.thinking_block;
                 if (typeof tb?.text === "string" && tb.text) {
                     yield { type: "reasoning", text: tb.text };
+                }
+                continue;
+            }
+            if (bType === 2074 || item?.content?.creation_block || item?.content?.image_block || item?.content?.video_block) {
+                const cb = item?.content?.creation_block || item?.content || {};
+                const creations = Array.isArray(cb.creations) ? cb.creations : [];
+                for (const c of creations) {
+                    if (!c || typeof c !== "object") continue;
+                    const img = c.image;
+                    if (img && typeof img === "object") {
+                        const imgUrl = String(
+                            img.image_ori?.url ||
+                            img.image_ori_raw?.url ||
+                            img.image_preview?.url ||
+                            img.image_raw?.url ||
+                            img.image_thumb?.url ||
+                            img.url ||
+                            ""
+                        ).trim();
+                        if (imgUrl && !seenMediaUrls.has(imgUrl)) {
+                            seenMediaUrls.add(imgUrl);
+                            const revised = String(c.prompt || img.prompt || "").trim();
+                            yield { type: "image", url: imgUrl, ...(revised ? { revisedPrompt: revised } : {}) };
+                        }
+                    }
+                    const vid = c.video;
+                    if (vid && typeof vid === "object") {
+                        const vidUrl = String(
+                            vid.transcoded_video?.origin?.video_url ||
+                            vid.play_url ||
+                            vid.download_url ||
+                            vid.video_url ||
+                            vid.url ||
+                            ""
+                        ).trim();
+                        const taskId = String(vid.task_id || c.task_id || c.id || "").trim();
+                        if ((vidUrl || taskId) && !seenMediaUrls.has(vidUrl || `vid:${taskId}`)) {
+                            seenMediaUrls.add(vidUrl || `vid:${taskId}`);
+                            const coverUrl = String(vid.cover_url || vid.poster_url || "").trim();
+                            yield {
+                                type: "video",
+                                ...(vidUrl ? { url: vidUrl } : {}),
+                                ...(coverUrl ? { coverUrl } : {}),
+                                ...(taskId ? { taskId } : {}),
+                            };
+                        }
+                    }
                 }
                 continue;
             }
@@ -2810,6 +2858,7 @@ export async function openGatedCanonicalStream(source) {
         e.type === 'reasoning' ||
         e.type === 'tool_call' ||
         e.type === 'image' ||
+        e.type === 'video' ||
         e.type === 'audio' ||
         e.type === 'responses_item' ||
         e.type === 'compaction' ||

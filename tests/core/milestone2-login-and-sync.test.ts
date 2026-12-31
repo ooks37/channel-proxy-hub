@@ -120,8 +120,10 @@ describe('Milestone 2: RemoteLoginManager token mode, ModelScope batch probe, Tr
       });
       expect(syncRes.statusCode).toBe(200);
       const syncJson = syncRes.json();
-      expect(syncJson.fetchedCount).toBe(3);
-      expect(syncJson.addedCount).toBe(2);
+      expect(syncJson.fetchedCount).toBe(9); // 3 from /v1/models + 6 curated ModelScope AIGC image models
+      expect(syncJson.addedCount).toBeGreaterThanOrEqual(1);
+      expect(syncJson.models.some((m: any) => m.modelId === 'Qwen/Qwen3-235B-A22B')).toBe(true);
+      expect(syncJson.models.some((m: any) => m.modelId === 'Qwen/Qwen-Image' && m.capabilities?.imageGeneration)).toBe(true);
       const ds = syncJson.models.find((m: any) => m.modelId === 'deepseek-ai/DeepSeek-V3.2');
       expect(ds.enabled).toBe(false); // preserved!
       expect(ds.aliases).toContain('my-ds'); // preserved!

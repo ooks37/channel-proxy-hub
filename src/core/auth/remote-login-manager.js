@@ -38,6 +38,8 @@ import { initOpenDesignDeviceLogin, parseOpenDesignAuthInput, pollOpenDesignDevi
 import { initClineDeviceLogin, parseClineAuthInput, pollClineDeviceLogin } from '../../channels/cline/index.js';
 import { fetchFactoryWhoami, initFactoryDeviceLogin, parseFactoryAuthInput, pollFactoryDeviceLogin } from '../../channels/factory/index.js';
 import { initNousDeviceLogin, parseNousAuthInput, pollNousDeviceLogin } from '../../channels/nous/index.js';
+import { parseJimengSessionInput } from '../../channels/jimeng/index.js';
+import { JIMENG_ORIGIN } from '../../core/protocol/jimeng-media.js';
 import { RemoteBrowserManager, } from './remote-browser-session.js';
 /**
  * Guard against legacy/shared UI state leaking OpenCode Zen's default baseUrl
@@ -490,7 +492,7 @@ export class RemoteLoginManager {
             const incomingAk = channelId === 'codearts' ? String(creds.accessKey || '').trim() : '';
             const incomingOcKey = channelId === 'opencode' ? String(creds.apiKey || '').trim() : '';
             const incomingExtraKey = channelId === 'officeace' ? String(creds.accountId || creds.modelAppKey || '').trim()
-                : (channelId === 'doubao' || channelId === 'doubao-work') ? String(creds.sessionid || '').trim()
+                : (channelId === 'doubao' || channelId === 'doubao-work' || channelId === 'jimeng') ? String(creds.sessionid || '').trim()
                     : channelId === 'stepcode' ? String(creds.apiKey || '').trim()
                         : channelId === 'kimi-work' ? String(creds.workToken || '').trim() : channelId === 'kiro' ? String(creds.profileArn || creds.refreshToken || '').trim() : channelId === 'aws-quick' ? String(creds.email || creds.actorArn || creds.awsAccountId || '').trim() : channelId === 'phanthy-work' ? String(creds.accountUuid || creds.email || creds.refreshToken || '').trim() : channelId === 'bohrium' ? String(creds.uid || creds.apiKey || creds.brmToken || '').trim() : channelId === 'codex' ? String(creds.chatgptUserId || creds.accountId || creds.email || creds.refreshToken || '').trim() : channelId === 'antigravity' ? String(creds.email || creds.projectId || creds.refreshToken || '').trim() : channelId === 'gemini' ? String(creds.psid || extractCookieValue(creds.cookieHeader || '', '__Secure-1PSID') || creds.email || '').trim()
                             : ['muse', 'github-copilot', 'minimax-code-cn', 'minimax-code-intl', 'mobook', 'meoo', 'bailucode', 'opendesign', 'cline', 'factory', 'nous'].includes(channelId)
@@ -504,7 +506,7 @@ export class RemoteLoginManager {
                     const accAk = channelId === 'codearts' ? String(c.accessKey || '').trim() : '';
                     const accOcKey = channelId === 'opencode' ? String(c.apiKey || '').trim() : '';
                     const accExtraKey = channelId === 'officeace' ? String(c.accountId || c.modelAppKey || '').trim()
-                        : (channelId === 'doubao' || channelId === 'doubao-work') ? String(c.sessionid || '').trim()
+                        : (channelId === 'doubao' || channelId === 'doubao-work' || channelId === 'jimeng') ? String(c.sessionid || '').trim()
                             : channelId === 'stepcode' ? String(c.apiKey || '').trim()
                                 : channelId === 'kimi-work' ? String(c.workToken || '').trim() : channelId === 'kiro' ? String(c.profileArn || c.refreshToken || '').trim() : channelId === 'aws-quick' ? String(c.email || c.actorArn || c.awsAccountId || '').trim() : channelId === 'phanthy-work' ? String(c.accountUuid || c.email || c.refreshToken || '').trim() : channelId === 'bohrium' ? String(c.uid || c.apiKey || c.brmToken || '').trim() : channelId === 'codex' ? String(c.chatgptUserId || c.accountId || c.email || c.refreshToken || '').trim() : channelId === 'antigravity' ? String(c.email || c.projectId || c.refreshToken || '').trim() : channelId === 'gemini' ? String(c.psid || extractCookieValue(c.cookieHeader || '', '__Secure-1PSID') || c.email || '').trim()
                                     : ['muse', 'github-copilot', 'minimax-code-cn', 'minimax-code-intl', 'mobook', 'meoo', 'bailucode', 'opendesign', 'cline', 'factory', 'nous'].includes(channelId)
@@ -1414,6 +1416,22 @@ export class RemoteLoginManager {
                 derivedName = `MiniMax-${credentials.email || String(credentials.uid).slice(-6)}`;
             }
             maxConcurrency = 4;
+        }
+        else if (input.channelId === 'jimeng') {
+            const parsed = parseJimengSessionInput({
+                sessionid: input.sessionid || input.accessToken || rawToken,
+                cookieHeader: input.cookieHeader || '',
+                sessionJson: input.sessionJson || '',
+                baseUrl: input.baseUrl || '',
+            });
+            if (!parsed.hasCredential) {
+                throw new Error('即梦 AI 必须提供有效的 sessionid 或完整 Cookie 字符串');
+            }
+            credentials = parsed.credentials;
+            if (!input.accountName?.trim() && derivedName === defaultName) {
+                derivedName = `即梦-${String(credentials.sessionid).slice(-6)}`;
+            }
+            maxConcurrency = 2;
         }
         else if (input.channelId === 'mobook') {
             const parsed = parseMoBookAuthInput({
@@ -2326,6 +2344,9 @@ export class RemoteLoginManager {
         }
         if (input.channelId === 'gemini') {
             return this.startGeminiBrowserLogin(input, loginId, defaultName, now, expiresAt, exitLabel, proxy);
+        }
+        if (input.channelId === 'jimeng') {
+            return this.startJimengBrowserLogin(input, loginId, defaultName, now, expiresAt, exitLabel, proxy);
         }
         if (input.channelId === 'codex') {
             return this.startCodexOAuthLogin(input, loginId, defaultName, now, expiresAt, exitLabel, proxy);
@@ -5963,6 +5984,87 @@ export class RemoteLoginManager {
             throw err;
         }
         this.startGeminiBrowserPolling(session, proxy);
+        return this.publicSession(session);
+    }
+    async startJimengBrowserLogin(input, loginId, defaultName, now, expiresAt, exitLabel, proxy) {
+        const loginUrl = `${JIMENG_ORIGIN}/ai-tool/home`;
+        const session = {
+            loginId,
+            channelId: 'jimeng',
+            mode: 'browser',
+            proxyMode: input.proxyMode,
+            proxyId: input.proxyId,
+            accountName: defaultName,
+            status: 'pending',
+            authUrl: loginUrl,
+            exitLabel,
+            hint: `正在通过 ${exitLabel} 打开即梦 AI (jimeng.jianying.com)…`,
+            createdAt: now,
+            expiresAt,
+            _internal: { polling: false, finalizing: false },
+        };
+        this.sessions.set(loginId, session);
+        try {
+            await this.openCloudBrowser('jimeng', loginId);
+            session.hint = `云端隔离浏览器已打开即梦 AI：请在下方画面扫码或手机号登录，完成后将自动捕获 sessionid Cookie 入库…`;
+        } catch (err) {
+            this.sessions.delete(loginId);
+            throw err;
+        }
+        const timer = setInterval(async () => {
+            if (session.status !== 'pending') { this.stopTimer(session); return; }
+            if (Date.now() > session.expiresAt) {
+                this.stopTimer(session);
+                session.status = 'failed';
+                session.error = '即梦 AI 云端浏览器登录已超时，请重新发起';
+                session._internal = undefined;
+                void this.browserManager.close(session.loginId, '登录超时');
+                return;
+            }
+            const internal = session._internal;
+            if (!internal || internal.polling || internal.finalizing) return;
+            internal.polling = true;
+            try {
+                const browser = this.browserManager.get(session.loginId);
+                if (!browser || browser.isClosed) return;
+                const rawCookies = await browser.getCookies();
+                const jmCookies = (Array.isArray(rawCookies) ? rawCookies : []).filter((c) => {
+                    const dom = String(c?.domain || '').toLowerCase();
+                    return (dom.includes('jianying.com') || dom.includes('jimeng')) && String(c?.value || '').trim();
+                });
+                const sessCookie = jmCookies.find((c) => c.name === 'sessionid' || c.name === 'sessionid_ss');
+                if (!sessCookie?.value) return;
+                internal.finalizing = true;
+                this.stopTimer(session);
+                const parsed = parseJimengSessionInput(JSON.stringify(jmCookies));
+                if (!parsed.hasCredential) throw new Error('捕获的 Cookie 缺少 sessionid');
+                const derivedName = session.accountName.startsWith('jimeng-')
+                    ? `即梦-${String(parsed.credentials.sessionid).slice(-6)}`
+                    : session.accountName;
+                const account = this.upsertAccountByIdentity('jimeng', {
+                    name: derivedName,
+                    proxyMode: session.proxyMode,
+                    proxyId: session.proxyId,
+                    maxConcurrency: 2,
+                    credentials: parsed.credentials,
+                });
+                session.status = 'completed';
+                session.accountId = account.id;
+                session._internal = undefined;
+                void this.browserManager.close(session.loginId, '即梦 AI 登录成功');
+                this.onAccountCreated?.('jimeng', account.id);
+            } catch (err) {
+                if (internal.finalizing) {
+                    session.status = 'failed';
+                    session.error = err?.message || '即梦 AI Cookie 解析失败';
+                    session._internal = undefined;
+                    void this.browserManager.close(session.loginId, '登录失败');
+                }
+            } finally {
+                if (session._internal) session._internal.polling = false;
+            }
+        }, 2000);
+        this.timers.set(loginId, timer);
         return this.publicSession(session);
     }
     startGeminiBrowserPolling(session, proxy) {

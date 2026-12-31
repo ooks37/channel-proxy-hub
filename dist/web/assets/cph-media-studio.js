@@ -23,6 +23,13 @@ function injectMediaStudioStyles() {
 .cph-ms-chip { border: 1px solid var(--border, #e2e8f0); background: var(--surface-2, #f8fafc); color: var(--ink, #0f172a); border-radius: 6px; padding: 3px 8px; font-size: 11.5px; cursor: pointer; display: inline-flex; align-items: center; gap: 4px; transition: border-color .15s, background .15s; }
 .cph-ms-chip:hover { border-color: var(--accent, #2563eb); }
 .cph-ms-chip.active { border-color: var(--accent, #2563eb); background: rgba(37, 99, 235, 0.08); color: var(--accent, #1d4ed8); font-weight: 500; }
+.cph-ms-chip.unready { opacity: 0.72; border-style: dashed; }
+.cph-ms-ch-strip { display: flex; flex-wrap: wrap; gap: 6px; padding: 10px 14px; background: var(--surface, #fff); border: 1px solid var(--border, #e2e8f0); border-radius: 10px; align-items: center; }
+.cph-ms-ch-pill { border: 1px solid var(--border, #e2e8f0); background: var(--surface-2, #f8fafc); color: var(--ink, #0f172a); border-radius: 6px; padding: 4px 9px; font-size: 11.5px; cursor: pointer; display: inline-flex; align-items: center; gap: 6px; transition: border-color .15s; }
+.cph-ms-ch-pill:hover { border-color: var(--accent, #2563eb); }
+.cph-ms-ch-pill.ready { border-color: #bbf7d0; background: #f0fdf4; color: #166534; }
+.cph-ms-dot { width: 6px; height: 6px; border-radius: 50%; background: #94a3b8; flex-shrink: 0; }
+.cph-ms-ch-pill.ready .cph-ms-dot { background: #16a34a; }
 .cph-ms-drop { border: 1px dashed var(--border-strong, #cbd5e1); border-radius: 8px; padding: 10px 12px; background: var(--surface-2, #f8fafc); display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
 .cph-ms-thumb { width: 52px; height: 52px; object-fit: cover; border-radius: 6px; border: 1px solid var(--border, #e2e8f0); background: #fff; flex-shrink: 0; }
 .cph-ms-gallery { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 12px; }
@@ -40,9 +47,24 @@ function injectMediaStudioStyles() {
   document.head.appendChild(style);
 }
 
-const IMAGE_MODEL_RE = /dall-e|gpt-image|flux|sdxl|sd-?3|stable-diffusion|imagen|kolors|cogview|image-gen|recraft|ideogram|seedream|seededit|jimeng(?!.*video)|wanx(?!.*video)|qwen-image|z-image|grok-.*image|grok-imagine|midjourney|hidream|hunyuan-image|step-1x|gemini.*image|nano-banana|gpt-4o-image/i;
-const IMAGE_EDIT_RE = /gpt-image|dall-e-2|image-edit|kontext|flux-.*edit|gemini.*image|nano-banana|gpt-4o-image|qwen-image-edit|seededit|step-1x-edit|bagel/i;
-const VIDEO_MODEL_RE = /^(?:sora|veo|kling|runway|luma|seedance|cogvideo|hailuo|vidu|pixverse|pika|gen-[34]|ltx-video|skyreels)|(?:minimax|hunyuan|step|grok|jimeng|wanx?|mochi|allegro)[-_./].*video|^wan[-_.]?2\.[12]/i;
+const IMAGE_MODEL_RE = /dall-e|gpt-image|flux|sdxl|sd-?3|stable-diffusion|imagen|kolors|cogview|image-gen|recraft|ideogram|seedream|seededit|jimeng(?!.*video)|wanx(?!.*video)|qwen-image|z-image|grok-.*image|grok-imagine|midjourney|hidream|hunyuan-image|step-1x|gemini.*image|nano-banana|gpt-4o-image|mobook-image|muse-image/i;
+const IMAGE_EDIT_RE = /gpt-image|dall-e-2|image-edit|kontext|flux-.*edit|gemini.*image|nano-banana|gpt-4o-image|qwen-image-edit|seededit|step-1x-edit|bagel|muse-image/i;
+const VIDEO_MODEL_RE = /^(?:sora|veo|kling|runway|luma|seedance|cogvideo|hailuo|vidu|pixverse|pika|gen-[34]|ltx-video|skyreels)|(?:minimax|hunyuan|step|grok|jimeng|doubao|wanx?|mochi|allegro)[-_./].*(?:video|seedance)|^wan[-_.]?2\.[12]/i;
+const MEDIA_CHANNEL_DEFS = [
+  { id: 'jimeng', label: '即梦 AI', tag: '图 / 视频' },
+  { id: 'doubao', label: '豆包', tag: '图 / 视频' },
+  { id: 'doubao-work', label: '豆包工作', tag: '图 / 视频' },
+  { id: 'modelscope-cn', label: '魔搭国内', tag: '生图 / 改图' },
+  { id: 'modelscope-intl', label: '魔搭国际', tag: '生图 / 改图' },
+  { id: 'muse', label: 'Meta Muse', tag: '生图 / 改图' },
+  { id: 'gemini', label: 'Gemini Web', tag: '生图' },
+  { id: 'mobook', label: '书灵墨宝', tag: '生图' },
+  { id: 'custom-api', label: '自定义 API', tag: 'OpenAI / Veo / Sora / 可灵' },
+];
+function adminAuthHeaders(extra = {}) {
+  const tok = typeof localStorage !== 'undefined' ? (localStorage.getItem('cph_admin_token') || '') : '';
+  return { ...(tok ? { Authorization: `Bearer ${tok}` } : {}), ...extra };
+}
 
 function classifyMediaKind(id, caps = {}) {
   const low = String(id || '').trim().toLowerCase();
@@ -115,7 +137,7 @@ export function create_MediaStudioView() {
       channelModels: { type: Object, default: () => ({}) },
       customApiEndpoints: { type: Array, default: () => [] },
     },
-    emits: ['notify'],
+    emits: ['notify', 'open-channel'],
     setup(props, { emit }) {
       injectMediaStudioStyles();
 
@@ -168,6 +190,17 @@ export function create_MediaStudioView() {
         revokeIfBlob(refFramePreview.value);
       });
 
+      const poolById = computed(() => new Map((props.channelPools || []).map((p) => [p.channelId, p])));
+      const mediaChannelsStatus = computed(() => MEDIA_CHANNEL_DEFS.map((def) => {
+        const pool = poolById.value.get(def.id);
+        const accounts = Number(pool?.enabledAccounts ?? pool?.accounts ?? 0) || 0;
+        const models = (props.channelModels?.[def.id] || []).filter((m) => {
+          const k = classifyMediaKind(m.modelId, m.capabilities || {});
+          return m.enabled !== false && (k.isImage || k.isEdit || k.isVideo);
+        }).length;
+        return { ...def, accounts, models, ready: accounts > 0 };
+      }));
+
       const allCatalogModels = computed(() => {
         const byId = new Map();
         const add = (id, info) => {
@@ -175,16 +208,23 @@ export function create_MediaStudioView() {
           if (!clean || clean.includes('*')) return;
           const prev = byId.get(clean);
           const kind = classifyMediaKind(clean, info.caps || {});
+          const accCount = Number(info.accounts || 0) || 0;
           if (prev) {
             prev.isVideo = prev.isVideo || kind.isVideo;
             prev.isImage = prev.isImage || kind.isImage;
             prev.isEdit = prev.isEdit || kind.isEdit;
+            prev.accounts = Math.max(prev.accounts, accCount);
+            prev.usable = prev.usable || Boolean(info.isRoute) || accCount > 0;
             if (info.isRoute) prev.isRoute = true;
+            if (info.channelId && !prev.channelIds.includes(info.channelId)) prev.channelIds.push(info.channelId);
             if (info.channelName && !prev.channels.includes(info.channelName)) prev.channels.push(info.channelName);
           } else {
             byId.set(clean, {
               id: clean,
               isRoute: Boolean(info.isRoute),
+              accounts: accCount,
+              usable: Boolean(info.isRoute) || accCount > 0,
+              channelIds: info.channelId ? [info.channelId] : [],
               channels: info.channelName ? [info.channelName] : [],
               isVideo: kind.isVideo,
               isImage: kind.isImage,
@@ -200,23 +240,27 @@ export function create_MediaStudioView() {
             const hit = list.find((m) => m.modelId === t.upstreamModel || m.upstreamId === t.upstreamModel);
             if (hit?.capabilities) { caps = hit.capabilities; break; }
           }
-          add(r.unifiedModel, { isRoute: true, channelName: '全局路由', caps });
+          add(r.unifiedModel, { isRoute: true, channelName: '全局路由', caps, accounts: 1 });
         }
         const poolName = new Map((props.channelPools || []).map((p) => [p.channelId, p.channelName || p.channelId]));
         for (const [cid, list] of Object.entries(props.channelModels || {})) {
+          const accCnt = Number(poolById.value.get(cid)?.enabledAccounts ?? poolById.value.get(cid)?.accounts ?? 0) || 0;
           for (const m of (Array.isArray(list) ? list : [])) {
             if (m.enabled === false) continue;
-            add(m.modelId, { channelName: poolName.get(cid) || cid, caps: m.capabilities || {} });
+            add(m.modelId, { channelId: cid, channelName: poolName.get(cid) || cid, caps: m.capabilities || {}, accounts: accCnt });
           }
         }
         for (const ep of (props.customApiEndpoints || [])) {
           if (!ep.enabled) continue;
           for (const mid of (ep.discoveredModels || [])) {
-            add(mid, { channelName: ep.name || '自定义 API', caps: {} });
+            add(mid, { channelId: 'custom-api', channelName: ep.name || '自定义 API', caps: {}, accounts: 1 });
           }
         }
         return Array.from(byId.values()).sort((a, b) =>
-          (Number(b.isRoute) - Number(a.isRoute)) || a.id.localeCompare(b.id)
+          (Number(b.usable) - Number(a.usable)) ||
+          (Number(b.isRoute) - Number(a.isRoute)) ||
+          (b.accounts - a.accounts) ||
+          a.id.localeCompare(b.id)
         );
       });
 
@@ -224,16 +268,14 @@ export function create_MediaStudioView() {
         const list = allCatalogModels.value;
         if (showAllModels.value) return list.slice(0, 60);
         if (mode.value === 'videos') {
-          const vids = list.filter((m) => m.isVideo);
-          return vids.length > 0 ? vids : list.slice(0, 20);
+          return list.filter((m) => m.isVideo);
         }
         if (mode.value === 'images-edits') {
-          const edits = list.filter((m) => m.isEdit || m.isImage);
-          return edits.length > 0 ? edits : list.slice(0, 20);
+          return list.filter((m) => m.isEdit || m.isImage);
         }
-        const imgs = list.filter((m) => m.isImage);
-        return imgs.length > 0 ? imgs : list.slice(0, 20);
+        return list.filter((m) => m.isImage);
       });
+      const activeModelEntry = computed(() => allCatalogModels.value.find((m) => m.id === modelId.value) || null);
 
       watch([mode, suggestedModels], () => {
         const list = suggestedModels.value;
@@ -333,7 +375,7 @@ export function create_MediaStudioView() {
           if (job.channelId) qs.set('channelId', job.channelId);
           if (job.model) qs.set('model', job.model);
           const url = `/api/test-video/${encodeURIComponent(job.id)}${qs.toString() ? `?${qs.toString()}` : ''}`;
-          const res = await fetch(url, { credentials: 'include' });
+          const res = await fetch(url, { credentials: 'include', headers: adminAuthHeaders() });
           const text = await res.text();
           let data = null;
           try { data = JSON.parse(text); } catch { data = null; }
@@ -413,7 +455,7 @@ export function create_MediaStudioView() {
             res = await fetch('/api/test-model', {
               method: 'POST',
               credentials: 'include',
-              headers: { 'Content-Type': 'application/json' },
+              headers: adminAuthHeaders({ 'Content-Type': 'application/json' }),
               body: JSON.stringify(payload),
             });
           } else if (mode.value === 'images-edits') {
@@ -432,6 +474,7 @@ export function create_MediaStudioView() {
             res = await fetch('/api/test-model', {
               method: 'POST',
               credentials: 'include',
+              headers: adminAuthHeaders(),
               body: fd,
             });
           } else {
@@ -450,6 +493,7 @@ export function create_MediaStudioView() {
               res = await fetch('/api/test-model', {
                 method: 'POST',
                 credentials: 'include',
+                headers: adminAuthHeaders(),
                 body: fd,
               });
             } else {
@@ -465,7 +509,7 @@ export function create_MediaStudioView() {
               res = await fetch('/api/test-model', {
                 method: 'POST',
                 credentials: 'include',
-                headers: { 'Content-Type': 'application/json' },
+                headers: adminAuthHeaders({ 'Content-Type': 'application/json' }),
                 body: JSON.stringify(payload),
               });
             }
@@ -648,6 +692,21 @@ export function create_MediaStudioView() {
           ]),
         ]),
 
+        h('div', { class: 'cph-ms-ch-strip' }, [
+          h('span', { style: { fontSize: '11.5px', fontWeight: 600, color: 'var(--muted)', marginRight: '2px' } }, '支持生图/生视频的渠道：'),
+          ...mediaChannelsStatus.value.map((ch) => h('button', {
+            key: ch.id,
+            type: 'button',
+            class: wt(['cph-ms-ch-pill', { ready: ch.ready }]),
+            title: ch.ready ? `${ch.label} 已启用 ${ch.accounts} 个账号，点击前往管理` : `${ch.label} 尚未添加账号，点击前往登录或配置 Key`,
+            onClick: () => emit('open-channel', ch.id),
+          }, [
+            h('span', { class: 'cph-ms-dot' }),
+            h('span', { style: { fontWeight: 500 } }, ch.label),
+            h('span', { style: { fontSize: '10.5px', opacity: 0.78 } }, ch.ready ? `${ch.accounts} 账号 · ${ch.tag}` : `去接入 · ${ch.tag}`),
+          ])),
+        ]),
+
         showCurl.value ? h('div', { class: 'cph-ms-panel', style: { gap: '8px' } }, [
           h('div', { class: 'row', style: { justifyContent: 'space-between' } }, [
             h('span', { style: { fontSize: '12px', fontWeight: 600 } }, '当前参数对应的 API 调用示例'),
@@ -678,18 +737,31 @@ export function create_MediaStudioView() {
               }),
             ]),
 
-            suggestedModels.value.length > 0 ? h('div', { class: 'cph-ms-chips' }, suggestedModels.value.slice(0, 18).map((m) => h('button', {
+            suggestedModels.value.length > 0 ? h('div', { class: 'cph-ms-chips' }, suggestedModels.value.slice(0, 24).map((m) => h('button', {
               key: m.id,
               type: 'button',
-              class: wt(['cph-ms-chip mono', { active: modelId.value === m.id }]),
-              title: `${m.id} · ${m.channels.join(' / ')}`,
-              onClick: () => { modelId.value = m.id; },
+              class: wt(['cph-ms-chip mono', { active: modelId.value === m.id, unready: !m.usable }]),
+              title: `${m.id} · ${m.channels.join(' / ')}${m.usable ? '（已有可用账号）' : '（暂无启用账号，请点击上方对应渠道登录或配 Key）'}`,
+              onClick: () => {
+                modelId.value = m.id;
+                if (!m.isRoute && m.channelIds.length === 1) selectedChannel.value = m.channelIds[0];
+              },
             }, [
               h('span', null, m.id),
+              m.usable
+                ? h('span', { class: 'pill green', style: { fontSize: '9.5px', padding: '0 4px' } }, '可用')
+                : h('span', { class: 'pill slate', style: { fontSize: '9.5px', padding: '0 4px' } }, '待配账号'),
               m.isVideo ? h('span', { class: 'pill slate', style: { fontSize: '9.5px', padding: '0 4px' } }, '视频') :
                 m.isEdit ? h('span', { class: 'pill slate', style: { fontSize: '9.5px', padding: '0 4px' } }, '改图') :
                   m.isImage ? h('span', { class: 'pill slate', style: { fontSize: '9.5px', padding: '0 4px' } }, '生图') : null,
-            ]))) : null,
+            ]))) : h('div', { class: 'text-muted', style: { fontSize: '12px', padding: '6px 8px', borderRadius: '6px', background: 'var(--surface-2, #f8fafc)', border: '1px dashed var(--border)' } }, '当前模式暂无匹配的媒体模型。可点击上方「即梦 AI / 豆包 / 魔搭 / 自定义 API」接入账号，或直接输入模型名调用。'),
+
+            activeModelEntry.value && !activeModelEntry.value.usable && activeModelEntry.value.channelIds[0]
+              ? h('div', { class: 'row', style: { justifyContent: 'space-between', padding: '7px 10px', borderRadius: '6px', background: 'var(--surface-2, #f8fafc)', border: '1px solid var(--border)', fontSize: '11.5px', color: 'var(--muted)' } }, [
+                  h('span', null, `所选模型所属渠道（${activeModelEntry.value.channels.join(' / ')}）当前未启用账号`),
+                  h('button', { type: 'button', class: 'btn sm', onClick: () => emit('open-channel', activeModelEntry.value.channelIds[0]) }, '前往登录 / 配置 →'),
+                ])
+              : null,
 
             h('div', { class: 'cph-ms-row-2' }, [
               h('div', { class: 'field', style: { margin: 0 } }, [

@@ -43,7 +43,7 @@ test('App boots cleanly: health, metrics, slim logs, lazy log detail, SSE ticket
         assert.equal(h.statusCode, 200);
         const hJson = h.json();
         assert.equal(hJson.ok, true);
-        assert.equal(hJson.channels, 39);
+        assert.equal(hJson.channels, 40);
         assert.equal(hJson.ready, true);
         assert.equal((await app.inject('/ready')).statusCode, 200);
         assert.equal((await app.inject('/assets/not-a-real-module.js')).statusCode, 404);
@@ -64,7 +64,7 @@ test('App boots cleanly: health, metrics, slim logs, lazy log detail, SSE ticket
         assert.equal(ov.statusCode, 200);
         const ovJson = ov.json();
         assert.ok(Array.isArray(ovJson.channels));
-        assert.equal(ovJson.channels.length, 39);
+        assert.equal(ovJson.channels.length, 40);
         assert.ok(ovJson.channels.some((c) => c.channelId === 'codearts'));
         assert.ok(ovJson.channels.some((c) => c.channelId === 'kiro'));
         assert.ok(ovJson.channels.some((c) => c.channelId === 'aws-quick'));
@@ -7986,6 +7986,11 @@ test("55. Deep data audit of 5 new channels: model capabilities, normalizeModelK
     // 2. All 27 default models have non-trivial capabilities & 1M models declare maxInputTokens: 1000000
     for (const list of [OFFICEACE_DEFAULT_MODELS, DOUBAO_DEFAULT_MODELS, DOUBAO_WORK_DEFAULT_MODELS, STEPCODE_DEFAULT_MODELS, KIMI_WORK_DEFAULT_MODELS]) {
         for (const m of list) {
+            const isMediaOnly = Boolean(m.capabilities?.imageGeneration || m.capabilities?.videoGeneration) && m.capabilities?.chat === false;
+            if (isMediaOnly) {
+                assert.ok(m.capabilities.image || m.capabilities.video, `${m.modelId} missing media flag`);
+                continue;
+            }
             assert.ok(m.capabilities && m.capabilities.chat === true, `${m.modelId} missing chat capability`);
             assert.ok(Number(m.capabilities.maxInputTokens) >= 128000, `${m.modelId} missing maxInputTokens`);
             assert.ok(Number(m.capabilities.maxOutputTokens) >= 16384, `${m.modelId} missing maxOutputTokens`);
@@ -14736,10 +14741,11 @@ test("91. v1.11.3: Gemini Web (gemini.google.com) client reverse proxy — cooki
         assert.equal(qu.remain, 50, "min remaining across usage windows and quotas");
         assert.ok(qu.packages.length >= 2);
         const syncModels = await pod.syncModels({ ...mockAccount, credentials: { ...mockAccount.credentials, ...readyCreds } });
-        assert.equal(syncModels.length, 2);
+        assert.equal(syncModels.length, 3); // 2 dynamic chat models + 1 curated imagen-3 image model
         assert.equal(syncModels[0].modelId, "gemini-auto");
         assert.equal(syncModels[1].upstreamId, "fbb127bbb056c959");
         assert.equal(syncModels[1].capabilities.geminiWeb.hexId, "fbb127bbb056c959");
+        assert.equal(syncModels[2].modelId, "imagen-3");
 
         // 9c. Admin API E2E: create account from cookie, PATCH with new cookie JSON, 3-protocol gateway, activity, single-flight init
         const cr = await app.inject({ method: "POST", url: "/api/channels/gemini/accounts", payload: { name: "GemWeb", proxyMode: "direct", credentials: { cookieHeader: rawCookie, endpoint: base, rotateUrl: `${base}/RotateCookies`, uploadUrl: `${base}/upload` } } });
@@ -15554,7 +15560,7 @@ test('102. Account-dependent catalogs (Gemini Web) union every enabled account o
     assert.deepEqual(CHANNEL_IDS.filter((cid) => registry[cid].meta.unionModelSync === true), ['gemini']);
     const app = await buildApp({ dbPath: ':memory:', disableScheduler: true });
     try {
-        assert.equal((await app.inject({ method: 'GET', url: '/api/channels/gemini/models' })).json().models.length, 6);
+        assert.equal((await app.inject({ method: 'GET', url: '/api/channels/gemini/models' })).json().models.length, 7);
     } finally { await app.close(); }
 });
 
@@ -16639,11 +16645,11 @@ test("108. Magpie 11-Channel Reverse-Proxy Expansion (Muse Code, GitHub Copilot,
     const mockPort = mockSrv.address().port;
     const app = await buildApp({ dbPath: ":memory:", disableScheduler: true });
     try {
-        // Overview lists all 39 channels including all 11 new ones with loginModes & defaultModels
+        // Overview lists all 40 channels including all 11 Magpie pods + jimeng with loginModes & defaultModels
         const ov = await app.inject({ method: "GET", url: "/api/global/overview" });
         assert.equal(ov.statusCode, 200);
         const chans = ov.json().channels;
-        assert.equal(chans.length, 39);
+        assert.equal(chans.length, 40);
         for (const cid of newChannels) {
             const c = chans.find((x) => x.channelId === cid);
             assert.ok(c, `overview missing channel ${cid}`);
@@ -17103,4 +17109,37 @@ test("113. Complete Image & Video Generation Pipeline — Google Veo LRO, /v1/vi
     assert.ok(mediaJs.includes("create_MediaStudioView") && mediaJs.includes("/api/test-video/"), "cph-media-studio.js missing MediaStudioView markers");
     assert.ok(routerJs.includes("MediaStudioView") && routerJs.includes("生图 / 生视频工坊"), "cph-router-pro.js missing Media Studio tab");
     assert.ok(proJs2.includes("OpenAI 生视频") && proJs2.includes("刷新视频状态"), "cph-pro-views.js missing custom-api media test support");
+});
+
+test("114. Built-in Image & Video Models Catalog — Jimeng 40th Pod, Doubao Seedream/Seedance block_type=2074, ModelScope AIGC Preservation & Media Studio Channel Strip (v1.29.0)", async () => {
+    const fsMod = await import("node:fs");
+    const { JIMENG_DEFAULT_MODELS } = await import("../dist/channels/jimeng/index.js");
+    const { DOUBAO_DEFAULT_MODELS } = await import("../dist/channels/doubao/index.js");
+    const { DOUBAO_WORK_DEFAULT_MODELS } = await import("../dist/channels/doubao-work/index.js");
+    const { GEMINI_WEB_DEFAULT_MODELS } = await import("../dist/channels/gemini/index.js");
+    const { MOBOOK_DEFAULT_MODELS } = await import("../dist/channels/mobook/index.js");
+    const { MUSE_DEFAULT_MODELS } = await import("../dist/channels/muse/index.js");
+    const { createModelScopeChannel } = await import("../dist/channels/modelscope-shared/core.js");
+
+    assert.ok(JIMENG_DEFAULT_MODELS.some((m) => m.modelId === "jimeng-4.0" && m.capabilities.imageGeneration));
+    assert.ok(JIMENG_DEFAULT_MODELS.some((m) => m.modelId === "jimeng-video-3.0" && m.capabilities.videoGeneration));
+    assert.ok(DOUBAO_DEFAULT_MODELS.some((m) => m.modelId === "doubao-seedream" && m.capabilities.imageGeneration));
+    assert.ok(DOUBAO_DEFAULT_MODELS.some((m) => m.modelId === "doubao-seedance" && m.capabilities.videoGeneration));
+    assert.ok(DOUBAO_WORK_DEFAULT_MODELS.some((m) => m.modelId === "doubao-work-seedream" && m.capabilities.imageGeneration));
+    assert.ok(DOUBAO_WORK_DEFAULT_MODELS.some((m) => m.modelId === "doubao-work-seedance" && m.capabilities.videoGeneration));
+    assert.ok(GEMINI_WEB_DEFAULT_MODELS.some((m) => m.modelId === "imagen-3" && m.capabilities.imageGeneration));
+    assert.ok(MOBOOK_DEFAULT_MODELS.some((m) => m.modelId === "mobook-image" && m.capabilities.imageGeneration));
+    assert.ok(MUSE_DEFAULT_MODELS.some((m) => m.modelId === "muse-image" && m.capabilities.imageGeneration && m.capabilities.imageEditing));
+
+    // ModelScope syncModels retains curated AIGC catalog even when /v1/models omits them
+    const msPod = createModelScopeChannel({ requestJson: async () => ({ status: 200, headers: {}, data: { data: [{ id: "Qwen/Qwen3.5-27B" }] }, rawText: "{}" }) }, "cn");
+    const msList = await msPod.syncModels({ id: "ms1", credentials: { accessToken: "ms-k" } });
+    assert.ok(msList.some((m) => m.modelId === "Qwen/Qwen-Image" && m.capabilities.imageGeneration));
+    assert.ok(msList.some((m) => m.modelId === "Tongyi-MAI/Z-Image-Turbo" && m.capabilities.imageGeneration));
+
+    // Media Studio & Custom API presets UI parity
+    const mediaJs = fsMod.readFileSync(new URL("../dist/web/assets/cph-media-studio.js", import.meta.url), "utf8");
+    const proJs = fsMod.readFileSync(new URL("../dist/web/assets/cph-pro-views.js", import.meta.url), "utf8");
+    assert.ok(mediaJs.includes("MEDIA_CHANNEL_DEFS") && mediaJs.includes("即梦 AI") && mediaJs.includes("支持生图/生视频的渠道"), "cph-media-studio.js missing media channel readiness strip");
+    assert.ok(proJs.includes("OpenAI 生图/Sora") && proJs.includes("火山方舟 Seedream/Seedance"), "cph-pro-views.js missing media provider presets");
 });

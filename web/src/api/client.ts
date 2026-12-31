@@ -1,3 +1,4 @@
+import { checkAdminSession } from '../../overlays/cph-session.js';
 export async function apiFetch<T = any>(url: string, init?: RequestInit): Promise<T> {
   const token = localStorage.getItem('cph_admin_token') || '';
   const headers: Record<string, string> = {
@@ -20,8 +21,7 @@ export async function apiFetch<T = any>(url: string, init?: RequestInit): Promis
     data = { rawText: text };
   }
   if (res.status === 401 && url !== '/api/auth/login') {
-    localStorage.removeItem('cph_admin_token');
-    window.dispatchEvent(new CustomEvent('cph:unauthorized'));
+    await checkAdminSession(token);
   }
   if (!res.ok) {
     const err: any = new Error(data?.error?.message || data?.error || `HTTP ${res.status}`);
