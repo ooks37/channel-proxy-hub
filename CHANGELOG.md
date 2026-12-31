@@ -7,6 +7,17 @@ All notable releases of **Channel Proxy Hub** follow [Semantic Versioning](https
 
 ---
 
+## [v1.27.2] — 2026-12-31
+
+### 三级协议升级分层门禁（Tier 1 / Tier 2 / Tier 3）与独立只读 AI 复审
+
+- **确定性三级分层分类器（`disguise-ai-analyzer.js`）**：
+  - 新增 `classifyProtocolUpgrade`，始终基于原始变更证据重算分级（不轻信模型自报级别）：**Tier 1（声明式配置升级）**、**Tier 2（轻量端点迁移：严格要求 1:1 匹配且非鉴权/非签名同源字面路径重写）**、**Tier 3（协议内核 `Protocol` / 加密签名 `Crypto` / 鉴权 `Auth` / `Schema` / 高风险或未覆盖端点变更）**。
+  - `parseUpgradeReport` 扩展支持 `Protocol`、`Crypto`、`Auth` 变更字段，且严禁在提示词与输出中暴露密钥或签名实现。
+- **Tier 2 强制实网验证与 Tier 3 独立 AI 复审静默留版（`disguise-watch-manager.js`、`cph-pro-views.js`）**：
+  - Tier 2 端点迁移强制经由 AI 升级与实网金丝雀在线验收（未通过立即整包回滚，禁止绕过走纯版本号部署或降级）。
+  - Tier 3 变更自动触发独立只读二次复审（`reviewTier3`：`incompatible` / `disputed` / `insufficient`），复审拦截后以 `ai_review_hold` 静默保留当前可用版本、禁止绕过部署/推送（仅在复审服务暂不可用 `unavailable` 时自动退避重试），不制造无意义告警刷屏；前端卡片清晰展示分级标签与复审摘要。
+
 ## [v1.27.1] — 2026-12-31
 
 ### 零误报静默巡检与永久失效账号自动隔离

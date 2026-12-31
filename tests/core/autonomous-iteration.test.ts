@@ -159,6 +159,37 @@ describe('Autonomous self-iterating upgrade engine', () => {
     expect(report.diff.requiresManualReview).toBe(false);
   });
 
+  it.each(['incompatible', 'disputed', 'insufficient', 'unavailable'])('automatically reviews Tier 3 (%s) without a human ticket or release', async verdict => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tier3-review-'));
+    tmpDirs.push(dir);
+    const sample = path.join(dir, 'client.js');
+    fs.writeFileSync(sample, 'const h = { "X-Qoder-Ver": "1.2.7" };');
+    const invokeAi = vi.fn().mockResolvedValueOnce({ ok: true, content: JSON.stringify({
+      summary: '鉴权变化', changed: true, breakingRisk: 'low',
+      changes: [{ field: 'Auth', before: 'old', after: 'new', reason: 'change' }],
+      recommendedOverride: { version: '1.2.7', userAgent: '', headers: {} },
+    }) }).mockResolvedValue({ ok: true, modelUsed: 'reviewer', content: verdict === 'unavailable' ? 'bad json' :
+      JSON.stringify({ verdict, summary: '复审结论', recommendedOverride: { version: '9.9.9' } }) });
+    const db = createDatabase(':memory:');
+    try {
+      const onBreakingChangeDetected = vi.fn(), onDeployUpdate = vi.fn();
+      const mgr = new DisguiseWatchManager({ db, onBreakingChangeDetected, onDeployUpdate,
+        aiAnalyzer: () => analyzeAndPlanDisguiseUpgrade({ key: 'qoder', from: '1.2.6', to: '1.2.7', artifactFile: sample, invokeAi }),
+      });
+      const item: any = { key: 'qoder', from: '1.2.6', to: '1.2.7' };
+      await mgr._executeAutonomousItem(item, { aiAnalyzeEnabled: true, manualOverride: true });
+      expect(invokeAi).toHaveBeenCalledTimes(verdict === 'unavailable' ? 3 : 2);
+      expect(invokeAi.mock.calls[1][0].messages[1].content).toContain('newArtifactExtraction');
+      expect(item.analysis.aiReview.verdict).toBe(verdict);
+      expect(item.analysis.diff.recommendedOverride.version).toBe(item.to);
+      expect(item.analysis.diff.requiresManualReview).toBe(false);
+      expect(item.deploy.status).toBe('ai_review_hold');
+      expect(Boolean(item.iteration.nextRetryAt)).toBe(verdict === 'unavailable');
+      expect(onBreakingChangeDetected).not.toHaveBeenCalled();
+      expect(onDeployUpdate).not.toHaveBeenCalled();
+    } finally { db.close(); }
+  });
+
   it('supersedes stale pending versions for the same client while keeping earliest detectedAt', () => {
     const db = createDatabase(':memory:');
     try {

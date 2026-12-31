@@ -13191,7 +13191,7 @@ test("86. v1.10.2: Disguise Watch panel redesign — receiver role is connect-on
     // Publisher-only blocks are gated on isPublisher
     assert.ok(proJs.includes("isPublisher.value\n              ? h('div', { style: { display: 'flex', 'flex-direction': 'column', gap: '12px' } }"), "publisher sections must be gated by isPublisher");
     assert.ok(proJs.includes("isPublisher.value && (!c.pending.deploy || c.pending.deploy.status !== 'deployed')"), "deploy+push button must be gated by isPublisher");
-    assert.ok(proJs.includes("isPublisher.value\n                            ? h('button', { type: 'button', class: 'btn sm', disabled: !!actionBusy.value || !!c.pending.review || c.active !== c.pending.to, onClick: () => runUpdateAction('push'"), "push-only button must require publisher role, no open review and the active version");
+    assert.ok(proJs.includes("isPublisher.value\n                            ? h('button', { type: 'button', class: 'btn sm', disabled: !!actionBusy.value || !!c.pending.review || !!c.pending.analysis?.aiReview || c.active !== c.pending.to, onClick: () => runUpdateAction('push'"), "push-only button must require publisher role, no open review or AI hold and the active version");
     // Receiver block is gated on isReceiver and contains connect-only flow + collapsed advanced settings
     assert.ok(proJs.includes("isReceiver.value\n              ? h('div', { style: { border: '1px solid var(--border)', 'border-radius': '8px', padding: '10px', display: 'flex', 'flex-direction': 'column', gap: '10px' } }"), "receiver block must be gated by isReceiver");
     for (const marker of ["对接上游协议源", "高级设置", "收起高级设置", "开启接收", "开启发送端", "接收端（对接上游，接收更新）", "发送端（对外签发 Key / 主动推下游）"]) {

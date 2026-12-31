@@ -1,9 +1,9 @@
-import { AddRoute } from './cph-add-route.js?v=1.27.1';
-import { healthPanel } from './cph-update-health.js?v=1.27.1';
-import { createVisibility } from './cph-visibility.js?v=1.27.1';
+import { AddRoute } from './cph-add-route.js?v=1.27.2';
+import { healthPanel } from './cph-update-health.js?v=1.27.2';
+import { createVisibility } from './cph-visibility.js?v=1.27.2';
 /* Auto-compiled via @vue/compiler-sfc 3.5.46 */
-import { create_CreditTokenRatioTab } from './cph-ratio-calc.js?v=1.27.1';
-export { create_GlobalRouterView } from './cph-router-pro.js?v=1.27.1';
+import { create_CreditTokenRatioTab } from './cph-ratio-calc.js?v=1.27.2';
+export { create_GlobalRouterView } from './cph-router-pro.js?v=1.27.2';
 // ── Shared UX helpers (single source for version / units / danger confirms / skeleton / pager) ──
 function checkinOutcome(res) {
   return `本次成功 ${res.totalSucceeded || 0} · 今日已完成 ${res.skippedAlreadyDone || 0} · 无活动或不适用 ${res.totalSkipped || 0} · 暂缓 ${res.totalDeferred || 0} · 失败 ${res.totalFailed || 0}`;
@@ -12424,6 +12424,7 @@ export function create_SettingsDisguiseWatchPanel() {
           else if (deployed && pending.push?.status === 'error') { stateLabel = '已生效，推送失败'; tone = 'amber'; }
           else if (deployed) { stateLabel = '已生效'; tone = 'green'; }
           else if (pending?.deploy?.status === 'error') { stateLabel = '部署失败'; tone = 'red'; }
+          else if (pending?.analysis?.aiReview) { stateLabel = 'AI 复审 · 保留当前版'; tone = 'slate'; }
           else if (pending?.deploy?.status === 'blocked_manual_review') { stateLabel = '需人工复核'; tone = 'amber'; }
           else if (pending) { stateLabel = pending.deploy?.status === 'unverified' ? '未验证' : '待同步'; tone = 'amber'; }
           else if (live?.dismissed && live.updated) { stateLabel = '已忽略'; tone = 'slate'; }
@@ -12449,7 +12450,7 @@ export function create_SettingsDisguiseWatchPanel() {
         return clientRows.value.filter(c => (!q || [c.label, c.key, c.active, c.baked, c.live?.version].join(' ').toLowerCase().includes(q)) &&
           (filter.value === 'all' || (filter.value === 'pending' ? c.pending : c.stateLabel === filter.value)));
       });
-      const eventLabels = { 'traffic-verified': '正式流量验收通过', rollback_failed: '回滚未确认', verification_pending: '等待验收', push_failed: '下游未确认', 'analysis-unverified': '分析未通过', 'update-blocked-manual': '待人工审核', 'update-action-failed': '操作未完成', 'update-ai-upgraded': 'AI 分析后部署', 'update-analyzed': '分析完成', 'update-detected': '发现更新', 'update-resolved': '已同步', 'update-superseded': '新版取代旧待审', 'update-dismissed': '已忽略', 'update-deployed': '已部署', 'update-pushed': '已推送', 'canary-rollback-retry': '金丝雀回滚降级重试', 'rollback-recovery-queued': '流量回滚后待审核', 'version-quarantined': '异常版本已隔离', 'check-error': '巡检失败' };
+      const eventLabels = { 'ai-review-hold': 'AI 复审后保留当前版', 'traffic-verified': '正式流量验收通过', rollback_failed: '回滚未确认', verification_pending: '等待验收', push_failed: '下游未确认', 'analysis-unverified': '分析未通过', 'update-blocked-manual': '待人工审核', 'update-action-failed': '操作未完成', 'update-ai-upgraded': 'AI 分析后部署', 'update-analyzed': '分析完成', 'update-detected': '发现更新', 'update-resolved': '已同步', 'update-superseded': '新版取代旧待审', 'update-dismissed': '已忽略', 'update-deployed': '已部署', 'update-pushed': '已推送', 'canary-rollback-retry': '金丝雀回滚降级重试', 'rollback-recovery-queued': '流量回滚后待审核', 'version-quarantined': '异常版本已隔离', 'check-error': '巡检失败' };
       const strategyLabels = { 'full-ai-override': 'AI 完整适配', 'version-only-safe': '纯版本安全降级', 'version-only-canary': '纯版本金丝雀验证' };
       const canaryLabels = { passed: '实网金丝雀通过', offline_verified: '离线配置校验通过', inconclusive: '探活待实时观察', failed: '金丝雀未通过' };
       const auditSummary = computed(() => status.value?.state?.lastAuditSummary || null);
@@ -12799,8 +12800,10 @@ export function create_SettingsDisguiseWatchPanel() {
                       ? h('div', { style: { 'font-size': '11px', 'margin-top': '5px', padding: '6px 8px', background: 'rgba(59,130,246,0.08)', 'border-radius': '6px', color: 'var(--text)' } }, [
                           h('div', { style: { 'font-weight': '600', 'margin-bottom': '2px' } },
                             `${c.pending.analysis.aiUsed ? 'AI 报告' : '未验证，非有效 AI 报告'}（风险: ${c.pending.analysis.diff.breakingRisk || 'low'}${c.pending.analysis.modelUsed ? ' · ' + c.pending.analysis.modelUsed : ''}）`),
+                          c.pending.analysis.diff.tier ? h('div', {}, `Tier ${c.pending.analysis.diff.tier} · ${c.pending.analysis.diff.tierLabel}`) : null,
                           h('div', { class: 'muted' }, c.pending.analysis.diff.summary || ''),
                           h('div', { class: 'muted' }, `扫描 ${c.pending.analysis.extracted?.scannedFiles ?? '—'} 个文件 · 分析耗时 ${c.pending.analysis.durationMs ?? '—'} ms`),
+                          c.pending.analysis.aiReview ? h('div', { class: 'muted' }, `AI 复审 · ${c.pending.analysis.aiReview.modelUsed || '未获得有效结果'}：${c.pending.analysis.aiReview.summary}`) : null,
                           ...(c.pending.analysis.reviewTasks || []).map(task => h('div', { class: 'muted' }, task)),
                         ])
                       : null,
@@ -12821,14 +12824,14 @@ export function create_SettingsDisguiseWatchPanel() {
                                 actionBusy.value === `retry:${c.key}` ? '迭代中...' : '立即重试迭代'),
                           c.pending.deploy && c.pending.deploy.status === 'deployed'
                             ? null
-                            : h('button', { type: 'button', class: 'btn sm', disabled: !!actionBusy.value || !!c.pending.review || c.pending.superseded, onClick: () => runUpdateAction('deploy', c.key, c.pending.to) },
+                            : h('button', { type: 'button', class: 'btn sm', disabled: !!actionBusy.value || !!c.pending.review || !!c.pending.analysis?.aiReview || c.pending.superseded, onClick: () => runUpdateAction('deploy', c.key, c.pending.to) },
                                 actionBusy.value === `deploy:${c.key}` ? '部署中...' : '仅热部署版本'),
                           isPublisher.value && (!c.pending.deploy || c.pending.deploy.status !== 'deployed')
-                            ? h('button', { type: 'button', class: 'btn sm', disabled: !!actionBusy.value || !!c.pending.review || c.pending.superseded, onClick: () => runUpdateAction('deploy', c.key, c.pending.to, { pushAfterDeploy: true }) },
+                            ? h('button', { type: 'button', class: 'btn sm', disabled: !!actionBusy.value || !!c.pending.review || !!c.pending.analysis?.aiReview || c.pending.superseded, onClick: () => runUpdateAction('deploy', c.key, c.pending.to, { pushAfterDeploy: true }) },
                                 actionBusy.value === `deploy:${c.key}` ? '部署中...' : '部署并推送下游')
                             : null,
                           isPublisher.value
-                            ? h('button', { type: 'button', class: 'btn sm', disabled: !!actionBusy.value || !!c.pending.review || c.active !== c.pending.to, onClick: () => runUpdateAction('push', c.key, c.pending.to) },
+                            ? h('button', { type: 'button', class: 'btn sm', disabled: !!actionBusy.value || !!c.pending.review || !!c.pending.analysis?.aiReview || c.active !== c.pending.to, onClick: () => runUpdateAction('push', c.key, c.pending.to) },
                                 actionBusy.value === `push:${c.key}` ? '推送中...' : '仅推送下游')
                             : null,
                           h('button', { type: 'button', class: 'btn sm', disabled: !!actionBusy.value, onClick: () => runUpdateAction('dismiss', c.key, c.pending.to) }, '忽略'),

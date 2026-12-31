@@ -9,7 +9,7 @@ import { ProtocolWatchManager, classifyActivityFailure, classifyFailure } from '
 import { ChannelScheduler } from '../../src/core/scheduler/channel-scheduler.js';
 import { ProtocolSyncManager, applyRuntimeProtocolOverrides, getDynamicRuntimeVersion } from '../../src/core/disguise/protocol-sync-manager.js';
 import { verifyDeployedClient } from '../../src/core/disguise/canary-verifier.js';
-import { extractArtifactSignals } from '../../src/core/disguise/disguise-ai-analyzer.js';
+import { classifyProtocolUpgrade, extractArtifactSignals, parseUpgradeReport } from '../../src/core/disguise/disguise-ai-analyzer.js';
 import { probeVersion, resetDynamicClientVersions, setDynamicClientVersion } from '../../src/core/disguise/version-sync.js';
 
 const tmpDirs: string[] = [];
@@ -50,7 +50,28 @@ describe('v1.27.0 protocol hot-patch, extractor accuracy, multi-account canary &
     expect(sig.endpoints.some((e) => e.includes('/docs/'))).toBe(false);
   });
 
-  it('allows canary-verified same-origin pathRewrites on non-high Endpoint changes and rolls back atomically on canary failure', async () => {
+  const migration = {
+    breakingRisk: 'medium', changes: [{ field: 'Endpoint', before: '/v1/chat', after: '/v2/chat', reason: 'move' }],
+    recommendedOverride: { version: '1.2.9', headers: {}, userAgent: '', pathRewrites: [{ from: '/v1/chat', to: '/v2/chat' }] },
+  };
+  it('distinguishes declarative updates from exact path migrations and rejects incomplete evidence', () => {
+    expect(classifyProtocolUpgrade({ breakingRisk: 'low', changes: [{ field: 'Version' }] }).tier).toBe(1);
+    expect(classifyProtocolUpgrade(migration).tier).toBe(2);
+    for (const changes of [[], [...migration.changes, { field: 'Endpoint' }], [{ ...migration.changes[0], after: '/v3/chat' }]]) {
+      expect(classifyProtocolUpgrade({ ...migration, changes }).tier).toBe(3);
+    }
+    expect(classifyProtocolUpgrade({ ...migration, breakingRisk: 'high' }).tier).toBe(3);
+    expect(classifyProtocolUpgrade({ ...migration, changes: [{ ...migration.changes[0], after: '/oauth/token' }],
+      recommendedOverride: { pathRewrites: [{ from: '/v1/chat', to: '/oauth/token' }] } }).tier).toBe(3);
+  });
+
+  it.each(['Protocol', 'Crypto', 'Auth', 'Schema'])('keeps %s changes manual even alongside a valid migration', field => {
+    const report = parseUpgradeReport(JSON.stringify({ ...migration, summary: 'change', changed: true,
+      changes: [...migration.changes, { field, before: 'a', after: 'b', reason: 'changed', impact: 'breaking' }] }), '1.2.9');
+    expect(classifyProtocolUpgrade(report).tier).toBe(3);
+  });
+
+  it.each(['failed', 'inconclusive'])('rolls back %s path migrations without version-only fallback', async status => {
     const db = createDatabase(':memory:');
     try {
       const ps = new ProtocolSyncManager({ db });
@@ -74,7 +95,7 @@ describe('v1.27.0 protocol hot-patch, extractor accuracy, multi-account canary &
         onVerifyDeploy: async (_key, _version, meta) => {
           phase++;
           if (phase === 1 && meta.appliedAiOverrides) {
-            return { status: 'failed', summary: 'HTTP 404 /v2/chat rejected', channels: [] };
+            return { status, summary: 'not verified', channels: [] };
           }
           return { status: 'passed', summary: 'canary ok', channels: [] };
         },
@@ -109,15 +130,22 @@ describe('v1.27.0 protocol hot-patch, extractor accuracy, multi-account canary &
       st.pendingUpdates = [{ key: 'qoder', from: '1.2.6', to: '1.2.9', detectedAt: new Date().toISOString() }];
       mgr._saveState(st);
 
-      mgr._scheduleBackgroundAutoDeploy('qoder', '1.2.9', { downloadEnabled: false, aiAnalyzeEnabled: true, autoPush: false });
-      await Promise.all(mgr._bgAutoDeployPromises.values());
+      if (status === 'inconclusive') {
+        st.pendingUpdates[0].download = { status: 'skipped' };
+        mgr._saveState(st);
+        await mgr.performUpdateAction({ action: 'ai-upgrade', key: 'qoder', pushAfterDeploy: true });
+      } else {
+        mgr._scheduleBackgroundAutoDeploy('qoder', '1.2.9', { downloadEnabled: false, aiAnalyzeEnabled: true, autoPush: false });
+        await Promise.all(mgr._bgAutoDeployPromises.values());
+      }
+      expect(phase).toBe(1);
 
       // Canary failed bad pathRewrite -> rolled back completely (pathRewrites + runtimeVersions cleared!)
       expect(getDynamicRuntimeVersion('qoder', 'cli', '')).toBe('');
       const probe = { url: 'https://gateway.qoder.com.cn/v1/chat/completions', headers: {} };
       applyRuntimeProtocolOverrides('qoder-cn', probe);
       expect(probe.url).toBe('https://gateway.qoder.com.cn/v1/chat/completions');
-      expect(mgr.getStatus().state.pendingUpdates[0].deploy.status).toBe('rolled_back_retrying');
+      expect(mgr.getStatus().state.pendingUpdates[0].deploy).toMatchObject({ status: 'blocked_manual_review', rolledBack: true });
     } finally {
       db.close();
     }
