@@ -154,7 +154,15 @@ export class UpgradeExperienceStore {
             category: String(category || 'unknown'),
             reason: cleanText(reason, 240),
             strategy: String(strategy || 'full-ai-override'),
-            hadOverrides: Boolean(overrideSummary && (overrideSummary.userAgent || (overrideSummary.headerKeys || []).length > 0)),
+            hadOverrides: Boolean(overrideSummary && (
+                overrideSummary.userAgent
+                || (overrideSummary.headerKeys || []).length > 0
+                || (overrideSummary.removeHeaders || []).length > 0
+                || (overrideSummary.runtimeKeys || []).length > 0
+                || Number(overrideSummary.pathRewritesCount || 0) > 0
+                || (overrideSummary.queryParamKeys || []).length > 0
+                || (overrideSummary.bodyDefaultKeys || []).length > 0
+            )),
             attempt: Math.max(1, Number(attempt) || 1),
         };
         c.failures.unshift(rec);
@@ -170,7 +178,15 @@ export class UpgradeExperienceStore {
         const state = this._read();
         const c = this._ensureClient(state, key);
         const at = new Date().toISOString();
-        const hadOverrides = Boolean(overrideSummary && (overrideSummary.userAgent || (overrideSummary.headerKeys || []).length > 0));
+        const hadOverrides = Boolean(overrideSummary && (
+            overrideSummary.userAgent
+            || (overrideSummary.headerKeys || []).length > 0
+            || (overrideSummary.removeHeaders || []).length > 0
+            || (overrideSummary.runtimeKeys || []).length > 0
+            || Number(overrideSummary.pathRewritesCount || 0) > 0
+            || (overrideSummary.queryParamKeys || []).length > 0
+            || (overrideSummary.bodyDefaultKeys || []).length > 0
+        ));
         const rec = {
             at,
             from: String(from || ''),

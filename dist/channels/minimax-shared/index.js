@@ -7,6 +7,11 @@ import crypto from 'node:crypto';
 import { openAiChatToAnthropicBody, sanitizeThirdPartyAnthropicBody } from '../../core/protocol/canonical.js';
 import { parseUpstreamQuotaCooldownMs } from '../../core/router/quota-cooldown.js';
 import { isContextLengthError } from '../../core/router/context-window.js';
+import { getDynamicRuntimeVersion } from '../../core/disguise/protocol-sync-manager.js';
+
+export function getMiniMaxVersionCode(region = 'cn') {
+    return getDynamicRuntimeVersion(region === 'intl' ? 'minimaxCodeIntl' : 'minimaxCodeCn', 'version_code', '22201');
+}
 
 export const MINIMAX_CLIENT_ID = 'mcode-public';
 export const MINIMAX_SCOPE = 'agent.default';
@@ -76,7 +81,7 @@ export function signMiniMaxAccountRequest(site, apiPath, { accessToken, userId =
         device_platform: 'mcode',
         biz_id: '3',
         app_id: '3001',
-        version_code: '22201',
+        version_code: getMiniMaxVersionCode(site.region),
         ...query,
         unix: String(now),
         timezone_offset: String(tz),
@@ -478,7 +483,7 @@ export function createMiniMaxCodeChannel(transport, edition = 'cn') {
 
             if (activityId === 'checkin') {
                 const ident = await resolveRealUserId(account);
-                const query = { app_id: '3001', version_code: '22201' };
+                const query = { app_id: '3001', version_code: getMiniMaxVersionCode(site.region) };
                 const stRes = await callSignedAccount(account, '/minimax-cloud/api/v1/signin/status', { query });
                 const stCode = String(stRes.data?.base_resp?.status_code ?? stRes.data?.statusInfo?.code ?? '0');
                 if (stCode === '1406011050' || stCode === '1406010471') {

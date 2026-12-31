@@ -18,7 +18,7 @@ export const FACTORY_API_EU = 'https://api.eu.factory.ai';
 export const FACTORY_WORKOS_BASE = 'https://api.workos.com/user_management';
 export const FACTORY_WORKOS_CLIENT_ID = 'client_01HNM792M5G5G1A2THWPXKFMXB';
 export const FACTORY_DEVICE_GRANT = 'urn:ietf:params:oauth:grant-type:device_code';
-export const FACTORY_DEFAULT_VERSION = '1.39.0';
+export const FACTORY_DEFAULT_VERSION = '1.42.0';
 
 export function getFactoryVersion() {
     return getDynamicClientVersion('factory', FACTORY_DEFAULT_VERSION);

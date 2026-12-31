@@ -11947,7 +11947,7 @@ test("80. v1.7.0: Built-in Optional Client Disguise Watch — config/audit/check
     const audit = runDisguiseAudit({ hubDir: hubRoot, snapshot: getClientVersionSnapshot(), previousVersions: {} });
     assert.equal(audit.summary.fail, 0, "baseline disguise audit must have 0 FAIL");
     assert.equal(audit.summary.warn, 0, "baseline disguise audit must have 0 WARN");
-    assert.equal(audit.versionRows.length, 24);
+    assert.equal(audit.versionRows.length, 28);
     assert.equal(readHubDefaults(hubRoot).raccoon, CLIENT_VERSION_DEFAULTS.raccoon.version);
 
     // 2. DisguiseWatchManager unit: config validation, runCheck with mock fetcher, pending dedupe & webhook
@@ -11969,13 +11969,17 @@ test("80. v1.7.0: Built-in Optional Client Disguise Watch — config/audit/check
         assert.equal(defCfg.autoPush, true, "autoPush must default on");
 
         resetDynamicClientVersions();
-        const mockFetcher = async (url) => {
+        const mockFetcher = async (url, init) => {
             if (url.includes("xiaohuanxiong.com")) return { ok: false, status: 307, headers: { get: () => "https://cdn.example/RaccoonWork-1.3.7-win.exe" } };
             if (url.includes("workbuddy.cn")) return { ok: true, json: async () => ({ version: "5.13.2" }) };
             if (url.includes("workbuddy.ai")) return { ok: true, json: async () => ({ version: "5.13.4" }) };
             if (url.includes("autoglm.aminer.cn")) return { ok: true, text: async () => "version: 2.9.0\n" };
             if (url.includes("autoglm-public-oss.z.ai")) return { ok: true, text: async () => "version: 2.9.1\n" };
-            if (url.includes("marketplace.visualstudio.com")) return { ok: true, json: async () => ({ results: [{ extensions: [{ versions: [{ version: "26.11.400" }] }] }] }) };
+            if (url.includes("marketplace.visualstudio.com")) {
+                const bodyStr = String(init?.body || "");
+                const v = bodyStr.includes("GitHub.copilot-chat") ? "0.48.1" : bodyStr.includes("saoudrizwan.claude-dev") ? "4.1.30" : "26.11.400";
+                return { ok: true, json: async () => ({ results: [{ extensions: [{ versions: [{ version: v }] }] }] }) };
+            }
             if (url.includes("pypi.org/pypi/modelscope")) return { ok: true, json: async () => ({ info: { version: "1.40.3" } }) };
             if (url.includes("pypi.org/pypi/kimi-cli")) return { ok: true, json: async () => ({ info: { version: "1.52.0" } }) };
             if (url.includes("qodercli")) return { ok: true, json: async () => ({ version: "1.2.6" }) };
@@ -11992,6 +11996,8 @@ test("80. v1.7.0: Built-in Optional Client Disguise Watch — config/audit/check
             if (url.includes("loomyad.xunfei.cn")) return { ok: true, json: async () => ({ data: { version: "2.0.2" } }) };
             if (url.includes("/openai/latest")) return { ok: true, json: async () => ({ version: "7.82.1" }) };
             if (url.includes("@ai-sdk/provider-utils/latest")) return { ok: true, json: async () => ({ version: "5.0.99" }) };
+            if (url.includes("/droid/latest")) return { ok: true, json: async () => ({ version: "1.42.0" }) };
+            if (url.includes("opencode-opendesign-auth/latest")) return { ok: true, json: async () => ({ version: "0.1.4" }) };
             throw new Error("unexpected url " + url);
         };
 
@@ -12087,7 +12093,7 @@ test("80. v1.7.0: Built-in Optional Client Disguise Watch — config/audit/check
         assert.equal(sJson.ok, true);
         assert.equal(sJson.config.enabled, true);
         assert.ok(sJson.bakedDefaults && sJson.bakedDefaults.raccoon);
-        assert.ok(sJson.snapshot && sJson.snapshot.clients && Object.keys(sJson.snapshot.clients).length === 24);
+        assert.ok(sJson.snapshot && sJson.snapshot.clients && Object.keys(sJson.snapshot.clients).length === 28);
 
         const badCfg = await app.inject({ method: "PATCH", url: "/api/system/disguise-watch/config", payload: { intervalMin: 7 } });
         assert.equal(badCfg.statusCode, 400);
@@ -12101,7 +12107,7 @@ test("80. v1.7.0: Built-in Optional Client Disguise Watch — config/audit/check
         assert.equal(auditRes.statusCode, 200);
         assert.equal(auditRes.json().ok, true);
         assert.equal(auditRes.json().audit.summary.fail, 0);
-        assert.equal(auditRes.json().audit.versionRows.length, 24);
+        assert.equal(auditRes.json().audit.versionRows.length, 28);
 
         // In NODE_ENV=test without mock fetcher, refreshAllClientVersions returns skipped:test_env
         const checkRes = await app.inject({ method: "POST", url: "/api/system/disguise-watch/check", payload: {} });
@@ -12967,13 +12973,17 @@ test("85. v1.10.1: Disguise Watch & Protocol Sync Deep Audit Fixes — detect-on
     const mgr = new DisguiseWatchManager({ db, rootDir: hubRoot, downloadsRoot: tmpDir, notifier: { notify: async (a, o) => { alerts.push({ a, o }); return { sent: true }; } } });
     try {
         mgr.saveConfig({ enabled: false, downloadEnabled: false, auditEnabled: false });
-        const fullFetcher = (raccoonVer = "1.3.7") => async (url) => {
+        const fullFetcher = (raccoonVer = "1.3.7") => async (url, init) => {
             if (url.includes("xiaohuanxiong.com")) return { ok: false, status: 307, headers: { get: () => `https://cdn.example/Raccoon-${raccoonVer}-x64.exe` } };
             if (url.includes("workbuddy.cn")) return { ok: true, json: async () => ({ version: "5.13.2" }) };
             if (url.includes("workbuddy.ai")) return { ok: true, json: async () => ({ version: "5.13.4" }) };
             if (url.includes("autoglm.aminer.cn")) return { ok: true, text: async () => "version: 2.9.0\n" };
             if (url.includes("autoglm-public-oss.z.ai")) return { ok: true, text: async () => "version: 2.9.1\n" };
-            if (url.includes("marketplace.visualstudio.com")) return { ok: true, json: async () => ({ results: [{ extensions: [{ versions: [{ version: "26.11.400" }] }] }] }) };
+            if (url.includes("marketplace.visualstudio.com")) {
+                const bodyStr = String(init?.body || "");
+                const v = bodyStr.includes("GitHub.copilot-chat") ? "0.48.1" : bodyStr.includes("saoudrizwan.claude-dev") ? "4.1.30" : "26.11.400";
+                return { ok: true, json: async () => ({ results: [{ extensions: [{ versions: [{ version: v }] }] }] }) };
+            }
             if (url.includes("pypi.org/pypi/modelscope")) return { ok: true, json: async () => ({ info: { version: "1.40.3" } }) };
             if (url.includes("pypi.org/pypi/kimi-cli")) return { ok: true, json: async () => ({ info: { version: "1.52.0" } }) };
             if (url.includes("qodercli")) return { ok: true, json: async () => ({ version: "1.2.6" }) };
@@ -12990,6 +13000,8 @@ test("85. v1.10.1: Disguise Watch & Protocol Sync Deep Audit Fixes — detect-on
             if (url.includes("loomyad.xunfei.cn")) return { ok: true, json: async () => ({ data: { version: "2.0.2" } }) };
             if (url.includes("/openai/latest")) return { ok: true, json: async () => ({ version: "7.82.1" }) };
             if (url.includes("@ai-sdk/provider-utils/latest")) return { ok: true, json: async () => ({ version: "5.0.99" }) };
+            if (url.includes("/droid/latest")) return { ok: true, json: async () => ({ version: "1.42.0" }) };
+            if (url.includes("opencode-opendesign-auth/latest")) return { ok: true, json: async () => ({ version: "0.1.4" }) };
             throw new Error("unexpected " + url);
         };
         const r1 = await mgr.runCheck({ trigger: "manual", fetcher: fullFetcher("1.3.7") });
@@ -14103,7 +14115,7 @@ test("90. v1.11.2: Deep-audit fixes — gateway pre-chat refresh single-flight, 
     // 4. Antigravity probe skip (no permanent failure) + codex/gemini registry probes
     {
         resetDynamicClientVersions();
-        const probeFetcher = async (url) => {
+        const probeFetcher = async (url, init) => {
             if (url.includes("@openai/codex/latest")) return { ok: true, json: async () => ({ version: "0.181.0" }) };
             if (url.includes("@google/gemini-cli/latest")) return { ok: true, json: async () => ({ version: "0.74.1" }) };
             if (url.includes("xiaohuanxiong.com")) return { ok: false, status: 307, headers: { get: () => "https://cdn.example/RaccoonWork-1.3.6-win.exe" } };
@@ -14111,7 +14123,11 @@ test("90. v1.11.2: Deep-audit fixes — gateway pre-chat refresh single-flight, 
             if (url.includes("workbuddy.ai")) return { ok: true, json: async () => ({ version: "5.13.4" }) };
             if (url.includes("autoglm.aminer.cn")) return { ok: true, text: async () => "version: 2.9.0\n" };
             if (url.includes("autoglm-public-oss.z.ai")) return { ok: true, text: async () => "version: 2.9.1\n" };
-            if (url.includes("marketplace.visualstudio.com")) return { ok: true, json: async () => ({ results: [{ extensions: [{ versions: [{ version: "26.11.400" }] }] }] }) };
+            if (url.includes("marketplace.visualstudio.com")) {
+                const bodyStr = String(init?.body || "");
+                const v = bodyStr.includes("GitHub.copilot-chat") ? "0.48.1" : bodyStr.includes("saoudrizwan.claude-dev") ? "4.1.30" : "26.11.400";
+                return { ok: true, json: async () => ({ results: [{ extensions: [{ versions: [{ version: v }] }] }] }) };
+            }
             if (url.includes("pypi.org/pypi/modelscope")) return { ok: true, json: async () => ({ info: { version: "1.40.3" } }) };
             if (url.includes("pypi.org/pypi/kimi-cli")) return { ok: true, json: async () => ({ info: { version: "1.52.0" } }) };
             if (url.includes("qodercli")) return { ok: true, json: async () => ({ version: "1.2.6" }) };
@@ -14126,6 +14142,8 @@ test("90. v1.11.2: Deep-audit fixes — gateway pre-chat refresh single-flight, 
             if (url.includes("loomyad.xunfei.cn")) return { ok: true, json: async () => ({ data: { version: "2.0.2" } }) };
             if (url.includes("/openai/latest")) return { ok: true, json: async () => ({ version: "7.82.1" }) };
             if (url.includes("@ai-sdk/provider-utils/latest")) return { ok: true, json: async () => ({ version: "5.0.99" }) };
+            if (url.includes("/droid/latest")) return { ok: true, json: async () => ({ version: "1.42.0" }) };
+            if (url.includes("opencode-opendesign-auth/latest")) return { ok: true, json: async () => ({ version: "0.1.4" }) };
             throw new Error("unexpected url " + url);
         };
         assert.equal(isProbeSupportedClient("antigravity"), false);
@@ -15557,11 +15575,11 @@ test("103. Comprehensive Disguise Upgrade — 24-client probes, dynamic Kiro/Tra
     const { createAutoClawChannel } = await import("../dist/channels/autoclaw-shared/core.js");
     const { createDatabase } = await import("../dist/db/index.js");
 
-    // 1. Full 24-client audit baseline is 0 FAIL / 0 WARN
+    // 1. Full 28-client audit baseline is 0 FAIL / 0 WARN
     resetDynamicClientVersions();
     const hubRoot = pathMod.resolve(pathMod.dirname(new URL(import.meta.url).pathname), "..");
     const audit = runDisguiseAudit({ hubDir: hubRoot, snapshot: getClientVersionSnapshot(), previousVersions: {} });
-    assert.equal(audit.versionRows.length, 24);
+    assert.equal(audit.versionRows.length, 28);
     assert.equal(audit.summary.fail, 0, JSON.stringify(audit.findings));
     assert.equal(audit.summary.warn, 0, JSON.stringify(audit.findings));
 
@@ -16847,4 +16865,89 @@ test("111. Check-in & Activity Full-Day Fault Tolerance — Chinese Timeout/5xx 
 
     const actJs = fsMod.readFileSync(new URL("../dist/web/assets/cph-activities-v2.js", import.meta.url), "utf8");
     assert.ok(actJs.includes("全天容错策略"), "cph-activities-v2.js missing full-day fault-tolerance banner");
+});
+
+test("112. Protocol Hot-Patch Engine, 28-Client Probes, Extractor Grammar Filtering, Multi-Account Canary & Incident Self-Healing (v1.27.0)", async () => {
+    const fsMod = await import("node:fs");
+    const { createDatabase } = await import("../dist/db/index.js");
+    const { ProtocolSyncManager, applyRuntimeProtocolOverrides, getDynamicRuntimeVersion } = await import("../dist/core/disguise/protocol-sync-manager.js");
+    const { ProtocolWatchManager, classifyFailure, classifyActivityFailure } = await import("../dist/core/disguise/protocol-watch-manager.js");
+    const { CLIENT_VERSION_DEFAULTS, resetDynamicClientVersions } = await import("../dist/core/disguise/version-sync.js");
+    const { buildAutoClawDesktopUa } = await import("../dist/channels/autoclaw-shared/core.js");
+    const { getWorkBuddyChatUa } = await import("../dist/channels/workbuddy-shared/disguise.js");
+    const { openCodeV1ModelUserAgent } = await import("../dist/channels/opencode/index.js");
+    const { buildCopilotClientHeaders } = await import("../dist/channels/github-copilot/index.js");
+    const { getOpenDesignUa } = await import("../dist/channels/opendesign/index.js");
+
+    assert.equal(Object.keys(CLIENT_VERSION_DEFAULTS).length, 28);
+    assert.ok(CLIENT_VERSION_DEFAULTS.githubCopilot && CLIENT_VERSION_DEFAULTS.cline && CLIENT_VERSION_DEFAULTS.factory && CLIENT_VERSION_DEFAULTS.opendesign);
+
+    // 1. Full runtime protocol hot-patch: runtimeVersions + removeHeaders + pathRewrites + queryParams + bodyDefaults + atomic rollback
+    const db = createDatabase(":memory:");
+    try {
+        resetDynamicClientVersions();
+        const ps = new ProtocolSyncManager({ db });
+        const pw = new ProtocolWatchManager({
+            db,
+            withReleaseTransaction: (k, fn) => ps.withReleaseTransaction(k, fn),
+            getOverridesSnapshot: () => ps.getClientOverridesSnapshot(),
+            onRollbackOverrides: (snap, k) => ps.restoreClientOverridesSnapshot(snap, k),
+        });
+        pw.recordDeploySnapshot("pre-deploy:autoclawCn");
+        ps.upsertClientProtocol({
+            key: "autoclawCn",
+            version: "2.11.0",
+            headers: { "X-Client-Ver": "{{version}}", "X-Electron": "{{runtime.electron}}" },
+            removeHeaders: ["X-Deprecated-Flag", "Authorization"],
+            runtimeVersions: { chrome: "155.0.8000.10", electron: "46.1.0" },
+            pathRewrites: [{ from: "/v1/chat", to: "/v2/chat" }, { from: "https://evil.com/x", to: "/y" }],
+            queryParams: { api_ver: "{{version}}", token: "blocked" },
+            bodyDefaults: { client_ver: "{{version}}", messages: "blocked" },
+        }, { source: "disguise-ai-upgrade" });
+        pw.recordDeploySnapshot("post-deploy:autoclawCn@2.11.0");
+
+        assert.equal(getDynamicRuntimeVersion("autoclawCn", "electron", ""), "46.1.0");
+        assert.ok(buildAutoClawDesktopUa("cn").includes("AutoClaw/2.11.0 Chrome/155.0.8000.10 Electron/46.1.0"));
+
+        const req = {
+            url: "https://autoglm-acceleration-api.zhipuai.cn/v1/chat/completions",
+            headers: { Authorization: "Bearer secret", "X-Deprecated-Flag": "1" },
+            body: { model: "glm-5.3", messages: [{ role: "user", content: "hi" }] },
+        };
+        applyRuntimeProtocolOverrides("autoclaw-cn", req);
+        assert.equal(req.url, "https://autoglm-acceleration-api.zhipuai.cn/v2/chat/completions?api_ver=2.11.0");
+        assert.equal(req.headers["X-Client-Ver"], "2.11.0");
+        assert.equal(req.headers["X-Electron"], "46.1.0");
+        assert.equal(req.headers["X-Deprecated-Flag"], undefined);
+        assert.equal(req.headers.Authorization, "Bearer secret", "forbidden auth header must never be removed");
+        assert.equal(req.body.client_ver, "2.11.0");
+        assert.ok(Array.isArray(req.body.messages), "forbidden messages field must never be overwritten");
+
+        // Atomic rollback reverts runtimeVersions, pathRewrites, headers and version cleanly
+        assert.equal(pw.rollbackCanary("autoclawCn", "2.11.0").rolledBack, true);
+        assert.equal(getDynamicRuntimeVersion("autoclawCn", "electron", "44.7.0"), "44.7.0");
+        assert.ok(buildAutoClawDesktopUa("cn").includes("Electron/44.7.0"));
+
+        // WorkBuddy / OpenCode / Copilot / OpenDesign dynamic runtimes & versions
+        ps.upsertClientProtocol({ key: "workbuddyCn", version: "5.14.0", runtimeVersions: { cli: "2.200.0" } }, { source: "disguise-ai-upgrade" });
+        assert.ok(getWorkBuddyChatUa("cn").includes("WorkBuddy/5.14.0 WorkBuddy/5.14.0 CLI/2.200.0"));
+        ps.upsertClientProtocol({ key: "opencode", version: "2.8.0", runtimeVersions: { bun: "1.5.0" } }, { source: "disguise-ai-upgrade" });
+        assert.ok(openCodeV1ModelUserAgent("openai-chat").includes("opencode/2.8.0") && openCodeV1ModelUserAgent("openai-chat").includes("runtime/bun/1.5.0"));
+        ps.upsertClientProtocol({ key: "githubCopilot", version: "0.49.0", runtimeVersions: { vscode: "1.145.0" } }, { source: "disguise-ai-upgrade" });
+        assert.equal(buildCopilotClientHeaders()["Editor-Version"], "vscode/1.145.0");
+        ps.upsertClientProtocol({ key: "opendesign", version: "0.2.0" }, { source: "disguise-deploy" });
+        assert.equal(getOpenDesignUa(), "opencode-opendesign-auth/0.2.0");
+
+        // 2. Incident classifier fixes
+        assert.equal(classifyFailure(404, '{"type":"error","error":{"type":"not_found_error","message":"model is not found"}}'), "unknown");
+        assert.equal(classifyActivityFailure("旧版签到接口已下线(404)，活动流水查询失败: 登录态已过期 (401)"), "auth_expired");
+    } finally {
+        resetDynamicClientVersions();
+        db.close();
+    }
+
+    const pwJs = fsMod.readFileSync(new URL("../dist/web/assets/cph-protocol-watch.js", import.meta.url), "utf8");
+    const proJs = fsMod.readFileSync(new URL("../dist/web/assets/cph-pro-views.js", import.meta.url), "utf8");
+    assert.ok(pwJs.includes("路径重写"), "cph-protocol-watch.js must surface pathRewrites");
+    assert.ok(proJs.includes("路径重写"), "cph-pro-views.js must surface pathRewrites");
 });

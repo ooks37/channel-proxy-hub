@@ -15,7 +15,7 @@ export const CLINE_WORKOS_CLIENT_ID = 'client_01K3A541FN8TA3EPPHTD2325AR';
 export const CLINE_WORKOS_DEVICE_URL = 'https://api.workos.com/user_management/authorize/device';
 export const CLINE_WORKOS_TOKEN_URL = 'https://api.workos.com/user_management/authenticate';
 export const CLINE_DEVICE_GRANT = 'urn:ietf:params:oauth:grant-type:device_code';
-export const CLINE_DEFAULT_VERSION = '3.15.0';
+export const CLINE_DEFAULT_VERSION = '4.1.30';
 
 export function buildClineClientHeaders(taskId = '') {
     const ver = getDynamicClientVersion('cline', CLINE_DEFAULT_VERSION);

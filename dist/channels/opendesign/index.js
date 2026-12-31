@@ -7,12 +7,18 @@
 import os from 'node:os';
 import { parseUpstreamQuotaCooldownMs } from '../../core/router/quota-cooldown.js';
 import { isContextLengthError } from '../../core/router/context-window.js';
+import { getDynamicClientVersion } from '../../core/disguise/version-sync.js';
 
 export const OPENDESIGN_CONTROL_BASE = 'https://amr-api.open-design.ai';
 export const OPENDESIGN_LINK_BASE = 'https://amr-link.open-design.ai/v1';
 export const OPENDESIGN_MEDIA_BASE = 'https://amr-link.open-design.ai/api/v1/media';
 export const OPENDESIGN_CLI_VERSION = '0.1.4';
-const OPENDESIGN_UA = `opencode-opendesign-auth/${OPENDESIGN_CLI_VERSION}`;
+export function getOpenDesignCliVersion() {
+    return getDynamicClientVersion('opendesign', OPENDESIGN_CLI_VERSION);
+}
+export function getOpenDesignUa() {
+    return `opencode-opendesign-auth/${getOpenDesignCliVersion()}`;
+}
 
 const OPENDESIGN_OUTPUT_CAP = Object.freeze({
     'glm-5.3-flash': 131072,
@@ -94,9 +100,9 @@ export async function initOpenDesignDeviceLogin(doRequest) {
         headers: {
             Accept: 'application/json',
             'Content-Type': 'application/json',
-            'User-Agent': OPENDESIGN_UA,
+            'User-Agent': getOpenDesignUa(),
         },
-        body: { cliVersion: OPENDESIGN_CLI_VERSION, host, profile: 'prod' },
+        body: { cliVersion: getOpenDesignCliVersion(), host, profile: 'prod' },
         timeoutMs: 20_000,
     });
     const d = res.data || {};
@@ -120,7 +126,7 @@ export async function pollOpenDesignDeviceLogin(doRequest, { deviceId, deviceSec
         headers: {
             Accept: 'application/json',
             'Content-Type': 'application/json',
-            'User-Agent': OPENDESIGN_UA,
+            'User-Agent': getOpenDesignUa(),
         },
         body: { deviceSecret: String(deviceSecret || '') },
         timeoutMs: 18_000,
@@ -206,7 +212,7 @@ export function createOpenDesignChannel(transport) {
                 Accept: 'application/json',
                 'Content-Type': 'application/json',
                 Authorization: `Bearer ${key}`,
-                'User-Agent': OPENDESIGN_UA,
+                'User-Agent': getOpenDesignUa(),
                 ...(creds.workspaceId ? { 'X-Workspace-Id': String(creds.workspaceId) } : {}),
             };
             return {
@@ -236,7 +242,7 @@ export function createOpenDesignChannel(transport) {
                 headers: {
                     Accept: 'application/json',
                     Authorization: `Bearer ${key}`,
-                    'User-Agent': OPENDESIGN_UA,
+                    'User-Agent': getOpenDesignUa(),
                     ...(creds.workspaceId ? { 'X-Workspace-Id': String(creds.workspaceId) } : {}),
                 },
                 timeoutMs: 18_000,
@@ -286,7 +292,7 @@ export function createOpenDesignChannel(transport) {
             const headers = {
                 Accept: 'application/json',
                 Authorization: `Bearer ${controlKey}`,
-                'User-Agent': OPENDESIGN_UA,
+                'User-Agent': getOpenDesignUa(),
                 ...(creds.workspaceId ? { 'X-Workspace-Id': String(creds.workspaceId) } : {}),
             };
             let wsId = String(creds.workspaceId || '').trim();

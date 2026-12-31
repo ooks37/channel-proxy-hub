@@ -9,13 +9,16 @@ export const AUTOCLAW_INTL_VERSION = '2.9.1';
 export const AUTOCLAW_CHAT_VERSION = AUTOCLAW_CN_VERSION;
 export const AUTOCLAW_USERAPI_VERSION = AUTOCLAW_CN_VERSION;
 import { getDynamicClientVersion } from '../../core/disguise/version-sync.js';
+import { getDynamicRuntimeVersion } from '../../core/disguise/protocol-sync-manager.js';
 export function getAutoClawVersion(region = 'cn') {
     return getDynamicClientVersion(region === 'intl' ? 'autoclawIntl' : 'autoclawCn', region === 'intl' ? AUTOCLAW_INTL_VERSION : AUTOCLAW_CN_VERSION);
 }
 export function buildAutoClawDesktopUa(region = 'cn') {
-    // Verified directly from official AutoClaw-2.9.0-x64-cn.exe & AutoClaw-2.9.1-x64.exe (AutoClaw2.exe)
-    const runtime = { chrome: '152.0.7977.130', electron: '44.7.0' };
-    return `Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) AutoClaw/${getAutoClawVersion(region)} Chrome/${runtime.chrome} Electron/${runtime.electron} Safari/537.36`;
+    // Verified directly from official AutoClaw-2.9.0-x64-cn.exe & AutoClaw-2.10.0-x64-cn.exe
+    const key = region === 'intl' ? 'autoclawIntl' : 'autoclawCn';
+    const chrome = getDynamicRuntimeVersion(key, 'chrome', '152.0.7977.130');
+    const electron = getDynamicRuntimeVersion(key, 'electron', '44.7.0');
+    return `Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) AutoClaw/${getAutoClawVersion(region)} Chrome/${chrome} Electron/${electron} Safari/537.36`;
 }
 export const AUTOCLAW_DESKTOP_UA = buildAutoClawDesktopUa('cn');
 export const AUTOCLAW_MAX_TOKENS_FLOOR = 10_000;
@@ -988,7 +991,7 @@ export function createAutoClawChannel(transport, region) {
                         },
                     ];
                     if (promo.error) {
-                        return { success: false, message: `旧版签到接口已下线(404)，活动流水查询失败: ${promo.error}`, data: { sunsetCheckin: true, items } };
+                        return { success: false, message: `AutoClaw 2.9+ 活动流水查询失败: ${promo.error}`, data: { sunsetCheckin: true, items } };
                     }
                     return {
                         success: true,

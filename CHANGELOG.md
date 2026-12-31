@@ -7,6 +7,22 @@ All notable releases of **Channel Proxy Hub** follow [Semantic Versioning](https
 
 ---
 
+## [v1.27.0] — 2026-12-31
+
+### 反代协议热补丁引擎、安装包提取精度修复、28 路官方版本探测与多账号金丝雀自愈
+
+- **扩展可热生效的反代协议层（`protocol-sync-manager.js`、`account-transport.js`、`disguise-ai-analyzer.js`、`disguise-watch-manager.js`）**：
+  - `applyRuntimeProtocolOverrides` 与 `ProtocolSyncManager` 除版本号 / UA / 请求头外，新增 5 项安全可热更新且可原子回滚的协议配置原语：`runtimeVersions`（`chrome`/`electron`/`bun`/`cli`/`vscode`/`version_code` 动态运行时版本号与 `{{runtime.*}}` 模板插值）、`removeHeaders`（移除弃用非鉴权头）、`pathRewrites`（严格同源路径前缀重写）、`queryParams`（非敏感查询参数）、`bodyDefaults`（非核心 JSON 默认字段）；`AccountTransport` 出站链路同步写回重写后的 `url` / `headers` / `body`。
+  - 非高危且附带有效同源 `pathRewrites` 的 `Endpoint` 变更可经主动金丝雀校验热生效，校验失败立即整包原子回滚并降级重试；AI 升级时始终同步最新 `notes`，消除旧分析备注长期残留问题。
+  - 将 `getDynamicRuntimeVersion` / `getDynamicClientVersion` 接入 `autoclaw-shared`（Chrome/Electron）、`workbuddy-shared`（CLI）、`opencode`（Bun）、`github-copilot`（VS Code Editor-Version）、`opendesign`、`meoo`（消除硬编码旧 `Chrome/147`）、`mobook`、`bailucode`、`minimax-shared`。
+- **修复大体积官方安装包解包提取器（`disguise-ai-analyzer.js`）**：
+  - 过滤 VS Code 内置语言语法扩展（`bat`/`cpp` 等），优先提取 `resources/app/product.json`、`extension/package.json` 及品牌扩展核心包（如 `kiro.kiro-agent/dist/extension.js`、`cline`/`copilot-chat`），解决 `kiro` 297MB 归档被误抓为 `bat 10.0.0` 的问题；自动识别并解压 VS Code Marketplace 的 gzip 封装 `.vsix` 扩展包；将单文件扫描上限提升至 12MB；修复 `miniHeaderRe` 逗号数组误配、`opencode-go` 误识别及文档 URL 噪声。
+- **扩展官方版本探测至 28 路 + 稳定性修复（`version-sync.js`、`disguise-audit.js`）**：
+  - 新增 `githubCopilot`（VS Code Marketplace）、`cline`（VS Code Marketplace）、`factory`（npm `droid`）、`opendesign`（npm `opencode-opendesign-auth`）4 路真实官方版本探测与制品下载地址解析；修复 `kimiCodeCli` 阿里云镜像正则缺少反斜杠缺陷；`loomy` 探测增加自动重试。
+- **多账号智能金丝雀与协议告警生命周期自愈（`canary-verifier.js`、`protocol-watch-manager.js`）**：
+  - `verifyDeployedClient` 优先选取未冷却、无近期 401 报错且余额更高的启用账号，最多探测 6 个账号并支持 `syncModels` 二级只读探活，解决混合失效/健康账号渠道（如 `raccoon`）金丝雀 `inconclusive` 问题；同时离线校验所有扩展协议覆写字段。
+  - 修复 `classifyFailure` 将 `model is not found` 误判为 `endpoint_gone` 及 `classifyActivityFailure` 在 AutoClaw 2.9+ 回退 401 失败时误判为 `endpoint_gone` 的缺陷；无复发过期渠道告警、被新主因替代的旧活动告警与可通过实时金丝雀重验的 `no-traffic` 发布死锁支持自动消退。
+
 ## [v1.26.1] — 2026-12-30
 
 ### 签到与日常活动全天容错与自动兜底补签引擎

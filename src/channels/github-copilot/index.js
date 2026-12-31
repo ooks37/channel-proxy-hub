@@ -9,16 +9,18 @@ import { parseUpstreamQuotaCooldownMs } from '../../core/router/quota-cooldown.j
 import { isContextLengthError } from '../../core/router/context-window.js';
 import { sanitizeNativeResponsesBody } from '../../core/protocol/canonical.js';
 import { getDynamicClientVersion } from '../../core/disguise/version-sync.js';
+import { getDynamicRuntimeVersion } from '../../core/disguise/protocol-sync-manager.js';
 
 export const COPILOT_CLIENT_ID = 'Iv1.b507a08c87ecfe98';
-export const COPILOT_DEFAULT_CHAT_VERSION = '0.68.0';
+export const COPILOT_DEFAULT_CHAT_VERSION = '0.48.1';
 export const COPILOT_DEFAULT_EDITOR_VERSION = '1.140.0';
 
 export function buildCopilotClientHeaders() {
     const chatVer = getDynamicClientVersion('githubCopilot', COPILOT_DEFAULT_CHAT_VERSION);
+    const editorVer = getDynamicRuntimeVersion('githubCopilot', 'vscode', COPILOT_DEFAULT_EDITOR_VERSION);
     return {
         'User-Agent': `GitHubCopilotChat/${chatVer}`,
-        'Editor-Version': `vscode/${COPILOT_DEFAULT_EDITOR_VERSION}`,
+        'Editor-Version': `vscode/${editorVer}`,
         'Editor-Plugin-Version': `copilot-chat/${chatVer}`,
         'Copilot-Integration-Id': 'vscode-chat',
     };

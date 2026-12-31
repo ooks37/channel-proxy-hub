@@ -72,9 +72,13 @@ export async function verifyDeployedClient({ key, version, registry, accountRepo
     }
 
     const channelIds = resolveChannelIdsForClient(key);
-    // 1. Offline header hygiene verification for every mapped channel
+    // 1. Offline header, URL rewrite & body default hygiene verification for every mapped channel
     for (const cid of channelIds) {
-        const probe = applyRuntimeProtocolOverrides(cid, { headers: { 'User-Agent': 'canary/1.0' } });
+        const probe = applyRuntimeProtocolOverrides(cid, {
+            url: 'https://canary.invalid/v1/chat/completions',
+            headers: { 'User-Agent': 'canary/1.0' },
+            body: { model: 'canary', messages: [] },
+        });
         for (const [hk, hv] of Object.entries(probe.headers || {})) {
             if (HEADER_CTRL_RE.test(String(hk)) || HEADER_CTRL_RE.test(String(hv))) {
                 return {
@@ -85,6 +89,27 @@ export async function verifyDeployedClient({ key, version, registry, accountRepo
                     durationMs: Date.now() - started,
                 };
             }
+        }
+        try {
+            const parsedUrl = new URL(probe.url);
+            if (parsedUrl.origin !== 'https://canary.invalid') {
+                return {
+                    status: 'failed',
+                    summary: `离线校验失败：渠道 ${cid} 路径重写越界修改了目标域名`,
+                    channels: [{ id: cid, status: 'failed', probe: 'offline-url', detail: '跨源重写被阻断' }],
+                    at,
+                    durationMs: Date.now() - started,
+                };
+            }
+        }
+        catch {
+            return {
+                status: 'failed',
+                summary: `离线校验失败：渠道 ${cid} URL 重写结果无效`,
+                channels: [{ id: cid, status: 'failed', probe: 'offline-url', detail: 'URL 无效' }],
+                at,
+                durationMs: Date.now() - started,
+            };
         }
     }
 
@@ -105,7 +130,22 @@ export async function verifyDeployedClient({ key, version, registry, accountRepo
             channels.push({ id: cid, status: 'no_enabled_accounts', probe: 'offline', detail: '通道未注册' });
             continue;
         }
-        const accounts = (accountRepo.listByChannel?.(cid) || []).filter((a) => a && a.enabled);
+        const nowMs = Date.now();
+        const accounts = (accountRepo.listByChannel?.(cid) || [])
+            .filter((a) => a && a.enabled)
+            .sort((a, b) => {
+                // Prefer non-cooled-down accounts without recent 401/auth errors, then higher credits/priority
+                const aCool = Number(a.cooldownUntil || 0) > nowMs ? 1 : 0;
+                const bCool = Number(b.cooldownUntil || 0) > nowMs ? 1 : 0;
+                if (aCool !== bCool) return aCool - bCool;
+                const aAuthErr = /401|unauthor|登录.*过期|登录态已失效|iam authentication/i.test(String(a.lastError || '')) ? 1 : 0;
+                const bAuthErr = /401|unauthor|登录.*过期|登录态已失效|iam authentication/i.test(String(b.lastError || '')) ? 1 : 0;
+                if (aAuthErr !== bAuthErr) return aAuthErr - bAuthErr;
+                const aCred = Number(a.remainCredits || 0);
+                const bCred = Number(b.remainCredits || 0);
+                if (aCred !== bCred) return bCred - aCred;
+                return (Number(b.priority || 0) - Number(a.priority || 0));
+            });
         if (accounts.length === 0) {
             channels.push({ id: cid, status: 'no_enabled_accounts', probe: 'offline', detail: '无启用账号，已完成离线校验' });
             continue;
@@ -119,8 +159,9 @@ export async function verifyDeployedClient({ key, version, registry, accountRepo
         }
 
         let channelResult = null;
-        // Try up to 2 enabled accounts so one expired account does not mask a healthy upgrade
-        for (const acc of accounts.slice(0, 2)) {
+        // Try up to 6 enabled accounts so expired/401 accounts do not mask healthy accounts on the same channel
+        const candidates = accounts.slice(0, 6);
+        for (const acc of candidates) {
             try {
                 if (quotaAct && typeof pod.executeActivity === 'function') {
                     const res = await withTimeout(pod.executeActivity(quotaAct, acc), timeoutMs);
@@ -147,6 +188,25 @@ export async function verifyDeployedClient({ key, version, registry, accountRepo
                 const verdict = classifyCanaryError(msg);
                 channelResult = { id: cid, status: verdict, probe: quotaAct || 'syncModels', account: acc.name || acc.id, detail: msg };
                 if (verdict === 'failed') break;
+            }
+        }
+        // Secondary read-only probe: if quota activity was inconclusive (e.g. quota endpoint auth expired while inference/models work), try syncModels
+        if (channelResult?.status === 'inconclusive' && quotaAct && canSync) {
+            for (const acc of candidates.slice(0, 2)) {
+                try {
+                    const models = await withTimeout(pod.syncModels(acc), timeoutMs);
+                    if (Array.isArray(models) && models.length > 0) {
+                        channelResult = { id: cid, status: 'passed', probe: 'syncModels', account: acc.name || acc.id, detail: `同步到 ${models.length} 个模型` };
+                        break;
+                    }
+                }
+                catch (err) {
+                    const msg = String(err?.message || err).slice(0, 200);
+                    if (classifyCanaryError(msg) === 'failed') {
+                        channelResult = { id: cid, status: 'failed', probe: 'syncModels', account: acc.name || acc.id, detail: msg };
+                        break;
+                    }
+                }
             }
         }
         channels.push(channelResult || { id: cid, status: 'inconclusive', probe: quotaAct || 'syncModels', detail: '未获得有效探活结果' });

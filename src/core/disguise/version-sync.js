@@ -29,6 +29,10 @@ export const CLIENT_VERSION_DEFAULTS = Object.freeze({
     kimiCodeCli: { version: '1.52.0', label: 'Kimi Code CLI', source: 'https://pypi.org/pypi/kimi-cli/json' },
     openaiJs: { version: '7.82.1', label: 'OpenAI JS SDK (ModelScope)', source: 'https://registry.npmmirror.com/openai/latest' },
     aiSdkUtils: { version: '5.0.99', label: 'AI SDK Provider Utils (OpenCode)', source: 'https://registry.npmmirror.com/@ai-sdk/provider-utils/latest' },
+    githubCopilot: { version: '0.48.1', label: 'GitHub Copilot Chat', source: 'VS Code Marketplace (GitHub.copilot-chat)' },
+    cline: { version: '4.1.30', label: 'Cline', source: 'VS Code Marketplace (saoudrizwan.claude-dev)' },
+    factory: { version: '1.42.0', label: 'Factory Droid CLI', source: 'https://registry.npmmirror.com/droid/latest' },
+    opendesign: { version: '0.1.4', label: 'Open Design CLI', source: 'https://registry.npmmirror.com/opencode-opendesign-auth/latest' },
 });
 
 // Clients without any public upstream version source (manual-only binaries). They remain in
@@ -372,12 +376,23 @@ export async function probeVersion(key, fetcher) {
         return sanitizeVersion(ver);
     }
     if (key === 'loomy') {
-        const res = await f('https://loomyad.xunfei.cn/api/v1/version/latest', {
-            headers: { Accept: 'application/json', 'User-Agent': ua },
-        });
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
-        const data = await res.json();
-        return sanitizeVersion(data?.data?.version || data?.version);
+        let lastErr = null;
+        for (let attempt = 0; attempt < 2; attempt++) {
+            try {
+                const res = await f('https://loomyad.xunfei.cn/api/v1/version/latest', {
+                    headers: { Accept: 'application/json', 'User-Agent': ua },
+                });
+                if (!res.ok) throw new Error(`HTTP ${res.status}`);
+                const data = await res.json();
+                const v = sanitizeVersion(data?.data?.version || data?.version);
+                if (v) return v;
+                throw new Error('empty_version');
+            }
+            catch (err) {
+                lastErr = err;
+            }
+        }
+        throw lastErr || new Error('loomy_probe_failed');
     }
     if (key === 'kimiCodeCli') {
         try {
@@ -395,7 +410,7 @@ export async function probeVersion(key, fetcher) {
         if (!mirrorRes.ok) throw new Error(`HTTP ${mirrorRes.status}`);
         const html = await mirrorRes.text();
         let best = null;
-        for (const m of html.matchAll(/kimi[_-]cli-(d+.d+.d+)(?:.tar.gz|-py3)/gi)) {
+        for (const m of html.matchAll(/kimi[_-]cli-(\d+\.\d+\.\d+)(?:\.tar\.gz|-py3)/gi)) {
             const v = sanitizeVersion(m[1]);
             if (v && (!best || compareSemver(v, best) > 0)) best = v;
         }
@@ -433,6 +448,57 @@ export async function probeVersion(key, fetcher) {
             } catch {}
         }
         throw new Error('ai_sdk_utils_registry_unreachable');
+    }
+    if (key === 'githubCopilot' || key === 'cline') {
+        const extId = key === 'githubCopilot' ? 'GitHub.copilot-chat' : 'saoudrizwan.claude-dev';
+        const res = await f('https://marketplace.visualstudio.com/_apis/public/gallery/extensionquery', {
+            method: 'POST',
+            headers: {
+                'Content-Type': 'application/json',
+                Accept: 'application/json;api-version=3.0-preview.1',
+                'User-Agent': ua,
+            },
+            body: JSON.stringify({
+                filters: [{ criteria: [{ filterType: 7, value: extId }], pageNumber: 1, pageSize: 1 }],
+                assetTypes: [],
+                flags: 514,
+            }),
+        });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const data = await res.json();
+        return sanitizeVersion(data?.results?.[0]?.extensions?.[0]?.versions?.[0]?.version);
+    }
+    if (key === 'factory') {
+        for (const rUrl of [
+            'https://registry.npmmirror.com/droid/latest',
+            'https://registry.npmjs.org/droid/latest',
+        ]) {
+            try {
+                const res = await f(rUrl, { headers: { Accept: 'application/json', 'User-Agent': ua } });
+                if (res.ok) {
+                    const data = await res.json();
+                    const v = sanitizeVersion(data?.version);
+                    if (v) return v;
+                }
+            } catch {}
+        }
+        throw new Error('factory_registry_unreachable');
+    }
+    if (key === 'opendesign') {
+        for (const rUrl of [
+            'https://registry.npmmirror.com/opencode-opendesign-auth/latest',
+            'https://registry.npmjs.org/opencode-opendesign-auth/latest',
+        ]) {
+            try {
+                const res = await f(rUrl, { headers: { Accept: 'application/json', 'User-Agent': ua } });
+                if (res.ok) {
+                    const data = await res.json();
+                    const v = sanitizeVersion(data?.version);
+                    if (v) return v;
+                }
+            } catch {}
+        }
+        throw new Error('opendesign_registry_unreachable');
     }
     return null;
 }

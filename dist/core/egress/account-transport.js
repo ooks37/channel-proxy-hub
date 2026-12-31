@@ -290,10 +290,19 @@ export class AccountTransport {
             if (rewrittenUrl !== effectiveOptions.url) {
                 effectiveOptions = { ...effectiveOptions, url: rewrittenUrl };
             }
-            const probe = { headers: effectiveOptions.headers || {} };
+            const probe = {
+                url: effectiveOptions.url,
+                headers: effectiveOptions.headers || {},
+                body: effectiveOptions.body,
+            };
             applyRuntimeProtocolOverrides(channelId, probe);
-            if (probe.headers !== effectiveOptions.headers) {
-                effectiveOptions = { ...effectiveOptions, headers: probe.headers };
+            if (probe.headers !== effectiveOptions.headers || probe.url !== effectiveOptions.url || probe.body !== effectiveOptions.body) {
+                effectiveOptions = {
+                    ...effectiveOptions,
+                    url: probe.url,
+                    headers: probe.headers,
+                    body: probe.body,
+                };
             }
         }
         const { agent, isBound, proxyLabel } = this.resolveAgentForAccount(account, effectiveOptions.url);

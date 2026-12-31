@@ -279,6 +279,7 @@ export async function buildApp(options = {}) {
         withReleaseTransaction: (key, fn) => protocolSyncManager.withReleaseTransaction(key, fn),
         onRollbackOverrides: (snapshot, key) => protocolSyncManager.restoreClientOverridesSnapshot(snapshot, key),
         onAutoRollback: (info) => disguiseWatchManager?.handleLiveRollback?.(info),
+        onReverifyRelease: async (key, version) => verifyDeployedClient({ key, version, registry, accountRepo }),
     });
     disguiseWatchManager = new DisguiseWatchManager({
         db,
@@ -313,12 +314,18 @@ export async function buildApp(options = {}) {
             if (key && version) protocolSyncManager.withReleaseTransaction(key, () => {
                 if (!protocolWatchManager.recordDeploySnapshot(`pre-deploy:${key}`)) throw new Error('未能保存升级前快照，停止部署');
                 const patch = { key, version };
+                let hasProtocolPatch = false;
                 if (overridePayload && typeof overridePayload === 'object') {
-                    if (overridePayload.userAgent) patch.userAgent = overridePayload.userAgent;
-                    if (overridePayload.headers && Object.keys(overridePayload.headers).length > 0) patch.headers = overridePayload.headers;
+                    if (overridePayload.userAgent) { patch.userAgent = overridePayload.userAgent; hasProtocolPatch = true; }
+                    if (overridePayload.headers && Object.keys(overridePayload.headers).length > 0) { patch.headers = overridePayload.headers; hasProtocolPatch = true; }
+                    if (Array.isArray(overridePayload.removeHeaders) && overridePayload.removeHeaders.length > 0) { patch.removeHeaders = overridePayload.removeHeaders; hasProtocolPatch = true; }
+                    if (overridePayload.runtimeVersions && Object.keys(overridePayload.runtimeVersions).length > 0) { patch.runtimeVersions = overridePayload.runtimeVersions; hasProtocolPatch = true; }
+                    if (Array.isArray(overridePayload.pathRewrites) && overridePayload.pathRewrites.length > 0) { patch.pathRewrites = overridePayload.pathRewrites; hasProtocolPatch = true; }
+                    if (overridePayload.queryParams && Object.keys(overridePayload.queryParams).length > 0) { patch.queryParams = overridePayload.queryParams; hasProtocolPatch = true; }
+                    if (overridePayload.bodyDefaults && Object.keys(overridePayload.bodyDefaults).length > 0) { patch.bodyDefaults = overridePayload.bodyDefaults; hasProtocolPatch = true; }
                     if (overridePayload.notes) patch.notes = overridePayload.notes;
                 }
-                protocolSyncManager.upsertClientProtocol(patch, { source: overridePayload ? 'disguise-ai-upgrade' : 'disguise-deploy' });
+                protocolSyncManager.upsertClientProtocol(patch, { source: hasProtocolPatch ? 'disguise-ai-upgrade' : 'disguise-deploy' });
                 const saved = protocolWatchManager.recordDeploySnapshot(`post-deploy:${key}@${version}`);
                 if (saved?.versions?.[key] !== version) throw new Error('升级后快照验收失败，取消本次写入');
             });

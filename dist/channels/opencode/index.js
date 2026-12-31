@@ -72,6 +72,7 @@ export function buildOpenCodeEngineUrl(baseUrl, protocol, model = '', stream = t
 // runtime version, and the canonical session/msg-id encodings the Zen free-tier
 // gate fingerprints (ses_ + descending timestamp + base62).
 import { getDynamicClientVersion } from '../../core/disguise/version-sync.js';
+import { getDynamicRuntimeVersion } from '../../core/disguise/protocol-sync-manager.js';
 export const OPENCODE_V1_CLIENT_VERSION = '2.6.7';
 export const OPENCODE_V1_BUN_VERSION = '1.4.4';
 export const OPENCODE_AI_SDK_UTILS_VERSION = '5.0.99';
@@ -149,7 +150,8 @@ export function openCodeAscendingMsgId(nowMs = Date.now()) {
 export function openCodeV1ModelUserAgent(protocol) {
     const fallbackSdk = OPENCODE_V1_SDK_BY_PROTOCOL[protocol] || OPENCODE_AI_SDK_UTILS_VERSION;
     const sdk = getDynamicClientVersion('aiSdkUtils', fallbackSdk);
-    return `opencode/${getDynamicClientVersion('opencode', OPENCODE_V1_CLIENT_VERSION)} ai-sdk/provider-utils/${sdk} runtime/bun/${OPENCODE_V1_BUN_VERSION}`;
+    const bun = getDynamicRuntimeVersion('opencode', 'bun', OPENCODE_V1_BUN_VERSION);
+    return `opencode/${getDynamicClientVersion('opencode', OPENCODE_V1_CLIENT_VERSION)} ai-sdk/provider-utils/${sdk} runtime/bun/${bun}`;
 }
 
 function openCodeConversationSeed(body) {

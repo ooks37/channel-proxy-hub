@@ -1,9 +1,9 @@
-import { AddRoute } from './cph-add-route.js?v=1.26.4';
-import { healthPanel } from './cph-update-health.js?v=1.26.4';
-import { createVisibility } from './cph-visibility.js?v=1.26.4';
+import { AddRoute } from './cph-add-route.js?v=1.27.0';
+import { healthPanel } from './cph-update-health.js?v=1.27.0';
+import { createVisibility } from './cph-visibility.js?v=1.27.0';
 /* Auto-compiled via @vue/compiler-sfc 3.5.46 */
-import { create_CreditTokenRatioTab } from './cph-ratio-calc.js?v=1.26.4';
-export { create_GlobalRouterView } from './cph-router-pro.js?v=1.26.4';
+import { create_CreditTokenRatioTab } from './cph-ratio-calc.js?v=1.27.0';
+export { create_GlobalRouterView } from './cph-router-pro.js?v=1.27.0';
 // ── Shared UX helpers (single source for version / units / danger confirms / skeleton / pager) ──
 function checkinOutcome(res) {
   return `本次成功 ${res.totalSucceeded || 0} · 今日已完成 ${res.skippedAlreadyDone || 0} · 无活动或不适用 ${res.totalSkipped || 0} · 暂缓 ${res.totalDeferred || 0} · 失败 ${res.totalFailed || 0}`;
@@ -13276,9 +13276,16 @@ export function create_SettingsDisguiseWatchPanel() {
                           h('span', { class: wt(['pill', c.source && c.source !== 'builtin' ? 'blue' : 'slate']), style: { 'font-size': '10px' } }, c.source || 'builtin'),
                         ]),
                         h('div', { class: 'mono', style: { 'font-size': '11.5px', 'margin-top': '3px', color: 'var(--ink)' } }, `${c.key} · v${c.version}${c.channelId ? ` · ${c.channelId}` : ''}`),
-                        c.userAgent || (c.headers && Object.keys(c.headers).length > 0)
-                          ? h('div', { class: 'text-muted', style: { 'font-size': '11px', 'margin-top': '2px' } },
-                              `${c.userAgent ? '已覆写 UA' : ''}${c.userAgent && Object.keys(c.headers || {}).length > 0 ? ' · ' : ''}${Object.keys(c.headers || {}).length > 0 ? `附加 ${Object.keys(c.headers).length} 个请求头` : ''}`)
+                        (c.userAgent || (c.headers && Object.keys(c.headers).length > 0) || (c.runtimeVersions && Object.keys(c.runtimeVersions).length > 0) || (c.pathRewrites && c.pathRewrites.length > 0) || (c.removeHeaders && c.removeHeaders.length > 0) || (c.queryParams && Object.keys(c.queryParams).length > 0) || (c.bodyDefaults && Object.keys(c.bodyDefaults).length > 0))
+                          ? h('div', { class: 'text-muted', style: { 'font-size': '11px', 'margin-top': '2px' } }, [
+                              c.userAgent ? '已覆写 UA' : '',
+                              Object.keys(c.headers || {}).length > 0 ? `附加 ${Object.keys(c.headers).length} 头` : '',
+                              (c.removeHeaders || []).length > 0 ? `移除 ${c.removeHeaders.length} 头` : '',
+                              Object.keys(c.runtimeVersions || {}).length > 0 ? `运行时 ${Object.keys(c.runtimeVersions).join('/')}` : '',
+                              (c.pathRewrites || []).length > 0 ? `路径重写 ${c.pathRewrites.length} 条` : '',
+                              Object.keys(c.queryParams || {}).length > 0 ? `查询参数 ${Object.keys(c.queryParams).length} 项` : '',
+                              Object.keys(c.bodyDefaults || {}).length > 0 ? `默认字段 ${Object.keys(c.bodyDefaults).length} 项` : '',
+                            ].filter(Boolean).join(' · '))
                           : null,
                         h('div', { class: 'row', style: { gap: '4px', 'margin-top': '6px', 'flex-wrap': 'wrap' } }, [
                           h('button', { type: 'button', class: 'btn sm', onClick: () => openEditClient(c) }, '编辑'),

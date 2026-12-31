@@ -6,12 +6,15 @@
 import { openAiChatToAnthropicBody, sanitizeNativeResponsesBody, sanitizeThirdPartyAnthropicBody } from '../../core/protocol/canonical.js';
 import { parseUpstreamQuotaCooldownMs } from '../../core/router/quota-cooldown.js';
 import { isContextLengthError } from '../../core/router/context-window.js';
+import { getDynamicClientVersion } from '../../core/disguise/version-sync.js';
 
 export const BAILUCODE_DEFAULT_BASE_URL = 'https://bailucode.com/openapi/v1';
 export const BAILUCODE_PORTAL_URL = 'https://bailucode.com/auth/';
 export const BAILUCODE_KEYS_API = 'https://bailucode.com/api/api_keys';
 export const BAILUCODE_AUTH_API = 'https://bailucode.com/api/auth';
-const BAILU_UA = 'magpie-bailucode/1.0.0';
+export function getBailuUa() {
+    return `magpie-bailucode/${getDynamicClientVersion('bailucode', '1.0.0')}`;
+}
 
 export const BAILUCODE_DEFAULT_MODELS = [
     ['claude-sonnet-4-6', 'Claude Sonnet 4.6 (白鹿)', true, true, 200000, 65536],
@@ -145,7 +148,7 @@ async function ensureBailuApiKey(doRequest, creds) {
     const res = await doRequest({
         method: 'POST',
         url: BAILUCODE_KEYS_API,
-        headers: { Accept: 'application/json', 'Content-Type': 'application/json', Cookie: cookie, 'User-Agent': BAILU_UA },
+        headers: { Accept: 'application/json', 'Content-Type': 'application/json', Cookie: cookie, 'User-Agent': getBailuUa() },
         body: { action: 'get_keys' },
         timeoutMs: 18_000,
     });
@@ -155,7 +158,7 @@ async function ensureBailuApiKey(doRequest, creds) {
     const createRes = await doRequest({
         method: 'POST',
         url: BAILUCODE_KEYS_API,
-        headers: { Accept: 'application/json', 'Content-Type': 'application/json', Cookie: cookie, 'User-Agent': BAILU_UA },
+        headers: { Accept: 'application/json', 'Content-Type': 'application/json', Cookie: cookie, 'User-Agent': getBailuUa() },
         body: { action: 'create_key', key_name: 'zyapi' },
         timeoutMs: 18_000,
     });
@@ -328,7 +331,7 @@ export function createBailuCodeChannel(transport) {
                 const res = await transport.requestJson(account, {
                     method: 'POST',
                     url: BAILUCODE_AUTH_API,
-                    headers: { Accept: 'application/json', 'Content-Type': 'application/json', Cookie: cookie, 'User-Agent': BAILU_UA },
+                    headers: { Accept: 'application/json', 'Content-Type': 'application/json', Cookie: cookie, 'User-Agent': getBailuUa() },
                     body: { action: 'claim_daily_checkin' },
                     timeoutMs: 15_000,
                 });
@@ -350,7 +353,7 @@ export function createBailuCodeChannel(transport) {
                     url: BAILUCODE_PORTAL_URL,
                     headers: {
                         Cookie: cookie,
-                        'User-Agent': BAILU_UA,
+                        'User-Agent': getBailuUa(),
                         Accept: 'text/html,application/xhtml+xml',
                         'Accept-Language': 'zh-CN,zh;q=0.9',
                     },

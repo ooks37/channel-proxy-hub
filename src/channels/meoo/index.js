@@ -6,11 +6,15 @@
 
 import { parseUpstreamQuotaCooldownMs } from '../../core/router/quota-cooldown.js';
 import { isContextLengthError } from '../../core/router/context-window.js';
+import { getDynamicClientVersion } from '../../core/disguise/version-sync.js';
 
 export const MEOO_ORIGIN = 'https://meoo.com';
 export const MEOO_GATEWAY = 'https://api.meoo.host/meoo-ai/compatible-mode/v1';
 const MEOO_CLIENT_HEADERS = { 'X-Meoo-Client': 'cli' };
-const MEOO_WEB_UA = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/147.0.0.0 Safari/537.36';
+export function getMeooWebUa() {
+    const chrome = getDynamicClientVersion('chrome', '159.0.8154.112');
+    return `Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${chrome} Safari/537.36`;
+}
 
 export const MEOO_DEFAULT_MODELS = [
     ['deepseek-v3.2', 'DeepSeek V3.2 (Meoo)', true, false, 131072, 32768],
@@ -316,7 +320,7 @@ export function createMeooChannel(transport) {
                         Accept: 'application/json',
                         Cookie: cookie,
                         Referer: `${MEOO_ORIGIN}/`,
-                        'User-Agent': MEOO_WEB_UA,
+                        'User-Agent': getMeooWebUa(),
                     },
                     timeoutMs: 15_000,
                 });
@@ -367,7 +371,7 @@ export function createMeooChannel(transport) {
                     const gr = await transport.requestJson(account, {
                         method: 'GET',
                         url: `${MEOO_ORIGIN}/api/mc/entitlement/get`,
-                        headers: { Accept: 'application/json', Cookie: cookie, Referer: `${MEOO_ORIGIN}/`, 'User-Agent': MEOO_WEB_UA },
+                        headers: { Accept: 'application/json', Cookie: cookie, Referer: `${MEOO_ORIGIN}/`, 'User-Agent': getMeooWebUa() },
                         timeoutMs: 15_000,
                     }).catch(() => null);
                     const grants = Array.isArray(gr?.data?.data?.userPointInfo?.activeGrants) ? gr.data.data.userPointInfo.activeGrants : [];

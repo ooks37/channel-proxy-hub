@@ -8,20 +8,31 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import zlib from 'node:zlib';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { CLIENT_VERSION_DEFAULTS, getDynamicClientVersion } from './version-sync.js';
-import { BUILTIN_CLIENT_CATALOG } from './protocol-sync-manager.js';
+import {
+    BUILTIN_CLIENT_CATALOG,
+    sanitizeRemoveHeadersList,
+    sanitizeRuntimeVersionsMap,
+    sanitizePathRewritesList,
+    sanitizeQueryParamsMap,
+    sanitizeBodyDefaultsMap,
+} from './protocol-sync-manager.js';
 
 const execFileAsync = promisify(execFile);
 const EXECUTABLE_CACHE = new Map();
 
 const MAX_SCAN_FILES = 350;
-const MAX_TEXT_FILE_BYTES = 2 * 1024 * 1024;
-const MAX_ASAR_FILE_BYTES = 4 * 1024 * 1024;
+const MAX_TEXT_FILE_BYTES = 12 * 1024 * 1024;
+const MAX_ASAR_FILE_BYTES = 12 * 1024 * 1024;
 const MAX_ASAR_SCAN_FILES = 90;
 const MAX_BINARY_STRINGS_BYTES = 600 * 1024 * 1024;
-const NOISE_HOST_RE = /(?:github\.com|githubusercontent\.com|npmjs\.org|npmmirror\.com|w3\.org|json-schema\.org|opensource\.org|mozilla\.org|example\.com|localhost|127\.0\.0\.1|schema\.org|typescriptlang\.org|nodejs\.org|spdx\.org|creativecommons\.org|wikipedia\.org)/i;
+const NOISE_HOST_RE = /(?:github\.com|githubusercontent\.com|npmjs\.org|npmmirror\.com|w3\.org|json-schema\.org|opensource\.org|mozilla\.org|example\.com|localhost|127\.0\.0\.1|schema\.org|typescriptlang\.org|nodejs\.org|spdx\.org|creativecommons\.org|wikipedia\.org|code\.visualstudio\.com|aka\.ms|nuget\.org)/i;
+const DOCS_URL_RE = /\/(?:docs|documentation|help|blog|wiki|changelog|license|privacy|terms)\//i;
+const VSCODE_BUILTIN_GRAMMAR_EXT_RE = /(?:^|\/)extensions\/(?:bat|clojure|coffeescript|configuration-editing|cpp|csharp|css|css-language-features|dart|debug-auto-launch|debug-server-ready|diff|docker|emmet|extension-editing|fsharp|git|git-base|github|github-authentication|go|groovy|grunt|gulp|handlebars|hlsl|html|html-language-features|ini|ipynb|jade|jake|java|javascript|json|json-language-features|julia|latex|less|log|lua|make|markdown|markdown-basics|markdown-language-features|markdown-math|media-preview|merge-conflict|microsoft-authentication|npm|objective-c|perl|php|php-language-features|powershell|pug|python|r|razor|references-view|restructuredtext|ruby|rust|scss|search-result|shaderlab|shellscript|simple-browser|sql|swift|terminal-suggest|theme-[^/]+|tunnel-forwarding|typescript|typescript-basics|typescript-language-features|vb|xml|yaml)\//i;
+const BRAND_EXTENSION_RE = /(?:^|\/)extensions\/[^/]*(?:kiro|amazonq|codewhisperer|trae|marscode|solo|workbuddy|codebuddy|autoclaw|qoder|cosy|copilot|cline|droid|raccoon|zcode|loomy|opendesign)[^/]*\//i;
 const FORBIDDEN_HEADERS = new Set([
     'authorization', 'proxy-authorization', 'x-api-key', 'api-key', 'x-goog-api-key',
     'x-auth-token', 'x-access-token', 'x-session-token', 'x-protocol-sync-key',
@@ -43,6 +54,8 @@ const CHANNEL_SHARED_DIRS = Object.freeze({
     'doubao-work': ['doubao-shared'],
     'modelscope-cn': ['modelscope-shared'],
     'modelscope-intl': ['modelscope-shared'],
+    'minimax-code-cn': ['minimax-shared'],
+    'minimax-code-intl': ['minimax-shared'],
     'gemini': ['gemini-web-shared'],
     'antigravity': ['cloudcode-shared'],
 });
@@ -161,7 +174,7 @@ export function isMaterialSchemaChange(change) {
 
 function scanRuntimeTokens(text, out) {
     if (!text) return;
-    const runtimeRe = /(?:Chrome\/[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+|Electron\/[0-9]+\.[0-9]+\.[0-9]+|Bun\/[0-9]+\.[0-9]+\.[0-9]+|runtime\/bun\/[0-9]+\.[0-9]+\.[0-9]+|ai-sdk\/provider-utils\/[0-9]+\.[0-9]+\.[0-9]+|CLI\/[0-9]+\.[0-9]+\.[0-9]+|OpenAI\/JS\s+[0-9]+\.[0-9]+\.[0-9]+|KiroIDE-[0-9]+\.[0-9]+\.[0-9]+|Trae\/[0-9]+\.[0-9]+\.[0-9]+|Loomy\/[0-9]+\.[0-9]+\.[0-9]+|kimi-code-cli\/[0-9]+\.[0-9]+\.[0-9]+)/g;
+    const runtimeRe = /(?:Chrome\/[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+|Electron\/[0-9]+\.[0-9]+\.[0-9]+|Bun\/[0-9]+\.[0-9]+\.[0-9]+|runtime\/bun\/[0-9]+\.[0-9]+\.[0-9]+|ai-sdk\/provider-utils\/[0-9]+\.[0-9]+\.[0-9]+|CLI\/[0-9]+\.[0-9]+\.[0-9]+|OpenAI\/JS\s+[0-9]+\.[0-9]+\.[0-9]+|KiroIDE-[0-9]+\.[0-9]+\.[0-9]+|Trae\/[0-9]+\.[0-9]+\.[0-9]+|Loomy\/[0-9]+\.[0-9]+\.[0-9]+|kimi-code-cli\/[0-9]+\.[0-9]+\.[0-9]+|GitHubCopilotChat\/[0-9]+\.[0-9]+\.[0-9]+|Cline\/[0-9]+\.[0-9]+\.[0-9]+|factory-cli\/[0-9]+\.[0-9]+\.[0-9]+|vscode\/[0-9]+\.[0-9]+\.[0-9]+)/g;
     let m;
     while ((m = runtimeRe.exec(text)) !== null) {
         addUnique(out.runtimeVersions, m[0], 30);
@@ -172,48 +185,64 @@ function scanRuntimeTokens(text, out) {
 function scanTextContent(text, out, fileLabel) {
     if (!text) return;
     scanRuntimeTokens(text, out);
-    // Support both normal multi-line files and minified single-line bundles (like Electron main.cjs)
+    // Support both normal multi-line files and minified single-line bundles (like Electron main.cjs / extension.js)
     const lines = text.split(/\r?\n/);
     for (let i = 0; i < lines.length; i++) {
         const line = lines[i];
         if (!line) continue;
         if (line.length > 2000) {
             // Compact regex extraction directly on long minified JS lines
-            const miniHeaderRe = /["'`]((?:x|X)-[A-Za-z0-9-]{2,48}|Cosy-[A-Za-z0-9-]{2,32}|originator|openai-beta|anthropic-version|anthropic-beta|X-Stainless-Package-Version)["'`]\s*[:=,]\s*([^,}\n\r]{1,80})/g;
+            const miniHeaderRe = /["'`]((?:x|X)-[A-Za-z0-9-]{2,48}|Cosy-[A-Za-z0-9-]{2,32}|Editor-(?:Plugin-)?Version|Copilot-Integration-Id|originator|openai-(?:beta|organization|project)|anthropic-(?:version|beta)|X-Stainless-Package-Version)["'`]\s*[:=]\s*([^,}\]\n\r]{1,80})/g;
             let mh;
             let count = 0;
             while ((mh = miniHeaderRe.exec(line)) !== null && count < 40) {
                 count++;
                 const hName = mh[1];
                 const hVal = mh[2].trim().slice(0, 80);
-                if (hName && !FORBIDDEN_HEADERS.has(hName.toLowerCase())) {
+                if (hName && !FORBIDDEN_HEADERS.has(hName.toLowerCase()) && !FORBIDDEN_PREFIXES.some((p) => hName.toLowerCase().startsWith(p))) {
                     addUnique(out.headers, `${hName}: ${hVal}`, 45);
                 }
             }
-            const miniUaRe = /((?:WorkBuddy|AutoClaw|Trae|Loomy|Qoder|opencode|codex_cli_rs|GeminiCLI|KiroIDE|kimi-code-cli|CodeArtsAgent|ZCode)[\/-][A-Za-z0-9._${}-]{2,64})/g;
+            const miniUaRe = /((?:WorkBuddy|AutoClaw|Trae|Loomy|Qoder|opencode|codex_cli_rs|GeminiCLI|kimi-code-cli|CodeArtsAgent|ZCode|GitHubCopilotChat|Cline|factory-cli|opencode-opendesign-auth|muse-build)\/[A-Za-z0-9._${}-]{1,64}|KiroIDE-[A-Za-z0-9._${}-]{2,64})/g;
             let mu;
             let uCount = 0;
             while ((mu = miniUaRe.exec(line)) !== null && uCount < 25) {
                 uCount++;
                 addUnique(out.userAgents, mu[1], 30);
             }
-            const miniPathRe = /["'`](\/(?:autoclaw-proxy|userapi|agent-assetmgr|v1|v2|api\/agent|backend-api|qsvr|portal\/activity|activity\/growth)\/[A-Za-z0-9._~\/{}$:-]{2,100})["'`]/g;
+            const miniPathRe = /["'`](\/(?:autoclaw-proxy|userapi|agent-assetmgr|v1|v2|api\/agent|backend-api|qsvr|portal\/activity|activity\/growth|copilot_internal|generateAssistantResponse)\/[A-Za-z0-9._~\/{}$:-]{2,100})["'`]/g;
             let mp;
             let pCount = 0;
             while ((mp = miniPathRe.exec(line)) !== null && pCount < 30) {
                 pCount++;
                 addUnique(out.endpoints, mp[1].slice(0, 140), 35);
             }
+            const miniUrlRe = /https:\/\/[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}(?:\/[A-Za-z0-9._~:\/?#@!$&'()*+,;=%-]{1,120})?/g;
+            let muUrl;
+            let urlCount = 0;
+            while ((muUrl = miniUrlRe.exec(line)) !== null && urlCount < 25) {
+                const u = muUrl[0].replace(/[),.;'"`\\]+$/, '');
+                if (NOISE_HOST_RE.test(u) || DOCS_URL_RE.test(u)) continue;
+                if (/(?:api|v1|v2|backend|chat|completions|responses|models|cloudcode|generativelanguage|openai|anthropic|z\.ai|workbuddy|qoder|opencode|aminer|xiaohuanxiong|phanthy|modelscope|doubao|kiro|trae|loomy|kimi|stepfun|githubcopilot|cline\.bot|factory\.ai|open-design\.ai|amazonaws\.com)/i.test(u)) {
+                    urlCount++;
+                    addUnique(out.endpoints, u.slice(0, 180), 35);
+                }
+            }
             continue;
         }
 
-        // 1. User-Agent patterns
+        // 1. User-Agent patterns (explicit User-Agent keys + direct known client UA tokens on any line)
+        const directUaRe = /((?:WorkBuddy|AutoClaw|Trae|Loomy|Qoder|opencode|codex_cli_rs|GeminiCLI|kimi-code-cli|CodeArtsAgent|ZCode|GitHubCopilotChat|Cline|factory-cli|opencode-opendesign-auth|muse-build)\/[A-Za-z0-9._${}-]{1,64}|KiroIDE-[A-Za-z0-9._${}-]{2,64})/g;
+        let du;
+        while ((du = directUaRe.exec(line)) !== null) {
+            addUnique(out.userAgents, du[1], 30);
+        }
         if (/user-agent|user_agent|useragent/i.test(line)) {
             const m = /['"`]([A-Za-z0-9_./+$;:()\- {}\[\]<>%]+)['"`]/g;
             let hit;
             while ((hit = m.exec(line)) !== null) {
                 const v = hit[1];
-                if (/\/[0-9${]|mozilla|chrome|electron|codex|opencode|gemini|qoder|workbuddy|autoclaw|raccoon|phanthy|zcode|modelscope|kiro|trae|loomy|kimi|stepcode/i.test(v)) {
+                if (/\/[0-9${]|mozilla|chrome|electron|codex|opencode|gemini|qoder|workbuddy|autoclaw|raccoon|phanthy|zcode|modelscope|kiro|trae|loomy|kimi|stepcode|copilot|cline|factory|opendesign/i.test(v)) {
                     addUnique(out.userAgents, v, 30);
                 }
             }
@@ -222,13 +251,14 @@ function scanTextContent(text, out, fileLabel) {
             }
         }
 
-        // 2. Custom headers (X-*, Cosy-*, originator, openai-*, anthropic-*, client-version, etc.)
-        const headerRe = /['"`]((?:x|X)-[A-Za-z0-9-]{2,48}|Cosy-[A-Za-z0-9-]{2,32}|originator|openai-[a-z0-9-]+|anthropic-[a-z0-9-]+|client-version|app-version|plugin-version|ide-version|sec-ch-ua(?:-[a-z-]+)?)['"`]\s*(?:[:,=]\s*(['"`][^'"`\r\n]{1,140}['"`]|[A-Za-z0-9_$.()+\- ]{1,80}))?/g;
+        // 2. Custom headers (X-*, Cosy-*, Editor-*, Copilot-*, originator, openai-beta, anthropic-version/beta, client-version, etc.)
+        const headerRe = /['"`]((?:x|X)-[A-Za-z0-9-]{2,48}|Cosy-[A-Za-z0-9-]{2,32}|Editor-(?:Plugin-)?Version|Copilot-Integration-Id|originator|openai-(?:beta|organization|project)|anthropic-(?:version|beta)|client-version|app-version|plugin-version|ide-version|sec-ch-ua(?:-[a-z-]+)?)['"`]\s*(?:[:=]\s*(['"`][^'"`\r\n]{1,140}['"`]|[A-Za-z0-9_$.()+\- ]{1,80}))?/g;
         let hm;
         while ((hm = headerRe.exec(line)) !== null) {
             const hName = hm[1];
             const hVal = hm[2] ? hm[2].trim() : '';
-            if (hName && !FORBIDDEN_HEADERS.has(hName.toLowerCase())) {
+            const lowerH = hName.toLowerCase();
+            if (hName && !FORBIDDEN_HEADERS.has(lowerH) && !FORBIDDEN_PREFIXES.some((p) => lowerH.startsWith(p))) {
                 addUnique(out.headers, hVal ? `${hName}: ${hVal}` : hName, 45);
                 if (out.snippets.size < 20 && hVal) {
                     addUnique(out.snippets, `${fileLabel}: ${line.trim().slice(0, 220)}`, 20);
@@ -242,8 +272,8 @@ function scanTextContent(text, out, fileLabel) {
             let um;
             while ((um = urlRe.exec(line)) !== null) {
                 const u = um[0].replace(/[),.;'"`]+$/, '');
-                if (NOISE_HOST_RE.test(u)) continue;
-                if (/api|v1|v2|backend|chat|completions|responses|models|cloudcode|generativelanguage|openai|anthropic|z\.ai|workbuddy|qoder|opencode|aminer|xiaohuanxiong|phanthy|modelscope|doubao|kiro|trae|loomy|kimi|stepfun/i.test(u)) {
+                if (NOISE_HOST_RE.test(u) || DOCS_URL_RE.test(u)) continue;
+                if (/api|v1|v2|backend|chat|completions|responses|models|cloudcode|generativelanguage|openai|anthropic|z\.ai|workbuddy|qoder|opencode|aminer|xiaohuanxiong|phanthy|modelscope|doubao|kiro|trae|loomy|kimi|stepfun|githubcopilot|cline\.bot|factory\.ai|open-design\.ai|amazonaws\.com/i.test(u)) {
                     addUnique(out.endpoints, u.slice(0, 180), 35);
                 }
             }
@@ -450,13 +480,13 @@ async function unpackExeInstaller(exePath, tmpDir, out, result) {
 
     const asars = paths.filter((p) => /(?:^|[\\/])app\.asar$/i.test(p)).slice(0, 2);
     const metaFiles = paths.filter((p) =>
-        /(?:^|[\\/])(?:resources[\\/]app[\\/]package\.json|cli[\\/]package\.json|cli[\\/]product\.json|product\.json)$/i.test(p)
-        && !/node_modules|templates|skills-preinstall|vertical-packs/i.test(p),
+        /(?:^|[\\/])(?:resources[\\/]app[\\/]package\.json|resources[\\/]app[\\/]product\.json|cli[\\/]package\.json|cli[\\/]product\.json|product\.json)$/i.test(p)
+        && !/node_modules|templates|skills-preinstall|vertical-packs|agent-skills/i.test(p),
     ).slice(0, 12);
     const distJs = paths.filter((p) =>
-        /(?:resources[\\/]app[\\/]dist[\\/][^\\/]+\.(?:js|cjs|mjs)|cli[\\/]lib[\\/]node[\\/][^\\/]+\.(?:js|cjs|mjs))$/i.test(p)
-        && !/node_modules|skills-preinstall|vertical-packs|zcode-plugin/i.test(p),
-    ).slice(0, 20);
+        /(?:resources[\\/]app[\\/](?:dist|out)[\\/](?:(?:main|preload|server)[\\/])?[^\\/]+\.(?:js|cjs|mjs)|cli[\\/]lib[\\/]node[\\/][^\\/]+\.(?:js|cjs|mjs))$/i.test(p)
+        && !/node_modules|skills-preinstall|vertical-packs|zcode-plugin|agent-skills/i.test(p),
+    ).slice(0, 24);
     const mainExes = paths.filter((p) =>
         /\.exe$/i.test(p)
         && !/uninst|elevate|repair|updater|crashpad|squirrel|7za|rg\.exe/i.test(p)
@@ -620,20 +650,30 @@ async function unpackTarGzArchive(tarPath, tmpDir) {
     for (const e of safeEntries) {
         const lower = e.toLowerCase();
         if (/(?:^|\/)(?:locales|l10n|i18n|icons|images|fonts|media|swiftshader|test|tests|__pycache__|\.git)\//.test(lower)) continue;
+        if (VSCODE_BUILTIN_GRAMMAR_EXT_RE.test(lower)) continue;
         if (/\.(?:map|png|jpg|jpeg|webp|gif|ico|woff|woff2|ttf|otf|svg|pak|dat|wasm|so|so\.\d+|dylib|dll|node|d\.ts|md|txt|css|html)$/i.test(lower)) continue;
         const inNodeModules = /(?:^|\/)node_modules\//.test(lower);
         if (inNodeModules && !/node_modules\/(?:openai|@ai-sdk|electron)\//.test(lower)) continue;
         const base = path.posix.basename(lower);
-        if (base === 'package.json' || base === 'product.json') {
-            const depth = e.split('/').length;
-            scored.push({ entry: e, score: depth <= 4 ? 0 : 1 });
-        }
-        else if (base === 'app.asar') {
+        const isRootAppMeta = /(?:^|\/)(?:resources\/app\/(?:product|package)\.json|extension\/package\.json)$/i.test(lower)
+            || ((base === 'package.json' || base === 'product.json') && e.split('/').length <= 2);
+        const isBrandExt = BRAND_EXTENSION_RE.test(lower);
+        if (isRootAppMeta || base === 'app.asar') {
             scored.push({ entry: e, score: 0 });
         }
+        else if (isBrandExt && (base === 'package.json' || base === 'product.json' || /\.(?:js|mjs|cjs)$/i.test(base))) {
+            const isEntry = /(?:extension|main|index|client|agent|http|api|auth)\.(?:js|mjs|cjs)$/i.test(base);
+            scored.push({ entry: e, score: isEntry || base.endsWith('.json') ? 1 : 2 });
+        }
+        else if (base === 'package.json' || base === 'product.json') {
+            if (!/(?:^|\/)extensions\//i.test(lower)) {
+                scored.push({ entry: e, score: 2 });
+            }
+        }
         else if (/\.(?:js|mjs|cjs|json)$/i.test(base)) {
-            const hit = /(?:main|client|http|fetch|request|header|agent|version|config|auth|api|transport|provider|gateway|kiro|trae|solo|copilot|chat|extension|product)/i.test(lower);
-            scored.push({ entry: e, score: hit ? 2 : 3 });
+            const hit = /(?:^|\/)(?:out|dist)\/.*(?:main|client|http|fetch|request|header|agent|version|config|auth|api|transport|provider|gateway|kiro|trae|solo|copilot|chat|extension|product)/i.test(lower)
+                || /(?:main|client|http|fetch|request|header|agent|version|config|auth|api|transport|provider|gateway|kiro|trae|solo|copilot|chat|extension|product)/i.test(base);
+            scored.push({ entry: e, score: hit ? 3 : 4 });
         }
         else if (e.split('/').length <= 3 && !base.includes('.')) {
             binFallback.push(e);
@@ -692,13 +732,27 @@ export async function extractArtifactSignals(artifactFile, { key = '', version =
         else if (lower.endsWith('.zip') || lower.endsWith('.vsix') || lower.endsWith('.whl')) {
             result.fileType = path.extname(lower).slice(1);
             tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cph-disguise-'));
+            let zipInput = artifactFile;
+            // VS Code Marketplace /vspackage sometimes delivers a gzip-wrapped .vsix stream; unwrap transparently.
+            try {
+                const fdMagic = fs.openSync(artifactFile, 'r');
+                const magic = Buffer.alloc(2);
+                fs.readSync(fdMagic, magic, 0, 2, 0);
+                fs.closeSync(fdMagic);
+                if (magic[0] === 0x1f && magic[1] === 0x8b) {
+                    const unwrapped = path.join(tmpDir, '__unwrapped.zip');
+                    fs.writeFileSync(unwrapped, zlib.gunzipSync(fs.readFileSync(artifactFile)));
+                    zipInput = unwrapped;
+                }
+            }
+            catch { /* treat as plain zip */ }
             const unzipBin = findExecutable(['unzip']);
             const sevenZipBin = findExecutable(['7z', '7zz']);
             if (unzipBin) {
-                await execFileAsync(unzipBin, ['-qo', artifactFile, '-d', tmpDir], { timeout: 30_000, maxBuffer: 4 * 1024 * 1024 });
+                await execFileAsync(unzipBin, ['-qo', zipInput, '-d', tmpDir], { timeout: 30_000, maxBuffer: 4 * 1024 * 1024 });
             }
             else if (sevenZipBin) {
-                await execFileAsync(sevenZipBin, ['x', '-y', '-snl', `-o${tmpDir}`, '--', artifactFile], { timeout: 35_000, maxBuffer: 4 * 1024 * 1024 });
+                await execFileAsync(sevenZipBin, ['x', '-y', '-snl', `-o${tmpDir}`, '--', zipInput], { timeout: 35_000, maxBuffer: 4 * 1024 * 1024 });
             }
             else {
                 const safePyZip = [
@@ -719,7 +773,10 @@ export async function extractArtifactSignals(artifactFile, { key = '', version =
                     '    with zf.open(info) as src, open(target, "wb") as dst:',
                     '      dst.write(src.read())',
                 ].join('\n');
-                await execFileAsync('python3', ['-c', safePyZip, artifactFile, tmpDir], { timeout: 35_000, maxBuffer: 4 * 1024 * 1024 });
+                await execFileAsync('python3', ['-c', safePyZip, zipInput, tmpDir], { timeout: 35_000, maxBuffer: 4 * 1024 * 1024 });
+            }
+            if (zipInput !== artifactFile) {
+                try { fs.rmSync(zipInput, { force: true }); } catch { /* ignore */ }
             }
         }
         else if (lower.endsWith('.asar')) {
@@ -749,23 +806,32 @@ export async function extractArtifactSignals(artifactFile, { key = '', version =
             const allFiles = walkFiles(tmpDir);
             const textFiles = [];
             const binCandidates = [];
+            let packageMetaPriority = 99;
             for (const f of allFiles) {
-                const rel = path.relative(tmpDir, f);
+                const rel = path.relative(tmpDir, f).replace(/\\/g, '/');
                 const base = path.basename(f);
-                if ((base === 'package.json' || base === 'product.json') && !result.packageMeta) {
-                    try {
-                        const pkg = JSON.parse(fs.readFileSync(f, 'utf8'));
-                        if (pkg.version || pkg.name || pkg.applicationName) {
-                            result.packageMeta = {
-                                name: pkg.name || pkg.applicationName || null,
-                                version: pkg.version || null,
-                                description: typeof pkg.description === 'string' ? pkg.description.slice(0, 120) : null,
-                            };
+                if (base === 'package.json' || base === 'product.json') {
+                    const prio = /(?:^|\/)resources\/app\/product\.json$/i.test(rel) ? 0
+                        : /(?:^|\/)(?:resources\/app\/package\.json|extension\/package\.json|package\/package\.json|package\.json|product\.json)$/i.test(rel) ? 1
+                            : BRAND_EXTENSION_RE.test(rel) ? 2 : 5;
+                    if (prio < packageMetaPriority) {
+                        try {
+                            const pkg = JSON.parse(fs.readFileSync(f, 'utf8'));
+                            const ver = pkg.version || pkg.releaseVersion || null;
+                            const name = pkg.applicationName || pkg.name || null;
+                            if (ver || (name && !result.packageMeta)) {
+                                result.packageMeta = {
+                                    name,
+                                    version: ver,
+                                    description: typeof pkg.description === 'string' ? pkg.description.slice(0, 120) : null,
+                                };
+                                if (ver) packageMetaPriority = prio;
+                            }
+                            if (pkg.electronVersion) addUnique(out.runtimeVersions, `Electron/${pkg.electronVersion}`, 30);
+                            if (pkg.vscodeVersion) addUnique(out.runtimeVersions, `VSCode/${pkg.vscodeVersion}`, 30);
                         }
-                        if (pkg.electronVersion) addUnique(out.runtimeVersions, `Electron/${pkg.electronVersion}`, 30);
-                        if (pkg.vscodeVersion) addUnique(out.runtimeVersions, `VSCode/${pkg.vscodeVersion}`, 30);
+                        catch { /* ignore */ }
                     }
-                    catch { /* ignore */ }
                 }
                 if (base === 'app.asar') {
                     result.scannedFiles += scanAsarArchive(f, out, result, rel);
@@ -773,7 +839,9 @@ export async function extractArtifactSignals(artifactFile, { key = '', version =
                 }
                 const fStat = fs.statSync(f);
                 if (/\.(?:js|mjs|cjs|ts|py|json|yml|yaml)$/i.test(base) && fStat.size <= MAX_TEXT_FILE_BYTES) {
-                    const score = /(?:client|http|fetch|request|header|agent|version|config|auth|api|transport|provider|gateway)/i.test(rel) ? 0 : 1;
+                    if (VSCODE_BUILTIN_GRAMMAR_EXT_RE.test(rel)) continue;
+                    const score = BRAND_EXTENSION_RE.test(rel) ? 0
+                        : /(?:client|http|fetch|request|header|agent|version|config|auth|api|transport|provider|gateway|extension|main)/i.test(rel) ? 1 : 2;
                     textFiles.push({ f, rel, score });
                 }
                 else if (fStat.size >= 64 * 1024 && !/\.(?:png|jpg|jpeg|webp|gif|ico|woff|woff2|ttf|otf|map|d\.ts|md|txt|svg)$/i.test(base)) {
@@ -832,6 +900,11 @@ export function collectExistingDisguise({ rootDir, key, protocolSyncManager } = 
                 version: found.version || null,
                 userAgent: found.userAgent || '',
                 headers: found.headers || {},
+                ...(Array.isArray(found.removeHeaders) && found.removeHeaders.length ? { removeHeaders: found.removeHeaders } : {}),
+                ...(found.runtimeVersions && Object.keys(found.runtimeVersions).length ? { runtimeVersions: found.runtimeVersions } : {}),
+                ...(Array.isArray(found.pathRewrites) && found.pathRewrites.length ? { pathRewrites: found.pathRewrites } : {}),
+                ...(found.queryParams && Object.keys(found.queryParams).length ? { queryParams: found.queryParams } : {}),
+                ...(found.bodyDefaults && Object.keys(found.bodyDefaults).length ? { bodyDefaults: found.bodyDefaults } : {}),
                 notes: found.notes || '',
                 source: found.source || null,
             };
@@ -915,6 +988,16 @@ function sanitizeRecommendedOverride(rawOverride, targetVersion) {
             out.headers[k.trim()] = val;
         }
     }
+    const removeHeaders = sanitizeRemoveHeadersList(rawOverride?.removeHeaders);
+    if (removeHeaders.length > 0) out.removeHeaders = removeHeaders;
+    const runtimeVersions = sanitizeRuntimeVersionsMap(rawOverride?.runtimeVersions);
+    if (Object.keys(runtimeVersions).length > 0) out.runtimeVersions = runtimeVersions;
+    const pathRewrites = sanitizePathRewritesList(rawOverride?.pathRewrites);
+    if (pathRewrites.length > 0) out.pathRewrites = pathRewrites;
+    const queryParams = sanitizeQueryParamsMap(rawOverride?.queryParams);
+    if (Object.keys(queryParams).length > 0) out.queryParams = queryParams;
+    const bodyDefaults = sanitizeBodyDefaultsMap(rawOverride?.bodyDefaults);
+    if (Object.keys(bodyDefaults).length > 0) out.bodyDefaults = bodyDefaults;
     return out;
 }
 
@@ -948,12 +1031,12 @@ export async function analyzeAndPlanDisguiseUpgrade({
         '1. Base all findings strictly on the provided extracted package signals and existing adapter snippets. Never invent headers or endpoints.',
         '2. Never include authentication or transport headers (Authorization, Cookie, Host, Origin, Referer, X-Api-Key) in recommendedOverride.headers.',
         '3. Use `{{version}}` placeholder in User-Agent or header values where the version string is interpolated (e.g. `codex_cli_rs/{{version}}` or `opencode/{{version}}`).',
-        '4. If the existing adapter already dynamically injects the version and the header/runtime schema is unchanged, leave recommendedOverride.userAgent as "" and headers as {} (version bump only). If the new release changed the User-Agent template, Chrome/Electron/Bun/SDK token, or added/updated a static non-auth client header, populate recommendedOverride.userAgent / headers.',
+        '4. If the existing adapter already dynamically injects the version and the header/runtime schema is unchanged, leave recommendedOverride.userAgent as "" and headers as {} (version bump only). If the new release changed the User-Agent template, Chrome/Electron/Bun/CLI/VSCode runtime version, added/updated/removed a non-auth client header, renamed a same-origin API path, or added a required non-secret query param / scalar JSON body default, populate recommendedOverride.userAgent / headers / removeHeaders / runtimeVersions (keys: chrome, electron, bun, cli, vscode, version_code) / pathRewrites ([{"from":"/old","to":"/new"}]) / queryParams / bodyDefaults.',
         '5. ONLY put fields that ACTUALLY CHANGED into `changes`. Do NOT include unchanged checklist rows (if User-Agent, Header, Runtime, Endpoint, or Schema did not change, OMIT them from `changes`!).',
-        '6. Installer/updater CDN download domains (e.g. cdn-*.releases, latest.yml) and third-party multi-provider lists are NOT breaking API endpoint changes. Only emit `field: "Endpoint"` with `"impact": "breaking"` when the channel\'s own inference/auth/activity API host or path actually changed or broke compatibility.',
-        '7. Pay attention to `historicalExperience` if provided: avoid repeating header/UA overrides that previously caused rollbacks.',
+        '6. Installer/updater CDN download domains (e.g. cdn-*.releases, latest.yml) and third-party multi-provider lists are NOT breaking API endpoint changes. Only emit `field: "Endpoint"` with `"impact": "breaking"` when the channel\'s own inference/auth/activity API host or path actually changed or broke compatibility. When a same-origin API path changed cleanly, provide exact `pathRewrites` in `recommendedOverride` so it can be canary-verified and auto-rolled-back if needed.',
+        '7. Pay attention to `historicalExperience` if provided: avoid repeating overrides that previously caused rollbacks.',
         '8. Output ONLY one valid JSON object (no markdown prose outside JSON), with Simplified Chinese text in summary/reason/notes:',
-        '{"summary":"简明中文对比结论","changed":true,"breakingRisk":"low|medium|high","changes":[{"field":"Version|User-Agent|Header|Endpoint|Runtime|Schema","before":"...","after":"...","reason":"...","impact":"none|compatible|breaking"}],"recommendedOverride":{"version":"<newVersion>","userAgent":"","headers":{}},"notes":"简短中文升级备注(<=120字)"}',
+        '{"summary":"简明中文对比结论","changed":true,"breakingRisk":"low|medium|high","changes":[{"field":"Version|User-Agent|Header|Endpoint|Runtime|Schema","before":"...","after":"...","reason":"...","impact":"none|compatible|breaking"}],"recommendedOverride":{"version":"<newVersion>","userAgent":"","headers":{},"removeHeaders":[],"runtimeVersions":{},"pathRewrites":[],"queryParams":{},"bodyDefaults":{}},"notes":"简短中文升级备注(<=120字)"}',
     ].join('\n');
 
     const userPayload = {

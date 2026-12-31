@@ -56,6 +56,10 @@ export const CONSTANT_SPECS = [
     { name: 'KIMI_CODE_CLI_VERSION', file: 'src/channels/kimi-work/index.js', key: 'kimiCodeCli' },
     { name: 'MODELSCOPE_OPENAI_JS_VERSION', file: 'src/channels/modelscope-shared/core.js', key: 'openaiJs' },
     { name: 'OPENCODE_AI_SDK_UTILS_VERSION', file: 'src/channels/opencode/index.js', key: 'aiSdkUtils' },
+    { name: 'COPILOT_DEFAULT_CHAT_VERSION', file: 'src/channels/github-copilot/index.js', key: 'githubCopilot' },
+    { name: 'CLINE_DEFAULT_VERSION', file: 'src/channels/cline/index.js', key: 'cline' },
+    { name: 'FACTORY_DEFAULT_VERSION', file: 'src/channels/factory/index.js', key: 'factory' },
+    { name: 'OPENDESIGN_CLI_VERSION', file: 'src/channels/opendesign/index.js', key: 'opendesign' },
 ];
 
 export const FALLBACK_SPECS = [
@@ -486,6 +490,46 @@ export async function resolveArtifactUrl(key, version) {
                     } catch {}
                 }
                 return { skipped: 'no dist.tarball for @ai-sdk/provider-utils package' };
+            }
+            case 'githubCopilot': {
+                const safeVer = validArtifactVersion(version);
+                if (!safeVer) return { skipped: 'invalid version' };
+                return { url: `https://marketplace.visualstudio.com/_apis/public/gallery/publishers/GitHub/vsextensions/copilot-chat/${safeVer}/vspackage` };
+            }
+            case 'cline': {
+                const safeVer = validArtifactVersion(version);
+                if (!safeVer) return { skipped: 'invalid version' };
+                return { url: `https://marketplace.visualstudio.com/_apis/public/gallery/publishers/saoudrizwan/vsextensions/claude-dev/${safeVer}/vspackage` };
+            }
+            case 'factory': {
+                const safeVer = validArtifactVersion(version);
+                const candidates = [];
+                for (const reg of ['https://registry.npmmirror.com', 'https://registry.npmjs.org']) {
+                    if (safeVer) candidates.push(`${reg}/droid/${safeVer}`);
+                    candidates.push(`${reg}/droid/latest`);
+                }
+                for (const u of candidates) {
+                    try {
+                        const d = await fetchJson(u);
+                        if (d?.dist?.tarball) return { url: d.dist.tarball, ...(d.dist.integrity ? { integrity: d.dist.integrity } : {}) };
+                    } catch {}
+                }
+                return { skipped: 'no dist.tarball for droid package' };
+            }
+            case 'opendesign': {
+                const safeVer = validArtifactVersion(version);
+                const candidates = [];
+                for (const reg of ['https://registry.npmmirror.com', 'https://registry.npmjs.org']) {
+                    if (safeVer) candidates.push(`${reg}/opencode-opendesign-auth/${safeVer}`);
+                    candidates.push(`${reg}/opencode-opendesign-auth/latest`);
+                }
+                for (const u of candidates) {
+                    try {
+                        const d = await fetchJson(u);
+                        if (d?.dist?.tarball) return { url: d.dist.tarball, ...(d.dist.integrity ? { integrity: d.dist.integrity } : {}) };
+                    } catch {}
+                }
+                return { skipped: 'no dist.tarball for opencode-opendesign-auth package' };
             }
             case 'antigravity':
                 return { skipped: 'no public distribution URL (agy manual binary)' };

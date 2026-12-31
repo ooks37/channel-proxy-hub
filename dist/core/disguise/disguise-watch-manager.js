@@ -492,11 +492,14 @@ export class DisguiseWatchManager {
         // (avoids false positives from legacy v1 analyzer reports where unchanged endpoints were listed).
         const hasRealEndpointChange = endpointChanges.length > 0 || (changes.length === 0 && Boolean(diff.hasEndpointChanges));
         const hasRealSchemaChange = schemaChanges.length > 0 || (changes.length === 0 && Boolean(diff.hasSchemaChanges));
-        const explicitManual = Boolean(diff.requiresManualReview) && (p?.analysis?.analyzerVersion >= 2 || changes.length === 0);
-        if (!explicitManual && risk !== 'high' && !hasRealEndpointChange && !hasRealSchemaChange) return null;
+        const hasValidatedPathRewrites = Array.isArray(diff.recommendedOverride?.pathRewrites) && diff.recommendedOverride.pathRewrites.length > 0;
+        const canCanaryPatchEndpoint = hasRealEndpointChange && !hasRealSchemaChange && risk !== 'high' && hasValidatedPathRewrites && typeof this.onVerifyDeploy === 'function';
+        const effectiveEndpointBlock = hasRealEndpointChange && !canCanaryPatchEndpoint;
+        const explicitManual = Boolean(diff.requiresManualReview) && !canCanaryPatchEndpoint && (p?.analysis?.analyzerVersion >= 2 || changes.length === 0);
+        if (!explicitManual && risk !== 'high' && !effectiveEndpointBlock && !hasRealSchemaChange) return null;
         const parts = [];
         if (risk === 'high') parts.push('高破坏风险 (breakingRisk=high)');
-        if (hasRealEndpointChange) {
+        if (effectiveEndpointBlock) {
             parts.push(`检测到 ${Math.max(1, endpointChanges.length)} 处上游接口 (Endpoint) 变更`);
         }
         if (hasRealSchemaChange) {
@@ -654,7 +657,15 @@ export class DisguiseWatchManager {
     handleLiveRollback({ key, from, to, reason = 'channel-regression', overrideSummary = null } = {}) {
         if (!key || !to) return null;
         this.experienceStore?.recordRollback?.({ key, from, to, reason, overrideSummary, source: 'live-traffic' });
-        const hadOverrides = Boolean(overrideSummary && (overrideSummary.userAgent || (overrideSummary.headerKeys || []).length > 0));
+        const hadOverrides = Boolean(overrideSummary && (
+            overrideSummary.userAgent
+            || (overrideSummary.headerKeys || []).length > 0
+            || (overrideSummary.removeHeaders || []).length > 0
+            || (overrideSummary.runtimeKeys || []).length > 0
+            || Number(overrideSummary.pathRewritesCount || 0) > 0
+            || (overrideSummary.queryParamKeys || []).length > 0
+            || (overrideSummary.bodyDefaultKeys || []).length > 0
+        ));
         const state = this._readState();
         const existing = this._findPending(state, key, to);
         if (hadOverrides) {
@@ -1097,11 +1108,28 @@ export class DisguiseWatchManager {
         if (this.isAlertOnly?.()) throw new Error('仅告警模式不允许部署');
         if (p.deploy?.status === 'rollback_failed') throw new Error('回滚结果尚未确认，暂停部署');
         const aiRec = applyAiOverrides && p.analysis?.aiUsed === true ? p.analysis?.diff?.recommendedOverride : null;
-        const overridePayload = aiRec && (aiRec.userAgent || Object.keys(aiRec.headers || {}).length) ? {
+        const hasAiMutations = Boolean(aiRec && (
+            aiRec.userAgent
+            || Object.keys(aiRec.headers || {}).length > 0
+            || (Array.isArray(aiRec.removeHeaders) && aiRec.removeHeaders.length > 0)
+            || (aiRec.runtimeVersions && Object.keys(aiRec.runtimeVersions).length > 0)
+            || (Array.isArray(aiRec.pathRewrites) && aiRec.pathRewrites.length > 0)
+            || (aiRec.queryParams && Object.keys(aiRec.queryParams).length > 0)
+            || (aiRec.bodyDefaults && Object.keys(aiRec.bodyDefaults).length > 0)
+        ));
+        const freshNotes = p.analysis?.aiUsed === true
+            ? (p.analysis?.diff?.notes || p.analysis?.diff?.summary?.slice(0, 200) || undefined)
+            : undefined;
+        const overridePayload = hasAiMutations ? {
             userAgent: aiRec.userAgent || undefined,
             headers: aiRec.headers && Object.keys(aiRec.headers).length > 0 ? aiRec.headers : undefined,
-            notes: p.analysis?.diff?.notes || p.analysis?.diff?.summary?.slice(0, 200) || undefined,
-        } : null;
+            removeHeaders: Array.isArray(aiRec.removeHeaders) && aiRec.removeHeaders.length > 0 ? aiRec.removeHeaders : undefined,
+            runtimeVersions: aiRec.runtimeVersions && Object.keys(aiRec.runtimeVersions).length > 0 ? aiRec.runtimeVersions : undefined,
+            pathRewrites: Array.isArray(aiRec.pathRewrites) && aiRec.pathRewrites.length > 0 ? aiRec.pathRewrites : undefined,
+            queryParams: aiRec.queryParams && Object.keys(aiRec.queryParams).length > 0 ? aiRec.queryParams : undefined,
+            bodyDefaults: aiRec.bodyDefaults && Object.keys(aiRec.bodyDefaults).length > 0 ? aiRec.bodyDefaults : undefined,
+            notes: freshNotes,
+        } : (freshNotes ? { notes: freshNotes } : null);
         if (this.onDeployUpdate) {
             await this.onDeployUpdate(p.key, p.to, overridePayload);
         }
@@ -1119,10 +1147,15 @@ export class DisguiseWatchManager {
             previousVersion,
             version: p.to,
             at: new Date().toISOString(),
-            appliedAiOverrides: Boolean(overridePayload && (overridePayload.userAgent || overridePayload.headers)),
-            overrideSummary: overridePayload ? {
+            appliedAiOverrides: hasAiMutations,
+            overrideSummary: hasAiMutations ? {
                 userAgent: overridePayload.userAgent || '',
                 headerKeys: overridePayload.headers ? Object.keys(overridePayload.headers) : [],
+                removeHeaders: overridePayload.removeHeaders || [],
+                runtimeKeys: overridePayload.runtimeVersions ? Object.keys(overridePayload.runtimeVersions) : [],
+                pathRewritesCount: overridePayload.pathRewrites ? overridePayload.pathRewrites.length : 0,
+                queryParamKeys: overridePayload.queryParams ? Object.keys(overridePayload.queryParams) : [],
+                bodyDefaultKeys: overridePayload.bodyDefaults ? Object.keys(overridePayload.bodyDefaults) : [],
             } : null,
         };
         if (push) {

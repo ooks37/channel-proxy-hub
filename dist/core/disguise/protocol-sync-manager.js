@@ -104,15 +104,15 @@ export const BUILTIN_CLIENT_CATALOG = Object.freeze([
     { key: 'qoderIntl', label: 'Qoder 国际版', channelId: 'qoder-intl', version: CLIENT_VERSION_DEFAULTS.qoder.version, autoProbe: false },
     { key: 'zcodeIntl', label: 'ZCode 国际版', channelId: 'zcode-intl', version: CLIENT_VERSION_DEFAULTS.zcode.version, autoProbe: false },
     { key: 'muse', label: 'Meta Muse Code', channelId: 'muse', version: '0.1.0', autoProbe: false },
-    { key: 'githubCopilot', label: 'GitHub Copilot', channelId: 'github-copilot', version: '0.68.0', autoProbe: false },
+    { key: 'githubCopilot', label: 'GitHub Copilot Chat', channelId: 'github-copilot', version: CLIENT_VERSION_DEFAULTS.githubCopilot.version, autoProbe: true },
     { key: 'minimaxCodeCn', label: 'MiniMax Code 国内版', channelId: 'minimax-code-cn', version: '1.0.0', autoProbe: false },
     { key: 'minimaxCodeIntl', label: 'MiniMax Code 国际版', channelId: 'minimax-code-intl', version: '1.0.0', autoProbe: false },
     { key: 'mobook', label: '书灵墨宝 MoBook', channelId: 'mobook', version: '1.0.0', autoProbe: false },
     { key: 'meoo', label: '秒悟 Meoo', channelId: 'meoo', version: '1.0.0', autoProbe: false },
     { key: 'bailucode', label: '白鹿 BAILU', channelId: 'bailucode', version: '1.0.0', autoProbe: false },
-    { key: 'opendesign', label: 'Open Design Cloud', channelId: 'opendesign', version: '0.1.4', autoProbe: false },
-    { key: 'cline', label: 'Cline', channelId: 'cline', version: '3.15.0', autoProbe: false },
-    { key: 'factory', label: 'Factory Droid', channelId: 'factory', version: '1.39.0', autoProbe: false },
+    { key: 'opendesign', label: 'Open Design CLI', channelId: 'opendesign', version: CLIENT_VERSION_DEFAULTS.opendesign.version, autoProbe: true },
+    { key: 'cline', label: 'Cline', channelId: 'cline', version: CLIENT_VERSION_DEFAULTS.cline.version, autoProbe: true },
+    { key: 'factory', label: 'Factory Droid CLI', channelId: 'factory', version: CLIENT_VERSION_DEFAULTS.factory.version, autoProbe: true },
     { key: 'nous', label: 'Nous Portal', channelId: 'nous', version: '1.0.0', autoProbe: false },
 ]);
 
@@ -120,12 +120,142 @@ export const BUILTIN_CLIENT_CATALOG = Object.freeze([
 const retiredClient = key => key === 'doubaoWork' || key === 'doubao-work';
 const BUILTIN_BY_KEY = new Map(BUILTIN_CLIENT_CATALOG.map((c) => [c.key, c]));
 
+const FORBIDDEN_QUERY_PARAMS = new Set([
+    'token', 'access_token', 'refresh_token', 'api_key', 'apikey', 'key', 'secret',
+    'password', 'sig', 'signature', 'auth', 'authorization', 'cookie', 'session',
+]);
+const FORBIDDEN_BODY_FIELDS = new Set([
+    'messages', 'input', 'prompt', 'model', 'tools', 'tool_choice', 'functions', 'function_call',
+    'stream', 'max_tokens', 'max_output_tokens', 'max_completion_tokens', 'system',
+    'temperature', 'top_p', 'top_k', 'stop', 'response_format', 'thinking', 'reasoning',
+    'api_key', 'apikey', 'token', 'access_token', 'refresh_token', 'password', 'secret', 'authorization', 'cookie',
+]);
+
 // Runtime in-memory channel override registry (queried on every outbound gateway request with zero DB hit)
 const runtimeChannelOverrides = new Map();
+// Runtime auxiliary version overrides per client key (e.g. chrome, electron, bun, cli, vscode, version_code)
+const runtimeVersionOverrides = new Map();
+
+export function getDynamicRuntimeVersion(key, runtimeName, fallback = '') {
+    const k = String(key || '').trim();
+    const rn = String(runtimeName || '').trim().toLowerCase();
+    if (!k || !rn) return fallback;
+    const map = runtimeVersionOverrides.get(k);
+    if (map && typeof map[rn] === 'string' && map[rn]) return map[rn];
+    return fallback;
+}
 
 export function getRuntimeProtocolOverride(channelId) {
     if (!channelId) return null;
     return runtimeChannelOverrides.get(channelId) || null;
+}
+
+function interpolateTemplate(val, ver, runtimeVersions) {
+    let out = String(val ?? '').replace(/\{\{\s*version\s*\}\}/gi, ver || '');
+    if (runtimeVersions && typeof runtimeVersions === 'object') {
+        out = out.replace(/\{\{\s*runtime\.([A-Za-z0-9_.-]+)\s*\}\}/gi, (_m, name) => {
+            const rv = runtimeVersions[String(name || '').toLowerCase()];
+            return typeof rv === 'string' ? rv : '';
+        });
+    }
+    return out;
+}
+
+export function sanitizeRemoveHeadersList(raw) {
+    if (!Array.isArray(raw)) return [];
+    const out = [];
+    for (const item of raw) {
+        const name = String(item || '').trim();
+        if (!name || !/^[A-Za-z0-9-]+$/.test(name) || name.length > 64) continue;
+        if (isForbiddenOverrideHeader(name)) continue;
+        const lower = name.toLowerCase();
+        if (lower === 'content-type' || lower === 'accept' || lower === 'accept-encoding') continue;
+        if (!out.some((x) => x.toLowerCase() === lower)) out.push(name);
+        if (out.length >= 20) break;
+    }
+    return out;
+}
+
+export function sanitizeRuntimeVersionsMap(raw) {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+    const out = {};
+    for (const [k, v] of Object.entries(raw)) {
+        const name = String(k || '').trim().toLowerCase();
+        const ver = String(v ?? '').trim();
+        if (!name || !/^[a-z][a-z0-9_.-]{0,31}$/.test(name)) continue;
+        if (!ver || !/^[0-9A-Za-z._-]{1,36}$/.test(ver) || HEADER_CTRL_RE.test(ver)) continue;
+        out[name] = ver;
+        if (Object.keys(out).length >= 12) break;
+    }
+    return out;
+}
+
+export function sanitizePathRewritesList(raw) {
+    if (!Array.isArray(raw)) return [];
+    const out = [];
+    for (const rule of raw) {
+        if (!rule || typeof rule !== 'object') continue;
+        const from = String(rule.from || '').trim();
+        const to = String(rule.to || '').trim();
+        if (!from || !to || from === to) continue;
+        if (!from.startsWith('/') || !to.startsWith('/')) continue;
+        if (from.length > 200 || to.length > 200) continue;
+        if (HEADER_CTRL_RE.test(from) || HEADER_CTRL_RE.test(to)) continue;
+        if (from.includes('://') || to.includes('://') || from.includes('..') || to.includes('..')) continue;
+        if (/^\/\//.test(from) || /^\/\//.test(to) || from.includes('?') || to.includes('?') || from.includes('#') || to.includes('#')) continue;
+        if (!out.some((r) => r.from === from)) out.push({ from, to });
+        if (out.length >= 8) break;
+    }
+    return out;
+}
+
+export function sanitizeQueryParamsMap(raw) {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+    const out = {};
+    for (const [k, v] of Object.entries(raw)) {
+        const name = String(k || '').trim();
+        const val = String(v ?? '').trim();
+        if (!name || !/^[A-Za-z0-9._-]{1,48}$/.test(name)) continue;
+        if (FORBIDDEN_QUERY_PARAMS.has(name.toLowerCase())) continue;
+        if (!val || val.length > 160 || HEADER_CTRL_RE.test(val)) continue;
+        out[name] = val;
+        if (Object.keys(out).length >= 10) break;
+    }
+    return out;
+}
+
+export function sanitizeBodyDefaultsMap(raw) {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+    const out = {};
+    for (const [k, v] of Object.entries(raw)) {
+        const name = String(k || '').trim();
+        if (!name || !/^[A-Za-z0-9_.-]{1,48}$/.test(name)) continue;
+        if (FORBIDDEN_BODY_FIELDS.has(name.toLowerCase()) || name === '__proto__' || name === 'constructor' || name === 'prototype') continue;
+        if (typeof v === 'string') {
+            const clean = v.trim();
+            if (!clean || clean.length > 200 || HEADER_CTRL_RE.test(clean)) continue;
+            out[name] = clean;
+        } else if ((typeof v === 'number' && Number.isFinite(v)) || typeof v === 'boolean') {
+            out[name] = v;
+        } else {
+            continue;
+        }
+        if (Object.keys(out).length >= 12) break;
+    }
+    return out;
+}
+
+function hasEffectiveProtocolOverride(entry) {
+    if (!entry) return false;
+    return Boolean(
+        entry.userAgent
+        || (entry.headers && Object.keys(entry.headers).length > 0)
+        || (Array.isArray(entry.removeHeaders) && entry.removeHeaders.length > 0)
+        || (entry.runtimeVersions && Object.keys(entry.runtimeVersions).length > 0)
+        || (Array.isArray(entry.pathRewrites) && entry.pathRewrites.length > 0)
+        || (entry.queryParams && Object.keys(entry.queryParams).length > 0)
+        || (entry.bodyDefaults && Object.keys(entry.bodyDefaults).length > 0),
+    );
 }
 
 export function applyRuntimeProtocolOverrides(channelId, prepared) {
@@ -133,6 +263,16 @@ export function applyRuntimeProtocolOverrides(channelId, prepared) {
     const entries = runtimeChannelOverrides.get(channelId);
     if (!Array.isArray(entries) || entries.length === 0) return prepared;
     const headers = { ...(prepared.headers || {}) };
+    let headersMutated = false;
+    const deleteHeader = (name) => {
+        const lower = name.toLowerCase();
+        for (const k of Object.keys(headers)) {
+            if (k.toLowerCase() === lower) {
+                delete headers[k];
+                headersMutated = true;
+            }
+        }
+    };
     // Case-insensitive set: never leave both `user-agent` and `User-Agent` (or any other duplicate) behind.
     const setHeader = (name, val) => {
         const lower = name.toLowerCase();
@@ -140,12 +280,25 @@ export function applyRuntimeProtocolOverrides(channelId, prepared) {
             if (k.toLowerCase() === lower) delete headers[k];
         }
         headers[lower === 'user-agent' ? 'User-Agent' : name] = val;
+        headersMutated = true;
     };
+    let effectiveUrl = typeof prepared.url === 'string' ? prepared.url : null;
+    let urlMutated = false;
+    let effectiveBody = prepared.body;
+    let bodyMutated = false;
     const tags = [];
     for (const entry of entries) {
         if (!entry || entry.enabled === false) continue;
         const ver = String(entry.version || '').trim();
-        const interpolate = (val) => String(val ?? '').replace(/\{\{\s*version\s*\}\}/gi, ver);
+        const rvs = entry.runtimeVersions || {};
+        const interpolate = (val) => interpolateTemplate(val, ver, rvs);
+        if (Array.isArray(entry.removeHeaders) && entry.removeHeaders.length > 0) {
+            for (const hk of entry.removeHeaders) {
+                const name = String(hk || '').trim();
+                if (!name || isForbiddenOverrideHeader(name)) continue;
+                deleteHeader(name);
+            }
+        }
         if (entry.userAgent && String(entry.userAgent).trim()) {
             const ua = interpolate(entry.userAgent).trim();
             if (ua && !HEADER_CTRL_RE.test(ua)) setHeader('User-Agent', ua);
@@ -159,10 +312,66 @@ export function applyRuntimeProtocolOverrides(channelId, prepared) {
                 if (val && !HEADER_CTRL_RE.test(val)) setHeader(name, val);
             }
         }
+        // Same-origin path rewrites + safe query params (never changes origin/host/protocol)
+        if (effectiveUrl && ((Array.isArray(entry.pathRewrites) && entry.pathRewrites.length > 0) || (entry.queryParams && Object.keys(entry.queryParams).length > 0))) {
+            try {
+                const u = new URL(effectiveUrl);
+                if (u.protocol === 'https:' || u.protocol === 'http:') {
+                    let changed = false;
+                    for (const rule of entry.pathRewrites || []) {
+                        if (!rule?.from || !rule?.to) continue;
+                        if (u.pathname === rule.from) {
+                            u.pathname = rule.to;
+                            changed = true;
+                            break;
+                        }
+                        if (u.pathname.startsWith(rule.from + '/')) {
+                            u.pathname = rule.to + u.pathname.slice(rule.from.length);
+                            changed = true;
+                            break;
+                        }
+                    }
+                    if (entry.queryParams && typeof entry.queryParams === 'object') {
+                        for (const [qk, qv] of Object.entries(entry.queryParams)) {
+                            if (FORBIDDEN_QUERY_PARAMS.has(String(qk || '').toLowerCase())) continue;
+                            const val = interpolate(qv).trim();
+                            if (val && !HEADER_CTRL_RE.test(val) && !u.searchParams.has(qk)) {
+                                u.searchParams.set(qk, val);
+                                changed = true;
+                            }
+                        }
+                    }
+                    if (changed) {
+                        effectiveUrl = u.toString();
+                        urlMutated = true;
+                    }
+                }
+            }
+            catch { /* keep original url */ }
+        }
+        // Additive non-secret JSON body defaults (never overwrites caller fields or core LLM fields)
+        if (entry.bodyDefaults && Object.keys(entry.bodyDefaults).length > 0
+            && effectiveBody && typeof effectiveBody === 'object' && !Array.isArray(effectiveBody) && !Buffer.isBuffer(effectiveBody)) {
+            let cloned = bodyMutated ? effectiveBody : null;
+            for (const [bk, bv] of Object.entries(entry.bodyDefaults)) {
+                if (FORBIDDEN_BODY_FIELDS.has(String(bk || '').toLowerCase())) continue;
+                if (Object.prototype.hasOwnProperty.call(effectiveBody, bk)) continue;
+                const val = typeof bv === 'string' ? interpolate(bv).trim() : bv;
+                if (typeof val === 'string' && (!val || HEADER_CTRL_RE.test(val))) continue;
+                if (!cloned) cloned = { ...effectiveBody };
+                cloned[bk] = val;
+            }
+            if (cloned) {
+                effectiveBody = cloned;
+                bodyMutated = true;
+            }
+        }
         if (ver) tags.push(`${entry.key}@${ver}`);
     }
     if (tags.length === 0) return prepared;
-    prepared.headers = headers;
+    if (headersMutated) prepared.headers = headers;
+    if (urlMutated) prepared.url = effectiveUrl;
+    if (bodyMutated) prepared.body = effectiveBody;
     const tagStr = `[协议同步:${tags.slice(0, 2).join(',')}]`;
     if (prepared.disguiseReport && !String(prepared.disguiseReport).includes(tagStr)) {
         prepared.disguiseReport = `${prepared.disguiseReport} ${tagStr}`;
@@ -385,10 +594,15 @@ export class ProtocolSyncManager {
 
     _syncRuntimeOverrides() {
         runtimeChannelOverrides.clear();
+        runtimeVersionOverrides.clear();
         for (const entry of Object.values(this._state.clients || {})) {
             if (!entry || entry.enabled === false || retiredClient(entry.key)) continue;
             if ((Object.prototype.hasOwnProperty.call(CLIENT_VERSION_DEFAULTS, entry.key) || BUILTIN_BY_KEY.has(entry.key)) && entry.version) {
                 setDynamicClientVersion(entry.key, entry.version, { allowDowngrade: Boolean(entry.allowDowngrade) });
+            }
+            const rvs = sanitizeRuntimeVersionsMap(entry.runtimeVersions);
+            if (Object.keys(rvs).length > 0) {
+                runtimeVersionOverrides.set(entry.key, rvs);
             }
             const builtinMeta = BUILTIN_BY_KEY.get(entry.key);
             const rawCids = Array.isArray(entry.channelIds) && entry.channelIds.length > 0
@@ -397,12 +611,17 @@ export class ProtocolSyncManager {
                     ? builtinMeta.channelIds
                     : [entry.channelId];
             const targetCids = [...new Set(rawCids.map((x) => String(x || '').trim()).filter((x) => x && x !== '*'))];
-            if (targetCids.length > 0 && (entry.userAgent || (entry.headers && Object.keys(entry.headers).length > 0))) {
+            if (targetCids.length > 0 && hasEffectiveProtocolOverride(entry)) {
                 const overrideObj = {
                     key: entry.key,
                     version: entry.version || '',
                     userAgent: entry.userAgent || '',
                     headers: entry.headers || {},
+                    removeHeaders: sanitizeRemoveHeadersList(entry.removeHeaders),
+                    runtimeVersions: rvs,
+                    pathRewrites: sanitizePathRewritesList(entry.pathRewrites),
+                    queryParams: sanitizeQueryParamsMap(entry.queryParams),
+                    bodyDefaults: sanitizeBodyDefaultsMap(entry.bodyDefaults),
                     enabled: true,
                 };
                 for (const cid of targetCids) {
@@ -414,15 +633,25 @@ export class ProtocolSyncManager {
         }
     }
 
-    /** Capture a clean snapshot of all current client overrides (version + userAgent + headers) for rollback. */
+    /** Capture a clean snapshot of all current client overrides (version + UA + headers + protocol patches) for rollback. */
     getClientOverridesSnapshot() {
         const snap = {};
         for (const [key, entry] of Object.entries(this._state.clients || {})) {
             if (!entry) continue;
+            const removeHeaders = sanitizeRemoveHeadersList(entry.removeHeaders);
+            const runtimeVersions = sanitizeRuntimeVersionsMap(entry.runtimeVersions);
+            const pathRewrites = sanitizePathRewritesList(entry.pathRewrites);
+            const queryParams = sanitizeQueryParamsMap(entry.queryParams);
+            const bodyDefaults = sanitizeBodyDefaultsMap(entry.bodyDefaults);
             snap[key] = {
                 version: entry.version || '',
                 userAgent: entry.userAgent || '',
                 headers: entry.headers && typeof entry.headers === 'object' ? { ...entry.headers } : {},
+                ...(removeHeaders.length ? { removeHeaders } : {}),
+                ...(Object.keys(runtimeVersions).length ? { runtimeVersions } : {}),
+                ...(pathRewrites.length ? { pathRewrites } : {}),
+                ...(Object.keys(queryParams).length ? { queryParams } : {}),
+                ...(Object.keys(bodyDefaults).length ? { bodyDefaults } : {}),
                 notes: entry.notes || '',
                 enabled: entry.enabled !== false,
             };
@@ -430,7 +659,7 @@ export class ProtocolSyncManager {
         return snap;
     }
 
-    /** Restore client overrides (including clearing bad userAgent/headers introduced after snapshot). */
+    /** Restore client overrides (including clearing bad UA/headers/protocol patches introduced after snapshot). */
     restoreClientOverridesSnapshot(snapshot, onlyKey = null) {
         if (!snapshot || typeof snapshot !== 'object') return { restored: 0, cleared: 0 };
         const before = structuredClone(this._state.clients);
@@ -452,6 +681,11 @@ export class ProtocolSyncManager {
             existing.version = target.version || existing.version;
             existing.userAgent = target.userAgent || '';
             existing.headers = target.headers && typeof target.headers === 'object' ? { ...target.headers } : {};
+            existing.removeHeaders = sanitizeRemoveHeadersList(target.removeHeaders);
+            existing.runtimeVersions = sanitizeRuntimeVersionsMap(target.runtimeVersions);
+            existing.pathRewrites = sanitizePathRewritesList(target.pathRewrites);
+            existing.queryParams = sanitizeQueryParamsMap(target.queryParams);
+            existing.bodyDefaults = sanitizeBodyDefaultsMap(target.bodyDefaults);
             existing.notes = target.notes || '';
             existing.enabled = target.enabled !== false;
             existing.allowDowngrade = true;
@@ -525,6 +759,11 @@ export class ProtocolSyncManager {
                 autoProbe: Boolean(b.autoProbe),
                 userAgent: '',
                 headers: {},
+                removeHeaders: [],
+                runtimeVersions: {},
+                pathRewrites: [],
+                queryParams: {},
+                bodyDefaults: {},
                 probeUrl: '',
                 probeMode: 'none',
                 probePath: '',
@@ -743,6 +982,11 @@ export class ProtocolSyncManager {
             version,
             userAgent: input.userAgent !== undefined ? String(input.userAgent || '').trim().slice(0, 512) : (prev.userAgent || ''),
             headers: input.headers !== undefined ? sanitizeHeadersMap(input.headers) : (prev.headers || {}),
+            removeHeaders: input.removeHeaders !== undefined ? sanitizeRemoveHeadersList(input.removeHeaders) : sanitizeRemoveHeadersList(prev.removeHeaders),
+            runtimeVersions: input.runtimeVersions !== undefined ? sanitizeRuntimeVersionsMap(input.runtimeVersions) : sanitizeRuntimeVersionsMap(prev.runtimeVersions),
+            pathRewrites: input.pathRewrites !== undefined ? sanitizePathRewritesList(input.pathRewrites) : sanitizePathRewritesList(prev.pathRewrites),
+            queryParams: input.queryParams !== undefined ? sanitizeQueryParamsMap(input.queryParams) : sanitizeQueryParamsMap(prev.queryParams),
+            bodyDefaults: input.bodyDefaults !== undefined ? sanitizeBodyDefaultsMap(input.bodyDefaults) : sanitizeBodyDefaultsMap(prev.bodyDefaults),
             probeUrl,
             probeMode,
             probePath: input.probePath !== undefined ? String(input.probePath || '').trim().slice(0, 200) : (prev.probePath || ''),
@@ -997,6 +1241,11 @@ export class ProtocolSyncManager {
             version: (overrides && typeof overrides[c.key] === 'string' && overrides[c.key].trim()) ? overrides[c.key].trim() : c.version,
             userAgent: c.userAgent || '',
             headers: c.headers || {},
+            ...(Array.isArray(c.removeHeaders) && c.removeHeaders.length ? { removeHeaders: c.removeHeaders } : {}),
+            ...(c.runtimeVersions && Object.keys(c.runtimeVersions).length ? { runtimeVersions: c.runtimeVersions } : {}),
+            ...(Array.isArray(c.pathRewrites) && c.pathRewrites.length ? { pathRewrites: c.pathRewrites } : {}),
+            ...(c.queryParams && Object.keys(c.queryParams).length ? { queryParams: c.queryParams } : {}),
+            ...(c.bodyDefaults && Object.keys(c.bodyDefaults).length ? { bodyDefaults: c.bodyDefaults } : {}),
             notes: c.notes || '',
             enabled: c.enabled !== false,
             updatedAt: c.updatedAt,
@@ -1245,7 +1494,12 @@ export class ProtocolSyncManager {
             const sameMeta = existing
                 && existing.version === ver
                 && (existing.userAgent || '') === String(item.userAgent || '')
-                && JSON.stringify(existing.headers || {}) === JSON.stringify(sanitizeHeadersMap(item.headers));
+                && JSON.stringify(existing.headers || {}) === JSON.stringify(sanitizeHeadersMap(item.headers))
+                && JSON.stringify(sanitizeRemoveHeadersList(existing.removeHeaders)) === JSON.stringify(sanitizeRemoveHeadersList(item.removeHeaders))
+                && JSON.stringify(sanitizeRuntimeVersionsMap(existing.runtimeVersions)) === JSON.stringify(sanitizeRuntimeVersionsMap(item.runtimeVersions))
+                && JSON.stringify(sanitizePathRewritesList(existing.pathRewrites)) === JSON.stringify(sanitizePathRewritesList(item.pathRewrites))
+                && JSON.stringify(sanitizeQueryParamsMap(existing.queryParams)) === JSON.stringify(sanitizeQueryParamsMap(item.queryParams))
+                && JSON.stringify(sanitizeBodyDefaultsMap(existing.bodyDefaults)) === JSON.stringify(sanitizeBodyDefaultsMap(item.bodyDefaults));
             if (sameMeta) {
                 skipped.push({ key: rawKey, reason: 'unchanged' });
                 continue;
@@ -1270,6 +1524,11 @@ export class ProtocolSyncManager {
                     previousVersion: curVer || null,
                     userAgent: String(item.userAgent ?? '').slice(0, 512),
                     headers: sanitizeHeadersMap(item.headers),
+                    removeHeaders: sanitizeRemoveHeadersList(item.removeHeaders),
+                    runtimeVersions: sanitizeRuntimeVersionsMap(item.runtimeVersions),
+                    pathRewrites: sanitizePathRewritesList(item.pathRewrites),
+                    queryParams: sanitizeQueryParamsMap(item.queryParams),
+                    bodyDefaults: sanitizeBodyDefaultsMap(item.bodyDefaults),
                     notes: String(item.notes ?? '').slice(0, 500),
                     source,
                     receivedAt: new Date().toISOString(),
@@ -1296,6 +1555,11 @@ export class ProtocolSyncManager {
                 version: ver,
                 userAgent: item.userAgent ?? existing?.userAgent ?? '',
                 headers: item.headers ?? existing?.headers ?? {},
+                ...(item.removeHeaders !== undefined ? { removeHeaders: item.removeHeaders } : {}),
+                ...(item.runtimeVersions !== undefined ? { runtimeVersions: item.runtimeVersions } : {}),
+                ...(item.pathRewrites !== undefined ? { pathRewrites: item.pathRewrites } : {}),
+                ...(item.queryParams !== undefined ? { queryParams: item.queryParams } : {}),
+                ...(item.bodyDefaults !== undefined ? { bodyDefaults: item.bodyDefaults } : {}),
                 notes: item.notes ?? existing?.notes ?? '',
                 enabled: item.enabled !== undefined ? Boolean(item.enabled) : true,
             }, { source });
@@ -1348,6 +1612,11 @@ export class ProtocolSyncManager {
                     version: item.version,
                     userAgent: item.userAgent,
                     headers: item.headers,
+                    ...(item.removeHeaders !== undefined ? { removeHeaders: item.removeHeaders } : {}),
+                    ...(item.runtimeVersions !== undefined ? { runtimeVersions: item.runtimeVersions } : {}),
+                    ...(item.pathRewrites !== undefined ? { pathRewrites: item.pathRewrites } : {}),
+                    ...(item.queryParams !== undefined ? { queryParams: item.queryParams } : {}),
+                    ...(item.bodyDefaults !== undefined ? { bodyDefaults: item.bodyDefaults } : {}),
                     notes: item.notes,
                     enabled: true,
                 }, { source: item.source || 'incoming-manual' });

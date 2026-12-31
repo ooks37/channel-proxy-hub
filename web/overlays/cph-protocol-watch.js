@@ -53,7 +53,7 @@
       '</div>' +
       (verification ? '<div style="margin-top:12px;overflow-wrap:anywhere"><b>最近升级验收 · ' + esc(verification.key) + ' ' + esc(verification.version) + '</b> · ' + esc(labels[verification.status] || verification.status) +
         (verification.expired ? ' · 观察窗已结束' : '') +
-        (change && change.key === verification.key && verification.status !== 'rolled-back' ? '<div>版本 ' + esc(change.from) + ' → ' + esc(change.to) + ' · UA ' + (change.userAgentChanged ? '有变化' : '未变') + ' · 变更头字段 ' + esc(change.headerKeys.join('、') || '无') + '</div>' : '') +
+        (change && change.key === verification.key && verification.status !== 'rolled-back' ? '<div>版本 ' + esc(change.from) + ' → ' + esc(change.to) + ' · UA ' + (change.userAgentChanged ? '有变化' : '未变') + ' · 变更头字段 ' + esc((change.headerKeys || []).join('、') || '无') + ((change.runtimeKeys && change.runtimeKeys.length) ? ' · 运行时 ' + esc(change.runtimeKeys.join('、')) : '') + (change.pathRewritesCount ? ' · 路径重写 ' + esc(change.pathRewritesCount) + ' 条' : '') + ((change.removeHeaders && change.removeHeaders.length) ? ' · 移除头 ' + esc(change.removeHeaders.join('、')) : '') + '</div>' : '') +
         (verification.channels || []).map(function (c) { return '<div>' + esc(c.id) + ' · 正式请求成功数/总数：升级前 ' + esc(c.before.ok) + '/' + esc(c.before.total) + '，升级后 ' + esc(c.after.ok) + '/' + esc(c.after.total) + ' · ' + esc(labels[c.status]) + '</div>'; }).join('') + '</div>' : '') +
       (st.state?.releases?.length > 1 ? '<details style="margin-top:8px"><summary>其他升级验收记录</summary>' + st.state.releases.slice(1, 13).map(function (r) {
         return '<div>' + esc(fmtTime(r.at)) + ' · ' + esc(r.change.key) + ' ' + esc(r.change.from) + ' → ' + esc(r.change.to) + ' · ' + esc(labels[r.result?.status] || '待验证') + '</div>';
@@ -65,7 +65,7 @@
       (badChannels.length ? ' · 异常通道：' + esc(badChannels.join('、')) : '') + '</span></div>' +
 
       '<div style="margin-top:10px;font-size:13px;color:#0f172a"><b>领取/签到状态</b>' +
-      '<span style="color:#475569"> · 全通道覆盖 ' + esc(actSum.channelCoverage || 28) + ' 个通道' +
+      '<span style="color:#475569"> · 全通道覆盖 ' + esc(actSum.channelCoverage || 39) + ' 个通道' +
       (actSum.total != null ? ' · 近7天活动 ' + esc(actSum.total) + ' 次，成功率 ' + (actSum.successRate == null ? '无数据' : Math.round(actSum.successRate * 100) + '%') : '') +
       (actSum.readFailed ? ' · 本轮读取失败，保留上次记录' : actBad.length ? ' · 待核对：' + esc(actBad.join('、')) : actSum.total ? ' · 无异常活动' : ' · 暂无执行记录') +
       (actIncidents.length ? ' · 待处理 ' + actIncidents.length + ' 项（见下方）' : '') + '</span></div>' +

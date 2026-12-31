@@ -59,6 +59,7 @@ export function classifyFailure(statusCode, errorMsg) {
   if (/cannot read|undefined is not|unexpected token|json.*parse|parse.*error|missing field|字段|结构|schema|invalid response format/.test(m)) return 'structure_changed';
   if (s >= 500 || s === 0 || /timeout|timed out|econn|network|fetch failed|502|503|504|上游.*(不可用|异常)/.test(m)) return 'upstream_down';
   if (/version.*(outdated|too old|upgrade)|版本.*(过低|落后|升级)|please update|client.*outdated/.test(m)) return 'version_lag';
+  if (/\bmodel(?:_not_found|\s+is\s+not\s+found|\s+not\s+found)|no\s+such\s+model|模型不存在/.test(m)) return 'unknown';
   if (s === 404 || s === 410 || /not found|enotfound|getaddrinfo|dns|no such host|路径不存在|地址失效/.test(m)) return 'endpoint_gone';
   return 'unknown';
 }
@@ -68,8 +69,8 @@ export function classifyFailure(statusCode, errorMsg) {
 export function classifyActivityFailure(message) {
   const m = String(message || '').toLowerCase();
   if (/已领取|已签到|already|未开窗|未开放|没有可领|无可领|未检测到可领取|not deployed|notdeployed|活动未开始|已结束|no plan|暂无|link the web queue record|free ?套餐|无需签到|按防封策略|\b9074\b|free_reward_rejected|ineligible/.test(m)) return null;
+  if (/401|403|unauthor|unauthenticated|登录态已过期|登录态已失效|请先登录|iam authentication|authorization[^\n]{0,40}failed/.test(m)) return 'auth_expired';
   if (/404|410|not found|enotfound|getaddrinfo|dns|no such host|路径不存在|地址失效|endpoint.*gone/.test(m)) return 'endpoint_gone';
-  if (/401|403|unauthor|unauthenticated|登录态已失效|请先登录|iam authentication/.test(m)) return 'auth_expired';
   return classifyFailure(0, message) === 'unknown' && /失败|error|exception|异常/.test(m) ? 'unknown' : classifyFailure(0, message);
 }
 
@@ -82,6 +83,7 @@ export class ProtocolWatchManager {
     this.getOverridesSnapshot = typeof deps.getOverridesSnapshot === 'function' ? deps.getOverridesSnapshot : null;
     this.onRollbackOverrides = typeof deps.onRollbackOverrides === 'function' ? deps.onRollbackOverrides : null;
     this.onAutoRollback = typeof deps.onAutoRollback === 'function' ? deps.onAutoRollback : null;
+    this.onReverifyRelease = typeof deps.onReverifyRelease === 'function' ? deps.onReverifyRelease : null;
     this.withReleaseTransaction = deps.withReleaseTransaction || ((_key, fn) => fn());
     this._revision = 0;
     this._timer = null;
@@ -264,7 +266,13 @@ export class ProtocolWatchManager {
         pkg.change = { key, from: matched ? pre.versions[key] : null, to: pkg.versions[key],
           userAgentChanged: (before?.userAgent || '') !== (after?.userAgent || ''),
           headerKeys: [...new Set([...Object.keys(before?.headers || {}), ...Object.keys(after?.headers || {})])]
-            .filter(k => before?.headers?.[k] !== after?.headers?.[k]) };
+            .filter(k => before?.headers?.[k] !== after?.headers?.[k]),
+          removeHeaders: Array.isArray(after?.removeHeaders) ? after.removeHeaders : [],
+          runtimeKeys: [...new Set([...Object.keys(before?.runtimeVersions || {}), ...Object.keys(after?.runtimeVersions || {})])]
+            .filter(k => before?.runtimeVersions?.[k] !== after?.runtimeVersions?.[k]),
+          pathRewritesCount: Array.isArray(after?.pathRewrites) ? after.pathRewrites.length : 0,
+          queryParamKeys: Object.keys(after?.queryParams || {}),
+          bodyDefaultKeys: Object.keys(after?.bodyDefaults || {}) };
         st.verification = verifyRelease(this.db, pkg);
         // Persist only this client's previous value. Never replay unrelated settings.
         const restorePoint = matched && pre.overrides && pkg.overrides && pre.id !== pkg.id ? {
@@ -548,10 +556,24 @@ export class ProtocolWatchManager {
         }
         if (healthy) {
           for (const inc of state.incidents) {
-            if (inc.scope !== 'activity' && inc.scope !== 'disguise' && inc.channelId === ch && inc.status === 'open' && !inc.needsManual) {
+            if (inc.scope !== 'activity' && inc.scope !== 'disguise' && inc.scope !== 'release' && inc.channelId === ch && inc.status === 'open' && !inc.needsManual) {
               inc.status = 'resolved'; inc.resolvedAt = nowIso;
               this._audit(state, { type: 'incident-resolved', channelId: ch, category: inc.category });
             }
+          }
+        }
+      }
+      // Auto-resolve stale non-manual channel incidents when the channel has zero failures in the current window
+      // and the last seen failure is older than the observation window (prevents ghost incidents on idle channels).
+      for (const inc of state.incidents) {
+        if (!inc.scope && inc.status === 'open' && !inc.needsManual) {
+          const chState = channels[inc.channelId];
+          const lastAt = Date.parse(inc.lastSeenAt || inc.firstSeenAt || '');
+          const staleWindow = Number.isFinite(lastAt) && (Date.now() - lastAt >= cfg.windowHours * 3600_000);
+          if ((!chState && staleWindow) || (chState && chState.failures === 0 && staleWindow)) {
+            inc.status = 'resolved';
+            inc.resolvedAt = nowIso;
+            this._audit(state, { type: 'incident-resolved', channelId: inc.channelId, category: inc.category, note: 'window-clear-no-recurrence' });
           }
         }
       }
@@ -717,10 +739,17 @@ export class ProtocolWatchManager {
             this._audit(state, { type: 'activity-incident-resolved', channelId: inc.channelId, activityId: inc.activityId, category: inc.category, note: 'all-accounts-disabled' });
           } else {
             const actState = activities[`${inc.channelId}:${inc.activityId}`];
-            if (activityReadOk && ((actState && actState.failures === 0) || (!actState && actRows.length < 30000))) {
+            const catCount = Number(actState?.categories?.[inc.category] || 0);
+            if (activityReadOk && ((actState && (actState.failures === 0 || catCount === 0)) || (!actState && actRows.length < 30000))) {
               inc.status = 'resolved';
               inc.resolvedAt = nowIso;
-              this._audit(state, { type: 'activity-incident-resolved', channelId: inc.channelId, activityId: inc.activityId, category: inc.category, note: !actState ? 'no-enabled-failures-in-window' : 'non-fatal-cleared' });
+              this._audit(state, {
+                type: 'activity-incident-resolved',
+                channelId: inc.channelId,
+                activityId: inc.activityId,
+                category: inc.category,
+                note: !actState ? 'no-enabled-failures-in-window' : actState.failures === 0 ? 'non-fatal-cleared' : 'category-superseded',
+              });
             }
           }
         }
@@ -749,13 +778,30 @@ export class ProtocolWatchManager {
         try {
           const check = verifyRelease(this.db, pkg);
           if (check) {
-            const canary = release.canary || (current ? latest?.canary : null) || null;
+            let canary = release.canary || (current ? latest?.canary : null) || null;
             if (canary) check.canary = canary;
             const zeroFailures = (check.channels || []).every(c => c.after?.ok === c.after?.total);
-            const canaryVerified = Boolean(canary && (canary.status === 'passed' || canary.status === 'offline_verified') && zeroFailures);
+            let canaryVerified = Boolean(canary && (canary.status === 'passed' || canary.status === 'offline_verified') && zeroFailures);
             const noEnabledAccounts = channelAccountStats.size > 0
               && check.channels.length > 0
               && check.channels.every((c) => (channelAccountStats.get(c.id)?.enabled || 0) === 0);
+            // Before closing an expired no-traffic/insufficient release with an unconfirmed canary,
+            // run one active read-only canary re-check so healthy channels don't deadlock on idle traffic.
+            if (check.expired && (check.status === 'no-traffic' || check.status === 'insufficient') && !canaryVerified && !noEnabledAccounts && typeof this.onReverifyRelease === 'function' && zeroFailures) {
+              try {
+                const liveVer = getClientVersionSnapshot().clients?.[check.key]?.activeVersion;
+                if (liveVer === check.version) {
+                  const reCanary = await this.onReverifyRelease(check.key, check.version);
+                  if (reCanary && (reCanary.status === 'passed' || reCanary.status === 'offline_verified')) {
+                    canary = { status: reCanary.status, summary: reCanary.summary || '', at: reCanary.at || nowIso };
+                    release.canary = canary;
+                    check.canary = canary;
+                    if (current && latest) latest.canary = canary;
+                    canaryVerified = true;
+                  }
+                }
+              } catch { /* keep existing status */ }
+            }
             if (check.expired && (check.status === 'no-traffic' || check.status === 'insufficient' || check.status === 'unmapped')) {
               if (canaryVerified) {
                 check.status = canary.status === 'passed' ? 'canary-verified' : 'offline-verified';
@@ -786,7 +832,15 @@ export class ProtocolWatchManager {
               if (restored) {
                 this.onAutoRollback?.({ key: check.key, from: pkg.change?.from || previous?.versions?.[check.key] || '',
                   to: check.version, reason: 'channel-regression',
-                  overrideSummary: pkg.change ? { userAgent: pkg.change.userAgentChanged ? 'changed' : '', headerKeys: pkg.change.headerKeys || [] } : null });
+                  overrideSummary: pkg.change ? {
+                    userAgent: pkg.change.userAgentChanged ? 'changed' : '',
+                    headerKeys: pkg.change.headerKeys || [],
+                    removeHeaders: pkg.change.removeHeaders || [],
+                    runtimeKeys: pkg.change.runtimeKeys || [],
+                    pathRewritesCount: pkg.change.pathRewritesCount || 0,
+                    queryParamKeys: pkg.change.queryParamKeys || [],
+                    bodyDefaultKeys: pkg.change.bodyDefaultKeys || [],
+                  } : null });
               }
             }
             const okStatuses = new Set(['healthy', 'canary-verified', 'offline-verified', 'no-enabled-accounts']);
@@ -816,6 +870,26 @@ export class ProtocolWatchManager {
               evidence: { key, to: pkg.change?.to, status: 'verification-error' }, suggestion: '请核对持久化配置与当前运行版本。' });
             void this.notifier?.notify({ event: 'protocol_watch_incident', level: 'critical', targetId: id,
               title: `[${key}] 升级验收异常`, message: '配置验收或回滚未完成，请人工核对。' });
+          }
+        }
+      }
+
+      // Re-verify existing stale open `no-traffic` release incidents via active canary: if the live version
+      // passes a real read-only upstream probe now, close the deadlock cleanly (never touches regression/degraded reviews).
+      if (typeof this.onReverifyRelease === 'function') {
+        const snapClients = getClientVersionSnapshot().clients || {};
+        for (const inc of state.incidents) {
+          if (inc.scope === 'release' && inc.status === 'open' && inc.evidence?.status === 'no-traffic' && inc.evidence?.key && inc.evidence?.to) {
+            if (snapClients[inc.evidence.key]?.activeVersion !== inc.evidence.to) continue;
+            try {
+              const re = await this.onReverifyRelease(inc.evidence.key, inc.evidence.to);
+              if (re?.status === 'passed') {
+                inc.status = 'resolved';
+                inc.resolvedAt = nowIso;
+                inc.evidence.canary = { status: re.status, summary: re.summary || '', at: re.at || nowIso };
+                this._audit(state, { type: 'release-canary-reverified', id: inc.id, key: inc.evidence.key, to: inc.evidence.to });
+              }
+            } catch { /* keep open */ }
           }
         }
       }

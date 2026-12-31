@@ -8,6 +8,7 @@
 import crypto from 'node:crypto';
 import { parseUpstreamQuotaCooldownMs } from '../../core/router/quota-cooldown.js';
 import { isContextLengthError } from '../../core/router/context-window.js';
+import { getDynamicClientVersion } from '../../core/disguise/version-sync.js';
 
 export const MOBOOK_GATEWAY = 'https://api-gateway.shuwenda.com';
 export const MOBOOK_MODEL_GATEWAY = 'https://model-gateway.shuwenda.com/v1';
@@ -15,6 +16,9 @@ export const MOBOOK_MEDIA_GATEWAY_V3 = 'https://model-gateway.shuwenda.com/v3';
 export const MOBOOK_APP_KEY = '2A1C74D315CB4A01BF3DA8983695AFE2';
 export const MOBOOK_APP_SECRET = '34E9023008EA445AAE6CC075CC954F46';
 export const MOBOOK_VERSION = '1.0.0';
+export function getMoBookVersion() {
+    return getDynamicClientVersion('mobook', MOBOOK_VERSION);
+}
 export const MOBOOK_APP_ID = 40;
 export const MOBOOK_DESKTOP_APP_ID = 200;
 export const MOBOOK_ORG_ID = 1000;
@@ -64,7 +68,7 @@ const MOBOOK_CATALOG_BY_ID = new Map(MOBOOK_DEFAULT_MODELS.map((m) => [m.modelId
 const md5Upper = (text) => crypto.createHash('md5').update(String(text), 'utf8').digest('hex').toUpperCase();
 
 export function signMoBookRequest(data, timestamp, apiPath) {
-    const all = { timestamp, path: apiPath, version: MOBOOK_VERSION, ...(data || {}) };
+    const all = { timestamp, path: apiPath, version: getMoBookVersion(), ...(data || {}) };
     const joined = Object.keys(all)
         .sort()
         .map((key) => {
@@ -97,11 +101,11 @@ export async function callMoBookApi(doRequest, cred, apiPath, data = {}, { metho
         appkey: MOBOOK_APP_KEY,
         sign,
         timestamp: String(timestamp),
-        version: MOBOOK_VERSION,
+        version: getMoBookVersion(),
         locale: 'zh-CN',
         platform: String(cred?.platform || 'web'),
         source_system: 'dcg-agent-web',
-        app_version: MOBOOK_VERSION,
+        app_version: getMoBookVersion(),
         user_id: String(meta._userId),
         org_id: String(meta._orgId),
     };
