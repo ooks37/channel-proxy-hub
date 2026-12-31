@@ -9,6 +9,12 @@ export function registerAdminChannelReportsLogRoutes(app, deps, helpers) {
         const region = q.region === 'cn' || q.region === 'intl' ? q.region : undefined;
         return zcodeCaptchaPool.getStats(region);
     });
+    app.delete('/api/zcode/captcha/pending', async (req) => {
+        const q = req.query || {};
+        const region = q.region === 'cn' || q.region === 'intl' ? q.region : undefined;
+        const cleared = zcodeCaptchaPool.clearPendingClaims(region);
+        return { ok: true, cleared, ...zcodeCaptchaPool.getStats(region) };
+    });
     app.post('/api/zcode/captcha', async (req, reply) => {
         const body = req.body || {};
         const topBucket = body.bucket === 'cn' || body.bucket === 'intl' ? body.bucket : undefined;
@@ -36,21 +42,40 @@ export function registerAdminChannelReportsLogRoutes(app, deps, helpers) {
                 ? pendingList.find((p) => p.planId === explicitPlanId) || pendingList[0]
                 : pendingList[0];
             const targetPlanId = explicitPlanId || chosenPending?.planId;
+            const targetActivityId = body.activityId === 'weekly_claim' || body.activityId === 'daily_claim'
+                ? body.activityId
+                : (chosenPending?.activityId === 'weekly_claim' ? 'weekly_claim' : 'daily_claim');
+            const targetCampaignId = typeof body.campaignId === 'string' && body.campaignId.trim()
+                ? body.campaignId.trim()
+                : (chosenPending?.campaignId || undefined);
             const targetAccountIds = explicitAccountIds.length > 0
                 ? explicitAccountIds
                 : (chosenPending?.accountIds?.length ? chosenPending.accountIds.slice(0, accepted) : undefined);
             if (targetPlanId || (targetAccountIds && targetAccountIds.length > 0)) {
                 try {
+                    const claimParams = {
+                        ...(targetPlanId ? { planId: targetPlanId } : {}),
+                        ...(targetCampaignId ? { campaignId: targetCampaignId } : {}),
+                    };
                     const results = await deps.scheduler.runBatchActivity(
                         targetChannelId,
-                        'daily_claim',
-                        targetPlanId ? { planId: targetPlanId } : undefined,
-                        { isScheduled: false, onlyAccountIds: targetAccountIds }
+                        targetActivityId,
+                        Object.keys(claimParams).length > 0 ? claimParams : undefined,
+                        { isScheduled: false, onlyAccountIds: targetAccountIds, includeCaptchaPending: true }
                     );
-                    autoClaim = { triggered: true, channelId: targetChannelId, planId: targetPlanId || null, results };
+                    const remainingPending = zcodeCaptchaPool.getPendingClaims(targetBucket);
+                    const remainingAccounts = remainingPending.reduce((s, p) => s + Number(p.accountCount || 0), 0);
+                    autoClaim = {
+                        triggered: true,
+                        channelId: targetChannelId,
+                        activityId: targetActivityId,
+                        planId: targetPlanId || null,
+                        results,
+                        remainingAccounts,
+                    };
                 }
                 catch (err) {
-                    autoClaim = { triggered: false, channelId: targetChannelId, error: err?.message || String(err) };
+                    autoClaim = { triggered: false, channelId: targetChannelId, activityId: targetActivityId, error: err?.message || String(err) };
                 }
             }
         }

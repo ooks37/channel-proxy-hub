@@ -148,6 +148,7 @@ const ACTIVITY_CLASSIFICATION = {
         },
         get_balance: { scheduleKind: 'query', frequency: 'on_demand', frequencyLabel: '余额查询', windowHint: '查询套餐额度与到期时间', recommendedCron: '' },
         preview_plans: { scheduleKind: 'query', frequency: 'on_demand', frequencyLabel: '活动探测', windowHint: '探测国内版当前开放的可领套餐', recommendedCron: '' },
+        rewards_summary: { scheduleKind: 'query', frequency: 'on_demand', frequencyLabel: '奖励中心', windowHint: '查询 ZCode 奖励中心邀请任务与奖励记录', recommendedCron: '' },
         get_captcha_config: { scheduleKind: 'query', frequency: 'on_demand', frequencyLabel: '运维配置', windowHint: '获取验证码配置参数', recommendedCron: '' },
     },
     'zcode-intl': {
@@ -163,8 +164,8 @@ const ACTIVITY_CLASSIFICATION = {
             scheduleKind: 'scheduled_recurring',
             frequency: 'daily',
             frequencyLabel: '每日多窗口探测',
-            windowHint: '国际站免费体验与营销礼包双窗口探测，建议 10:07 与 19:07（遇 3007 滑块自动告警）',
-            recommendedCron: '7 10,19 * * *',
+            windowHint: '国际站免费体验与营销礼包多窗口探测，建议 10:05/10:35 与 19:05/19:35（未开窗不锁当天后续窗口，遇 3007 滑块自动告警）',
+            recommendedCron: '5,35 10,19 * * *',
         },
         weekly_claim: {
             scheduleKind: 'scheduled_recurring',
@@ -175,6 +176,7 @@ const ACTIVITY_CLASSIFICATION = {
         },
         get_balance: { scheduleKind: 'query', frequency: 'on_demand', frequencyLabel: '余额查询', windowHint: '查询国际站额度与到期时间', recommendedCron: '' },
         preview_plans: { scheduleKind: 'query', frequency: 'on_demand', frequencyLabel: '活动探测', windowHint: '探测国际站当前开放的可领套餐', recommendedCron: '' },
+        rewards_summary: { scheduleKind: 'query', frequency: 'on_demand', frequencyLabel: '奖励中心', windowHint: '查询国际站奖励中心邀请任务与奖励记录', recommendedCron: '' },
         get_captcha_config: { scheduleKind: 'query', frequency: 'on_demand', frequencyLabel: '运维配置', windowHint: '获取国际站验证码配置', recommendedCron: '' },
     },
     'autoclaw-cn': {

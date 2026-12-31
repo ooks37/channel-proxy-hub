@@ -7,6 +7,21 @@ All notable releases of **Channel Proxy Hub** follow [Semantic Versioning](https
 
 ---
 
+## [v1.33.0] — 2026-12-31
+
+### ZCode 4.2.4 领取礼包全链路重构：修复多窗口锁死、阿里云无痕验证、多号连续补领与奖励中心
+
+- **彻底修复上午空窗锁死晚间放包窗口的根因（`channel-scheduler.js`、`admin-channel-activities.js`、`claims.js`）**：
+  - 区分「上游暂未开窗（`windowNotOpen: true`）」与「今日确实已领（`alreadyCompleted` / `code=1003`）」：上午 `10:01` 未开窗探测不再被记为 `alreadyCompleted=1`，确保晚间 `19:01`、`19:31` 等官方放包时段持续真实探测领取（仍保持 `skipped: true` 以确保协议监控 **0 误报**、0 无效重试）；活动矩阵如实显示「暂未开窗」且随时可再次手动探测。
+  - 修复 `zcode-intl` 默认探测周期至 `5,35 10,19 * * *`，并为 ZCode 手动批量执行增加温和账号间隔与 2 轮渐进 429 退避，避免 8+ 账号并发触发 `billing/preview` 429；上游限流时明确报错不再伪装为「未开放」。
+- **1:1 对齐 ZCode 4.2.4 官方协议与奖励中心（`claims.js`、`captcha-pool.js`、`zcode-{cn,intl}/index.js`、`admin-channel-reports-logs.js`）**：
+  - 对齐官方 `GET /api/v1/zcode-plan/billing/preview` 精简请求头与 `billing/current` 回退查询；`marketing/touch` 补齐递增 `seq` 与官方 `banner`/`popup`/`profile_menu` 文本字段解析，并记录 `campaign_id`，礼包领取成功后自动回传 `POST /api/v1/marketing/touch/action`（`action_type: "confirm"`）。
+  - 修复 `region: "sgp"` 与 `bucket` 归属隔离；`pendingClaims` 记录来源活动（`daily_claim` / `weekly_claim`）与 `campaignId`，`POST /api/zcode/captcha` 自动按正确活动补领并返回剩余待领数，新增 `DELETE /api/zcode/captcha/pending` 清空接口。
+  - 新增 ZCode 4.2.4 奖励中心只读活动 `rewards_summary`（对接 `/api/v1/incentive/referral/summary` 与 `/api/v1/incentive/reward-records`）。
+- **阿里云 Captcha 2.0 无痕优先验证 + ZCode 礼包直领面板（`index-BFEKiyvp.js`、`cph-activities-v2.js`、`app.js`）**：
+  - `openAliyunCaptcha` 对齐官方 ZCode 4.2.4：补齐 2 秒 SDK 预热窗口、优先调用 `startTracelessVerification()` 无感验证（受挑战时再弹滑块）、兼容 `T006` / `verifyResult=true` 终态放行；CSP 放行 `https://*.alibabacloud.com` 适配新加坡节点（`sgp`）。
+  - ZCode「签到与活动」页升级为「ZCode 礼包直领与验证池」面板：支持手动输入官方 `planId` 单号/全号直领、在线探测可领礼包一键全号领取、批量遇 3007 自动触发**多号连续无痕/滑块补领循环**（实时进度 + Esc 随时中止）与一键查奖励中心。
+
 ## [v1.32.0] — 2026-12-31
 
 ### 风控 / 401 账号隔断机制与每周自动试探解封回池

@@ -27,7 +27,7 @@ export function createZCodeIntlChannel(transport) {
             defaultEndpoint: ZCODE_REGIONS.intl.openaiBase,
             defaultMaxConcurrency: 1,
             defaultCheckinCron: '3 19 * * *',
-            defaultClaimCron: '7 10,19 * * *',
+            defaultClaimCron: '5,35 10,19 * * *',
             loginModes: [
                 { id: 'poll', label: '国际版网页 CLI 轮询登录（走代理）', description: 'Linux 后端走所选代理调 zcode.z.ai/oauth/cli/init（自动补 redirect_uri 中转页）并经 /api/auth/z/login 换取 coding_key + JWT' },
                 { id: 'token', label: '手动填写 API Key / JWT', description: '录入 api.z.ai API Key 与 zcode.z.ai JWT' },
@@ -85,6 +85,7 @@ export function createZCodeIntlChannel(transport) {
                     ],
                 },
                 { id: 'report_activation', name: '国际站设备日活上报', description: '向 zcode.z.ai 上报 app_launch + app_daily_active', category: 'checkin', supportsBatch: true },
+                { id: 'rewards_summary', name: '查询国际站奖励中心与邀请任务', description: '查询 ZCode 4.2.4 奖励中心（/api/v1/incentive/referral/summary 与奖励记录）', category: 'quota', supportsBatch: false },
                 { id: 'get_captcha_config', name: '获取国际站验证码配置', description: '拉取阿里云验证码场景参数并同步验证码池状态', category: 'maintenance', supportsBatch: false },
             ],
             defaultModels: [
@@ -189,6 +190,7 @@ export function createZCodeIntlChannel(transport) {
                 return runner.claimPlan(account, {
                     periodFilter: 'daily',
                     planId: typeof params.planId === 'string' ? params.planId : undefined,
+                    campaignId: typeof params.campaignId === 'string' ? params.campaignId : undefined,
                     captchaVerifyParam: typeof params.captchaVerifyParam === 'string' ? params.captchaVerifyParam : undefined,
                     captchaRegion: typeof params.captchaRegion === 'string' && params.captchaRegion.trim() ? params.captchaRegion : undefined,
                     appVersion,
@@ -198,10 +200,14 @@ export function createZCodeIntlChannel(transport) {
                 return runner.claimPlan(account, {
                     periodFilter: 'weekly',
                     planId: typeof params.planId === 'string' ? params.planId : undefined,
+                    campaignId: typeof params.campaignId === 'string' ? params.campaignId : undefined,
                     captchaVerifyParam: typeof params.captchaVerifyParam === 'string' ? params.captchaVerifyParam : undefined,
                     captchaRegion: typeof params.captchaRegion === 'string' && params.captchaRegion.trim() ? params.captchaRegion : undefined,
                     appVersion,
                 });
+            }
+            if (activityId === 'rewards_summary') {
+                return runner.fetchRewardsSummary(account);
             }
             if (activityId === 'get_balance') {
                 return runner.fetchBalance(account);

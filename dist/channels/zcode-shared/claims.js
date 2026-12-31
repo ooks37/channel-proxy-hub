@@ -97,7 +97,7 @@ function extractPlanIdFromDeepLink(rawUrl) {
 function extractMarketingClaimPlans(root) {
     const found = [];
     const seen = new Set();
-    const addFound = (pid, title, desc, rawObj) => {
+    const addFound = (pid, title, desc, rawObj, campaignId = '') => {
         const cleanId = String(pid || '').trim();
         if (!cleanId || seen.has(cleanId))
             return;
@@ -111,21 +111,29 @@ function extractMarketingClaimPlans(root) {
             ends_at: rawObj?.ends_at ?? rawObj?.endsAt,
             entitlements: Array.isArray(rawObj?.entitlements) ? rawObj.entitlements : undefined,
         }, 'marketing_touch');
-        if (parsed)
+        if (parsed) {
+            if (campaignId) parsed.campaignId = String(campaignId).trim();
             found.push(parsed);
+        }
     };
-    const walk = (node, titleHint = '') => {
+    const readTextField = (val) => {
+        if (typeof val === 'string') return val.trim();
+        if (val && typeof val === 'object' && typeof val.content === 'string') return val.content.trim();
+        return '';
+    };
+    const walk = (node, titleHint = '', campaignIdHint = '') => {
         if (!node || typeof node !== 'object')
             return;
         if (Array.isArray(node)) {
             for (const item of node)
-                walk(item, titleHint);
+                walk(item, titleHint, campaignIdHint);
             return;
         }
         const obj = node;
+        const nextCampaignId = String(obj.campaign_id ?? obj.campaignId ?? campaignIdHint ?? '').trim();
         const zcodePlanObj = obj.zcode_plan && typeof obj.zcode_plan === 'object' ? obj.zcode_plan : null;
-        const nextTitle = String(obj.title || obj.headline || obj.name || zcodePlanObj?.name || titleHint || '').trim();
-        const desc = String(obj.subtitle || obj.description || obj.desc || zcodePlanObj?.description || '').trim();
+        const nextTitle = readTextField(obj.title) || readTextField(obj.headline) || readTextField(obj.name) || readTextField(obj.label) || readTextField(zcodePlanObj?.name) || titleHint || '';
+        const desc = readTextField(obj.subtitle) || readTextField(obj.description) || readTextField(obj.desc) || readTextField(zcodePlanObj?.description) || '';
         const actionType = String(obj.type || obj.action_type || obj.actionType || obj.action || '').trim().toLowerCase();
         const isClaimAction = actionType === 'claim_plan' ||
             actionType === 'claim_zcode_plan' ||
@@ -147,17 +155,17 @@ function extractMarketingClaimPlans(root) {
                 '').trim();
             if (pid) {
                 const planMeta = zcodePlanObj || obj;
-                addFound(pid, String(zcodePlanObj?.name || nextTitle || '').trim(), String(zcodePlanObj?.description || desc || '').trim(), planMeta);
+                addFound(pid, readTextField(zcodePlanObj?.name) || nextTitle, readTextField(zcodePlanObj?.description) || desc, planMeta, nextCampaignId);
             }
         }
         for (const linkField of ['url', 'link', 'deep_link', 'deepLink', 'href']) {
             const linkPid = extractPlanIdFromDeepLink(obj[linkField]);
             if (linkPid)
-                addFound(linkPid, nextTitle, desc, obj);
+                addFound(linkPid, nextTitle, desc, obj, nextCampaignId);
         }
         for (const val of Object.values(obj)) {
             if (val && typeof val === 'object')
-                walk(val, nextTitle);
+                walk(val, nextTitle, nextCampaignId);
         }
     };
     walk(root);
@@ -240,9 +248,12 @@ export class ZCodeActivityRunner {
         opts = { ...opts, url: this.mapUrl(opts.url) };
         let res = await this.transport.requestJson(account, opts);
         if (allowRetry429 && res.status === 429) {
-            if (!this.isTestEnv)
-                await sleep(1200);
-            res = await this.transport.requestJson(account, opts);
+            const waits = this.isTestEnv ? [15, 30] : [1500, 3200];
+            for (const waitMs of waits) {
+                await sleep(waitMs);
+                res = await this.transport.requestJson(account, opts);
+                if (res.status !== 429) break;
+            }
         }
         return res;
     }
@@ -420,16 +431,27 @@ export class ZCodeActivityRunner {
             data: d,
         };
     }
-    /** Detailed probe of GET https://zcode.z.ai/api/v1/marketing/touch?seq=1 (official ZCode v4.1.2 format with 429 retry) */
+    /** Detailed probe of GET https://zcode.z.ai/api/v1/marketing/touch?seq=1 (official ZCode 4.2.4 format with 429 retry) */
     async fetchMarketingClaimPlansDetailed(account, appVersionOverride) {
         try {
             const appVer = await this.resolveAppVersion(account, appVersionOverride);
+            const fp = ensureAccountFingerprint(account);
+            const jwt = resolveZCodeJwtToken(account);
             const url = `${this.bases.oauthBase}/marketing/touch?seq=1`;
+            const headers = {
+                Accept: 'application/json',
+                'User-Agent': `ZCode/${appVer}`,
+                'X-Device-Mid': fp.deviceMid,
+                'X-Client-Language': this.region === 'intl' ? 'en-US' : ZCODE_LANGUAGE,
+                'X-ZCode-App-Version': appVer,
+                'X-Platform': ZCODE_CLIENT_PLATFORM,
+                ...(jwt ? { Authorization: `Bearer ${jwt}` } : {}),
+            };
             const res = await this.requestJsonWith429Retry(account, {
                 method: 'GET',
                 url,
-                headers: buildZCodeBillingHeaders(account, undefined, appVer),
-                timeoutMs: 10_000,
+                headers,
+                timeoutMs: 12_000,
             });
             if (res.status >= 200 && res.status < 300 && (res.data?.code === undefined || Number(res.data.code) === 0)) {
                 const root = res.data?.data;
@@ -447,6 +469,106 @@ export class ZCodeActivityRunner {
         catch (err) {
             return { ok: false, status: 0, rateLimited: false, error: err?.message || String(err), plans: [] };
         }
+    }
+    /** Best-effort confirmation report to POST /api/v1/marketing/touch/action after claiming a marketing campaign plan */
+    async reportMarketingAction(account, campaignId, actionType = 'confirm', appVersionOverride) {
+        const cid = String(campaignId || '').trim();
+        if (!cid) return { ok: false, skipped: true };
+        try {
+            const appVer = await this.resolveAppVersion(account, appVersionOverride);
+            const fp = ensureAccountFingerprint(account);
+            const jwt = resolveZCodeJwtToken(account);
+            const res = await this.transport.requestJson(account, {
+                method: 'POST',
+                url: this.mapUrl(`${this.bases.oauthBase}/marketing/touch/action`),
+                headers: {
+                    'Content-Type': 'application/json',
+                    Accept: 'application/json',
+                    'User-Agent': `ZCode/${appVer}`,
+                    'X-Device-Mid': fp.deviceMid,
+                    'X-Client-Language': this.region === 'intl' ? 'en-US' : ZCODE_LANGUAGE,
+                    'X-ZCode-App-Version': appVer,
+                    ...(jwt ? { Authorization: `Bearer ${jwt}` } : {}),
+                },
+                body: { campaign_id: cid, action_type: actionType },
+                timeoutMs: 10_000,
+            });
+            return { ok: res.status >= 200 && res.status < 300 && Number(res.data?.code ?? 0) === 0 };
+        }
+        catch {
+            return { ok: false };
+        }
+    }
+    /** Query ZCode 4.2.4 Rewards Center (/api/v1/incentive/referral/summary + reward-records) */
+    async fetchRewardsSummary(account) {
+        const jwt = resolveZCodeJwtToken(account);
+        if (!jwt) {
+            return { success: false, message: '缺少 JWT 凭证，无法查询 ZCode 奖励中心' };
+        }
+        const appVer = await this.resolveAppVersion(account);
+        const lang = this.region === 'intl' ? 'en-US' : 'zh-CN';
+        const headers = {
+            Authorization: `Bearer ${jwt}`,
+            Accept: 'application/json',
+            'X-Client-Language': lang,
+            'User-Agent': `ZCode/${appVer}`,
+        };
+        const sumRes = await this.requestJsonWith429Retry(account, {
+            method: 'GET',
+            url: `${this.bases.oauthBase}/incentive/referral/summary`,
+            headers,
+            timeoutMs: 12_000,
+        });
+        if (sumRes.status === 401 || sumRes.status === 403) {
+            return { success: false, message: `JWT 登录态已失效 (HTTP ${sumRes.status})，请重新登录` };
+        }
+        if (sumRes.status < 200 || sumRes.status >= 300 || Number(sumRes.data?.code ?? 0) !== 0) {
+            return {
+                success: false,
+                message: `查询奖励中心失败 (HTTP ${sumRes.status}${sumRes.data?.code !== undefined ? `, code=${sumRes.data.code}` : ''}): ${sumRes.data?.msg || sumRes.rawText?.slice(0, 120) || ''}`,
+            };
+        }
+        const summary = sumRes.data?.data ?? {};
+        let records = [];
+        try {
+            const recRes = await this.requestJsonWith429Retry(account, {
+                method: 'GET',
+                url: `${this.bases.oauthBase}/incentive/reward-records?limit=10`,
+                headers,
+                timeoutMs: 10_000,
+            });
+            if (recRes.status >= 200 && recRes.status < 300 && Number(recRes.data?.code ?? 0) === 0) {
+                records = Array.isArray(recRes.data?.data?.records) ? recRes.data.data.records : [];
+            }
+        }
+        catch {
+            // best-effort records fetch
+        }
+        const online = summary?.gameplay?.status === 'online';
+        const inviteCode = String(summary?.inviter?.invite_code || '').trim();
+        const inviteState = String(summary?.inviter?.state || '').trim();
+        const inviteeRewards = Array.isArray(summary?.invitee?.rewards) ? summary.invitee.rewards : [];
+        const inviterRewards = Array.isArray(summary?.inviter?.rewards) ? summary.inviter.rewards : [];
+        const taskCount = inviteeRewards.length + inviterRewards.length;
+        const msgParts = [online ? '奖励活动在线' : '当前暂无在线邀请奖励活动'];
+        if (inviteCode) msgParts.push(`邀请码 ${inviteCode}`);
+        else if (inviteState === 'locked') msgParts.push('邀请资格暂未解锁');
+        if (taskCount > 0) msgParts.push(`任务 ${taskCount} 项`);
+        msgParts.push(`累计奖励记录 ${records.length} 条`);
+        return {
+            success: true,
+            message: `ZCode 奖励中心：${msgParts.join(' · ')}`,
+            data: {
+                online,
+                inviteCode: inviteCode || null,
+                inviteLink: inviteCode ? `${this.bases.zcodeOrigin}/r/${inviteCode}` : null,
+                inviteState: inviteState || null,
+                taskCount,
+                recordsCount: records.length,
+                summary,
+                records,
+            },
+        };
     }
     /** Best-effort probe of GET https://zcode.z.ai/api/v1/marketing/touch for active campaign plan claims */
     async fetchMarketingClaimPlans(account, appVersionOverride) {
@@ -473,7 +595,30 @@ export class ZCodeActivityRunner {
         catch {
             // Continue to preview/config probes
         }
-        const headers = buildZCodeBillingHeaders(account, undefined, appVer);
+        // Fallback: check GET /api/v1/zcode-plan/billing/current if balance returned no active plans
+        if (ownedPlans.length === 0 && !this.isTestEnv) {
+            try {
+                const curRes = await this.transport.requestJson(account, {
+                    method: 'GET',
+                    url: this.mapUrl(`${this.bases.billingBase}/billing/current?app_version=${encodeURIComponent(appVer)}`),
+                    headers: { Authorization: `Bearer ${jwt}`, Accept: 'application/json', 'User-Agent': `ZCode/${appVer}` },
+                    timeoutMs: 8_000,
+                });
+                const curPlan = curRes?.data?.data?.plan;
+                if (curRes?.status >= 200 && curRes.status < 300 && curPlan && typeof curPlan === 'object') {
+                    ownedPlans = [curPlan];
+                }
+            }
+            catch {
+                // best-effort
+            }
+        }
+        // Official ZCode 4.2.4 getManualClaimPlanPreviews sends clean Authorization + UA headers (extra custom headers trigger 429 on intl)
+        const previewHeaders = {
+            Accept: 'application/json',
+            'User-Agent': `ZCode/${appVer}`,
+            Authorization: `Bearer ${jwt}`,
+        };
         const url = `${this.bases.billingBase}/billing/preview?app_version=${encodeURIComponent(appVer)}&platform=${encodeURIComponent(ZCODE_CLIENT_PLATFORM)}`;
         const checkPreviewErr = (r) => {
             if (r.status === 404)
@@ -501,7 +646,7 @@ export class ZCodeActivityRunner {
         const queryPreview = () => this.requestJsonWith429Retry(account, {
             method: 'GET',
             url,
-            headers,
+            headers: previewHeaders,
             timeoutMs: 15_000,
         });
         let res = await queryPreview();
@@ -566,6 +711,15 @@ export class ZCodeActivityRunner {
         if (previewNotDeployed && merged.length === 0) {
             return { plans: [], ownedPlans, appVersion: appVer, notDeployed: true, ...(marketingRes.ok ? {} : { marketingError: marketingRes.error }) };
         }
+        if (err1?.rateLimited && merged.length === 0) {
+            return {
+                plans: [],
+                ownedPlans,
+                appVersion: appVer,
+                rateLimited: true,
+                error: '上游 billing/preview 触发限流 (HTTP 429)，请稍后重试',
+            };
+        }
         return {
             plans: merged,
             ownedPlans,
@@ -584,9 +738,11 @@ export class ZCodeActivityRunner {
             await this.reportActivation(account, appVer);
         }
         const explicitPlanId = (params?.planId || '').trim();
+        const explicitCampaignId = (params?.campaignId || '').trim();
+        const activityIdTag = params?.periodFilter === 'weekly' ? 'weekly_claim' : 'daily_claim';
         let candidates = [];
         if (explicitPlanId) {
-            candidates = [{ planId: explicitPlanId, name: explicitPlanId, description: '', priority: 100, startsAt: null, endsAt: null, period: params?.periodFilter || 'other', totalUnits: 0, source: 'manual' }];
+            candidates = [{ planId: explicitPlanId, name: explicitPlanId, description: '', priority: 100, startsAt: null, endsAt: null, period: params?.periodFilter || 'other', totalUnits: 0, source: 'manual', ...(explicitCampaignId ? { campaignId: explicitCampaignId } : {}) }];
         }
         else {
             const preview = await this.previewPlans(account, { skipAutoActivate: true, appVersion: appVer });
@@ -596,6 +752,7 @@ export class ZCodeActivityRunner {
                 return {
                     success: false,
                     message: `上游当前未开放活动领取窗口（ZCode/${appVer}，HTTP 404）；如有专属活动码可在参数中手动指定 planId`,
+                    data: { windowNotOpen: true, skipped: true, notDeployed: true, appVersion: appVer },
                 };
             }
             const sortedAll = [...preview.plans].sort((a, b) => b.priority - a.priority);
@@ -634,7 +791,7 @@ export class ZCodeActivityRunner {
                     message: params?.periodFilter === 'weekly'
                         ? `智谱上游当前未开放新的每周活动套餐（已按 ZCode/${appVer} 探测：${touchNote}；如有活动 planId 可手动填写）`
                         : `智谱上游当前未开放新的免费/活动领取套餐（已按 ZCode/${appVer} 探测：${touchNote}，账号生效套餐 0 个；待官方 19:00/19:30 等活动开窗后自动探测领取）`,
-                    data: { plans: preview.plans, ownedPlans: preview.ownedPlans, appVersion: appVer, ...(preview.marketingError ? { marketingError: preview.marketingError } : {}) },
+                    data: { windowNotOpen: true, skipped: true, plans: preview.plans, ownedPlans: preview.ownedPlans, appVersion: appVer, ...(preview.marketingError ? { marketingError: preview.marketingError } : {}) },
                 };
             }
         }
@@ -672,7 +829,7 @@ export class ZCodeActivityRunner {
             if (captchaParam) {
                 const resolvedRegion = captchaRegion ||
                     zcodeCaptchaPool.getConfig(this.region)?.region ||
-                    (this.region === 'intl' ? 'ga' : 'cn');
+                    'sgp';
                 extraHeaders['X-Aliyun-Captcha-Verify-Param'] = captchaParam;
                 if (resolvedRegion) {
                     extraHeaders['X-Aliyun-Captcha-Verify-Region'] = resolvedRegion;
@@ -698,6 +855,9 @@ export class ZCodeActivityRunner {
             if (res.status >= 200 && res.status < 300 && code === 0 && planResp) {
                 claimed.push({ plan: targetPlan, planResp, raw: res.data ?? undefined });
                 zcodeCaptchaPool.resolvePendingClaim(account.channelId, targetPlanId, account.id);
+                if (targetPlan.campaignId) {
+                    void this.reportMarketingAction(account, targetPlan.campaignId, 'confirm', appVer);
+                }
                 continue;
             }
             if (code === 1003) {
@@ -712,6 +872,8 @@ export class ZCodeActivityRunner {
                     region: this.region,
                     planId: targetPlanId,
                     planName: targetPlan?.name || targetPlanId,
+                    activityId: activityIdTag,
+                    campaignId: targetPlan?.campaignId || '',
                     accountId: account.id,
                 });
                 let captchaConfig = zcodeCaptchaPool.getConfig(this.region);
@@ -723,7 +885,7 @@ export class ZCodeActivityRunner {
                                 enabled: Boolean(cfgRes.data.enabled),
                                 prefix: String(cfgRes.data.prefix),
                                 sceneId: String(cfgRes.data.sceneId),
-                                region: String(cfgRes.data.region || (this.region === 'intl' ? 'ga' : 'cn')),
+                                region: String(cfgRes.data.region || 'sgp'),
                                 skipModelRequest: Boolean(cfgRes.data.skipModelRequest),
                             };
                         }
@@ -735,6 +897,8 @@ export class ZCodeActivityRunner {
                 captchaHit = {
                     plan: targetPlan,
                     planId: targetPlanId,
+                    activityId: activityIdTag,
+                    campaignId: targetPlan?.campaignId || '',
                     captchaConfig,
                     raw: res.data ?? null,
                 };
@@ -820,12 +984,14 @@ export class ZCodeActivityRunner {
         if (captchaHit) {
             return {
                 success: false,
-                message: `领取 [${captchaHit.plan?.name || captchaHit.planId}] 需要完成阿里云滑块验证 (3007)`,
+                message: `领取 [${captchaHit.plan?.name || captchaHit.planId}] 需要完成阿里云安全验证 (3007)`,
                 data: {
                     code: 3007,
                     captchaRequired: true,
                     planId: captchaHit.planId,
                     planName: captchaHit.plan?.name || captchaHit.planId,
+                    activityId: captchaHit.activityId || activityIdTag,
+                    campaignId: captchaHit.campaignId || '',
                     captchaConfig: captchaHit.captchaConfig,
                     raw: captchaHit.raw,
                 },

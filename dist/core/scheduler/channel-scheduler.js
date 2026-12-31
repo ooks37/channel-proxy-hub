@@ -1271,7 +1271,7 @@ export class ChannelScheduler {
         return null;
     }
     finishActivity(channelId, activityId, accountId, result, opts = {}) {
-        const pending = !result.success && !result.alreadyCompleted && !isNonFatalActivityMessage(result.message);
+        const pending = !result.success && !result.alreadyCompleted && !result.data?.windowNotOpen && !isNonFatalActivityMessage(result.message);
         const scheduled = opts.isScheduled && !this.stopped && (!opts.expectedSpec || this.scheduleSpecs.get(opts.jobKey) === opts.expectedSpec);
         if (pending && scheduled && !result.data?.captchaRequired && isRetryableScheduledFailure(result.message) &&
             (!opts.uncertain || beforeActivitySend(result.message) || isDefiniteRetryableFailure(result.message))) {
@@ -1315,7 +1315,7 @@ export class ChannelScheduler {
                     const last = latestByAcc?.[a.id]?.[activityId];
                     if (!last)
                         return true;
-                    if (last.isToday && last.alreadyCompleted) return false;
+                    if (last.isToday && last.alreadyCompleted && !last.rawDetail?.windowNotOpen) return false;
                     // One-time activities: once permanently succeeded, always skip on scheduled or onlyPending runs
                     if (actMeta.scheduleKind === 'one_time' || ONE_TIME_ACTIVITY_IDS.has(activityId)) {
                         if (last.everSucceeded || (last.success && last.alreadyCompleted)) {
@@ -1352,12 +1352,16 @@ export class ChannelScheduler {
                 if (i > 0 && opts?.isScheduled && !isTestEnv()) {
                     await sleep(2_000 + crypto.randomInt(0, 4_000));
                 }
+                else if (i > 0 && channelId.startsWith('zcode-') && !isTestEnv()) {
+                    await sleep(600 + crypto.randomInt(0, 500));
+                }
                 if (opts?.isScheduled && (this.stopped || (opts.expectedSpec && this.scheduleSpecs.get(opts.jobKey) !== opts.expectedSpec) || !isWithinScheduleWindow(opts.expectedSpec?.windowMeta))) break;
                 let acc = this.accountRepo.getById ? this.accountRepo.getById(channelId, accounts[i].id) : accounts[i];
                 if (!acc?.enabled) continue;
                 const prior = this.journal.entries(channelId).find(e => e.activityId === activityId && e.accountId === acc.id);
                 if (opts?.retryDueAt && (prior?.state !== 'retry' || prior.dueAt !== opts.retryDueAt)) continue;
-                if ((opts?.isScheduled || opts?.onlyPending) && prior && (['running','uncertain','captcha_required'].includes(prior.state) || (prior.state === 'retry' && !opts.retryDueAt))) continue;
+                const allowCaptchaResume = Boolean(params?.captchaVerifyParam || params?.planId || opts?.includeCaptchaPending);
+                if ((opts?.isScheduled || opts?.onlyPending) && prior && (['running','uncertain'].includes(prior.state) || (prior.state === 'captcha_required' && !allowCaptchaResume) || (prior.state === 'retry' && !opts.retryDueAt))) continue;
                 this.journal.set(channelId,activityId,[acc.id],{state:'running'});
                 const proxy = acc.proxyMode === 'bound' && acc.proxyId ? this.proxyRepo.getById(acc.proxyId) : null;
                 const safeProxyUrl = redactProxyUrl(proxy?.url);
@@ -1411,8 +1415,9 @@ export class ChannelScheduler {
                         await sleep(isTestEnv() ? 30 : 1500 + crypto.randomInt(0, 1000));
                         res = await pod.executeActivity(activityId, acc, params);
                     }
-                    if (isSkippedActivity(res)) res = { ...res, alreadyCompleted: true, data: { ...res.data, skipped: true } };
-                    if (res.alreadyCompleted && !res.data?.captchaRequired && !res.success) res = { ...res, success: true };
+                    const isWindowNotOpen = Boolean(res.data?.windowNotOpen);
+                    if (!isWindowNotOpen && isSkippedActivity(res)) res = { ...res, alreadyCompleted: true, data: { ...res.data, skipped: true } };
+                    if (!isWindowNotOpen && res.alreadyCompleted && !res.data?.captchaRequired && !res.success) res = { ...res, success: true };
                     const current = this.accountRepo.getById ? this.accountRepo.getById(channelId, acc.id) : acc;
                     if (!current?.enabled || JSON.stringify(current.credentials) !== JSON.stringify(acc.credentials)) {
                         this.journal.set(channelId,activityId,[acc.id],{state:'uncertain'});
@@ -1461,7 +1466,8 @@ export class ChannelScheduler {
                     }
                     // Post-reward (or stale-expiry / unknown-balance) quota sync so remainCredits & expiry stay accurate
                     const needsStaleQuotaSync = Boolean((acc.nearestExpiryAt && acc.nearestExpiryAt <= Date.now()) || (acc.remainCredits === null && !acc.quotaDetail?.unlimited));
-                    const nonFatalSkip = !res.success && isNonFatalActivityMessage(res.message);
+                    const nonFatalSkip = !isWindowNotOpen && !res.success && isNonFatalActivityMessage(res.message);
+                    const finalRawDetail = isWindowNotOpen ? { ...(res.data || {}), windowNotOpen: true, skipped: true } : (res.data ?? null);
                     this.statsRepo.recordActivity({
                         channelId,
                         accountId: acc.id,
@@ -1470,11 +1476,11 @@ export class ChannelScheduler {
                         proxyUrl: safeProxyUrl,
                         activityId,
                         activityName: actSpec?.name ?? activityId,
-                        success: !res.data?.skipped && (res.success || nonFatalSkip),
-                        alreadyCompleted: Boolean(res.alreadyCompleted || nonFatalSkip),
+                        success: !isWindowNotOpen && !res.data?.skipped && (res.success || nonFatalSkip),
+                        alreadyCompleted: !isWindowNotOpen && Boolean(res.alreadyCompleted || nonFatalSkip),
                         rewardSummary: res.rewardSummary ?? null,
                         message: res.message,
-                        rawDetail: res.data ?? null,
+                        rawDetail: finalRawDetail,
                     });
                     if (!res.success && opts?.isScheduled && res.data?.captchaRequired) {
                         const planIdLabel = String(res.data.planName || res.data.planId || activityId);

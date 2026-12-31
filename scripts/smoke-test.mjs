@@ -17336,3 +17336,94 @@ test("117. Account Risk-Control & 401 Circuit-Breaker Quarantine + Weekly Unban 
     assert.ok(mainBundle.includes("probe-recovery") && mainBundle.includes("试探解封"), "index-BFEKiyvp.js missing quarantine probe button");
     assert.ok(proViews.includes("/api/global/quarantine") && proViews.includes("风控 / 401 隔断池"), "cph-pro-views.js missing global quarantine bar");
 });
+
+test("118. ZCode 4.2.4 Gift Claim Overhaul — Multi-Window Non-Lockout, sgp Traceless Captcha, Marketing Confirm, Rewards Center & Direct-Claim UI (v1.33.0)", async () => {
+    const fsMod = await import("node:fs");
+    const { zcodeCaptchaPool } = await import("../dist/channels/zcode-shared/captcha-pool.js");
+    zcodeCaptchaPool.clearPendingClaims();
+
+    let giftOpen = false;
+    const confirmed = [];
+    const mockTransport = {
+        agentFactory: { evictAccount() {}, evictAll() {} },
+        async requestJson(_acc, opts) {
+            if (opts.url.includes("/event/report")) return { status: 200, data: { code: 0 }, rawText: '{"code":0}' };
+            if (opts.url.includes("/billing/balance")) return { status: 200, data: { code: 0, data: { plans: [], balances: [] } }, rawText: '{"code":0}' };
+            if (opts.url.includes("/billing/preview")) return { status: 200, data: { code: 0, msg: "" }, rawText: '{"code":0,"msg":""}' };
+            if (opts.url.includes("/marketing/touch/action")) {
+                confirmed.push(opts.body?.campaign_id);
+                return { status: 200, data: { code: 0 }, rawText: '{"code":0}' };
+            }
+            if (opts.url.includes("/marketing/touch")) {
+                return {
+                    status: 200,
+                    data: {
+                        code: 0,
+                        data: {
+                            deliveries: giftOpen
+                                ? [{ campaign_id: "smoke-camp-1", popup: { title: { format: "plaintext", content: "烟测礼包" }, buttons: [{ action: { type: "claim_zcode_plan", args: { plan_id: "smoke-gift-plan-1" } } }] } }]
+                                : [],
+                        },
+                    },
+                    rawText: "{}",
+                };
+            }
+            if (opts.url.includes("/client/configs")) {
+                return { status: 200, data: { code: 0, data: { configs: { captcha: { enabled: true, prefix: "no8xfe", region: "sgp", sceneId: "11xygtvd", skip_model_request: true } } } }, rawText: "{}" };
+            }
+            if (opts.url.includes("/billing/claim")) {
+                if (!opts.headers?.["X-Aliyun-Captcha-Verify-Param"]) return { status: 400, data: { code: 3007 }, rawText: '{"code":3007}' };
+                return { status: 200, data: { code: 0, data: { plan: { plan_id: opts.body?.plan_id, name: "烟测礼包", ends_at: Math.floor(Date.now() / 1000) + 86400 } } }, rawText: "{}" };
+            }
+            if (opts.url.includes("/incentive/referral/summary")) return { status: 200, data: { code: 0, data: { gameplay: { status: "online" }, inviter: { state: "active", invite_code: "smoke-ref" } } }, rawText: "{}" };
+            if (opts.url.includes("/incentive/reward-records")) return { status: 200, data: { code: 0, data: { records: [], next_cursor: "" } }, rawText: "{}" };
+            return { status: 200, data: { code: 0 }, rawText: '{"code":0}' };
+        },
+    };
+
+    const app = await buildApp({ dbPath: ":memory:", disableScheduler: true, transportOverride: mockTransport });
+    try {
+        // CSP allows Aliyun sgp (*.alibabacloud.com)
+        const idxRes = await app.inject({ method: "GET", url: "/" });
+        assert.ok(String(idxRes.headers["content-security-policy"] || "").includes("https://*.alibabacloud.com"), "CSP must allow Aliyun sgp (*.alibabacloud.com)");
+
+        const acc = (await app.inject({
+            method: "POST",
+            url: "/api/channels/zcode-cn/accounts",
+            payload: { name: "Smoke-ZCode-Gift", credentials: { jwt: "eyJhbGciOi.eyJ1c2VyX2lkIjoiMTIzIn0.sig", zcodePlan: "start-plan" } },
+        })).json().account;
+
+        // Morning closed window MUST NOT lock out evening window
+        const r1 = (await app.inject({ method: "POST", url: "/api/channels/zcode-cn/activities/daily_claim/run", payload: { onlyPending: true } })).json();
+        assert.equal(r1.results[0].data?.windowNotOpen, true);
+
+        giftOpen = true;
+        const r2 = (await app.inject({ method: "POST", url: "/api/channels/zcode-cn/activities/daily_claim/run", payload: { onlyPending: true } })).json();
+        assert.equal(r2.results[0].data?.code, 3007);
+        assert.equal(r2.results[0].data?.campaignId, "smoke-camp-1");
+
+        const cap = (await app.inject({
+            method: "POST",
+            url: "/api/zcode/captcha",
+            payload: { bucket: "cn", region: "sgp", param: "smoke-cap-1", autoClaim: true },
+        })).json();
+        assert.equal(cap.autoClaim?.triggered, true);
+        assert.equal(cap.autoClaim?.results?.[0]?.success, true);
+        assert.ok(confirmed.includes("smoke-camp-1"));
+
+        const rw = (await app.inject({ method: "POST", url: "/api/channels/zcode-cn/activities/rewards_summary/run", payload: { accountId: acc.id } })).json();
+        assert.equal(rw.result?.success, true);
+        assert.equal(rw.result?.data?.inviteCode, "smoke-ref");
+
+        const clr = await app.inject({ method: "DELETE", url: "/api/zcode/captcha/pending?region=cn" });
+        assert.equal(clr.statusCode, 200);
+    } finally {
+        await app.close();
+        zcodeCaptchaPool.clearPendingClaims();
+    }
+
+    const mainBundle = fsMod.readFileSync(new URL("../dist/web/assets/index-BFEKiyvp.js", import.meta.url), "utf8");
+    const av2Js = fsMod.readFileSync(new URL("../dist/web/assets/cph-activities-v2.js", import.meta.url), "utf8");
+    assert.ok(mainBundle.includes("startTracelessVerification") && mainBundle.includes("T006"), "index-BFEKiyvp.js missing Aliyun traceless & T006 terminal pass");
+    assert.ok(av2Js.includes("ZCode 礼包直领与验证池") && av2Js.includes("solveZCodeCaptchaLoop") && av2Js.includes("claimZCodeDirect"), "cph-activities-v2.js missing ZCode gift direct-claim panel");
+});

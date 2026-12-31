@@ -310,4 +310,154 @@ describe('Task 5 / M2: ZCode CN & Intl Pods (Unified zcode.z.ai Control Plane, 3
     expect(taken?.param).toBe('tok-intl-1');
     expect(taken?.region).toBe('cn');
   });
+
+  it('does not lock out later daily windows after empty windowNotOpen probe, confirms marketing/touch/action, surfaces 429, preserves sgp/weekly autoClaim & queries rewards center (v1.33.0)', async () => {
+    zcodeCaptchaPool.clearPendingClaims();
+    const { buildApp } = await import('../../src/app.js');
+    let giftOpen = false;
+    let preview429 = false;
+    const confirmedCampaigns: string[] = [];
+    let claimRegionSent = '';
+
+    const mockTransport: any = {
+      agentFactory: { evictAccount: vi.fn(), evictAll: vi.fn() },
+      requestJson: vi.fn(async (_acc: any, opts: any) => {
+        if (opts.url.includes('/event/report')) return { status: 200, data: { code: 0 }, rawText: '{"code":0}' };
+        if (opts.url.includes('/billing/balance')) return { status: 200, data: { code: 0, data: { plans: [], balances: [] } }, rawText: '{"code":0}' };
+        if (opts.url.includes('/billing/preview')) {
+          if (preview429) return { status: 429, data: null, rawText: '' };
+          return { status: 200, data: { code: 0, msg: '' }, rawText: '{"code":0,"msg":""}' };
+        }
+        if (opts.url.includes('/marketing/touch/action')) {
+          confirmedCampaigns.push(String(opts.body?.campaign_id || ''));
+          return { status: 200, data: { code: 0 }, rawText: '{"code":0}' };
+        }
+        if (opts.url.includes('/marketing/touch')) {
+          return {
+            status: 200,
+            data: {
+              code: 0,
+              data: {
+                deliveries: giftOpen
+                  ? [{
+                      campaign_id: 'camp-friday-99',
+                      resource_position: 'popup',
+                      popup: {
+                        title: { format: 'plaintext', content: '周五限时礼包' },
+                        buttons: [{ action: { type: 'claim_zcode_plan', args: { plan_id: 'zcode-friday-pack-99' } } }],
+                      },
+                    }]
+                  : [],
+              },
+            },
+            rawText: '{}',
+          };
+        }
+        if (opts.url.includes('/client/configs')) {
+          return {
+            status: 200,
+            data: {
+              code: 0,
+              data: { configs: { captcha: { enabled: true, prefix: 'no8xfe', region: 'sgp', sceneId: '11xygtvd', skip_model_request: true } } },
+            },
+            rawText: '{}',
+          };
+        }
+        if (opts.url.includes('/billing/claim')) {
+          if (!opts.headers?.['X-Aliyun-Captcha-Verify-Param']) {
+            return { status: 400, data: { code: 3007, msg: 'captcha required' }, rawText: '{"code":3007}' };
+          }
+          claimRegionSent = String(opts.headers?.['X-Aliyun-Captcha-Verify-Region'] || '');
+          return {
+            status: 200,
+            data: { code: 0, data: { plan: { plan_id: opts.body?.plan_id, name: '周五限时礼包', ends_at: Math.floor(Date.now() / 1000) + 86400 } } },
+            rawText: '{}',
+          };
+        }
+        if (opts.url.includes('/incentive/referral/summary')) {
+          return {
+            status: 200,
+            data: { code: 0, data: { gameplay: { status: 'online' }, inviter: { state: 'active', invite_code: 'zc-abc' }, invitee: { rewards: [{ reward_type: 'night_card' }] } } },
+            rawText: '{}',
+          };
+        }
+        if (opts.url.includes('/incentive/reward-records')) {
+          return { status: 200, data: { code: 0, data: { records: [{ reward_id: 'r1', reward_type: 'night_card' }], next_cursor: '' } }, rawText: '{}' };
+        }
+        return { status: 200, data: { code: 0 }, rawText: '{}' };
+      }),
+    };
+
+    const app = await buildApp({ dbPath: ':memory:', disableScheduler: true, transportOverride: mockTransport });
+    try {
+      const addRes = await app.inject({
+        method: 'POST',
+        url: '/api/channels/zcode-cn/accounts',
+        payload: { name: 'ZCode-Gift-Test', credentials: { jwt: 'eyJhbGciOi.eyJ1c2VyX2lkIjoiOTk5In0.sig', zcodePlan: 'start-plan' } },
+      });
+      expect(addRes.statusCode).toBe(200);
+      const accId = addRes.json().account.id;
+
+      // 1. Morning 10:01 empty window -> windowNotOpen=true, NOT alreadyCompleted!
+      const morningRes = (await app.inject({
+        method: 'POST',
+        url: '/api/channels/zcode-cn/activities/daily_claim/run',
+        payload: { onlyPending: true },
+      })).json();
+      expect(morningRes.results).toHaveLength(1);
+      expect(morningRes.results[0].data?.windowNotOpen).toBe(true);
+      expect(morningRes.results[0].skipped).toBe(true);
+
+      // 2. Evening 19:01 window opens -> onlyPending MUST STILL run (not locked out by morning empty probe!) and discover campaign!
+      giftOpen = true;
+      const eveningRes = (await app.inject({
+        method: 'POST',
+        url: '/api/channels/zcode-cn/activities/weekly_claim/run',
+        payload: { onlyPending: true },
+      })).json();
+      expect(eveningRes.results).toHaveLength(1);
+      expect(eveningRes.results[0].data?.code).toBe(3007);
+      expect(eveningRes.results[0].data?.activityId).toBe('weekly_claim');
+      expect(eveningRes.results[0].data?.campaignId).toBe('camp-friday-99');
+
+      // 3. Submit sgp captcha token to cn bucket with autoClaim=true -> routes to weekly_claim, sends region=sgp, confirms marketing/touch/action!
+      const capRes = (await app.inject({
+        method: 'POST',
+        url: '/api/zcode/captcha',
+        payload: { bucket: 'cn', region: 'sgp', param: 'sgp-traceless-tok', autoClaim: true },
+      })).json();
+      expect(capRes.accepted).toBe(1);
+      expect(capRes.autoClaim?.triggered).toBe(true);
+      expect(capRes.autoClaim?.activityId).toBe('weekly_claim');
+      expect(capRes.autoClaim?.results?.[0]?.success).toBe(true);
+      expect(capRes.autoClaim?.remainingAccounts).toBe(0);
+      expect(claimRegionSent).toBe('sgp');
+      expect(confirmedCampaigns).toContain('camp-friday-99');
+
+      // 4. Rewards Center summary activity works cleanly
+      const rwRes = (await app.inject({
+        method: 'POST',
+        url: '/api/channels/zcode-cn/activities/rewards_summary/run',
+        payload: { accountId: accId },
+      })).json();
+      expect(rwRes.result.success).toBe(true);
+      expect(rwRes.result.data.online).toBe(true);
+      expect(rwRes.result.data.inviteCode).toBe('zc-abc');
+      expect(rwRes.result.data.recordsCount).toBe(1);
+
+      // 5. billing/preview 429 is surfaced as real rate-limit error (never falsely says "未开放")
+      giftOpen = false;
+      preview429 = true;
+      const rlRes = (await app.inject({
+        method: 'POST',
+        url: '/api/channels/zcode-cn/activities/preview_plans/run',
+        payload: { accountId: accId },
+      })).json();
+      expect(rlRes.result.success).toBe(false);
+      expect(rlRes.result.message).toContain('429');
+    } finally {
+      await app.close();
+      zcodeCaptchaPool.clearPendingClaims();
+    }
+  });
 });

@@ -251,7 +251,8 @@ export function registerAdminChannelActivityRoutes(app, deps, helpers) {
                 await new Promise((r) => setTimeout(r, process.env.VITEST || process.env.NODE_ENV === 'test' ? 30 : 1500));
                 res = await pod.executeActivity(activityId, account, params);
             }
-            if (isSkippedActivity(res)) res = { ...res, alreadyCompleted: true, data: { ...res.data, skipped: true } };
+            const isWindowNotOpen = Boolean(res.data?.windowNotOpen);
+            if (!isWindowNotOpen && isSkippedActivity(res)) res = { ...res, alreadyCompleted: true, data: { ...res.data, skipped: true } };
             const current = deps.accountRepo.getById(channelId, accountId);
             if (!current || (account.enabled && !current.enabled) || JSON.stringify(current.credentials) !== JSON.stringify(account.credentials)) {
                 deps.scheduler.journal.set(channelId,activityId,[accountId],{state:'uncertain'});
@@ -349,11 +350,11 @@ export function registerAdminChannelActivityRoutes(app, deps, helpers) {
                 proxyUrl: proxy?.url ? redactProxyUrl(proxy.url) : null,
                 activityId,
                 activityName: actSpec?.name ?? activityId,
-                success: res.success && !res.data?.skipped,
-                alreadyCompleted: res.alreadyCompleted,
+                success: !isWindowNotOpen && res.success && !res.data?.skipped,
+                alreadyCompleted: !isWindowNotOpen && Boolean(res.alreadyCompleted),
                 rewardSummary: res.rewardSummary ?? null,
                 message: res.message,
-                rawDetail: res.data ?? null,
+                rawDetail: isWindowNotOpen ? { ...(res.data || {}), windowNotOpen: true, skipped: true } : (res.data ?? null),
             });
             deps.scheduler.finishActivity(channelId,activityId,accountId,res,{uncertain:isWrite && isTransientCheckin(res.message)});
             return { channelId, activityId, accountId, result: res, quotaRefreshed: Boolean(refreshedQuota || res.quotaUpdate) };

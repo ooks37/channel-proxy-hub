@@ -85,6 +85,7 @@ export function createZCodeCnChannel(transport) {
                     ],
                 },
                 { id: 'report_activation', name: '上报设备日活', description: '向 zcode.z.ai 上报 app_launch + app_daily_active 设备活跃事件', category: 'checkin', supportsBatch: true },
+                { id: 'rewards_summary', name: '查询奖励中心与邀请任务', description: '查询 ZCode 4.2.4 奖励中心（/api/v1/incentive/referral/summary 与奖励记录）', category: 'quota', supportsBatch: false },
                 { id: 'get_captcha_config', name: '获取阿里云验证码配置', description: '拉取国内版滑块/无痕验证码场景 ID 并同步验证码池要求状态', category: 'maintenance', supportsBatch: false },
             ],
             defaultModels: [
@@ -189,6 +190,7 @@ export function createZCodeCnChannel(transport) {
                 return runner.claimPlan(account, {
                     periodFilter: 'daily',
                     planId: typeof params.planId === 'string' ? params.planId : undefined,
+                    campaignId: typeof params.campaignId === 'string' ? params.campaignId : undefined,
                     captchaVerifyParam: typeof params.captchaVerifyParam === 'string' ? params.captchaVerifyParam : undefined,
                     captchaRegion: typeof params.captchaRegion === 'string' && params.captchaRegion.trim() ? params.captchaRegion : undefined,
                     appVersion,
@@ -198,10 +200,14 @@ export function createZCodeCnChannel(transport) {
                 return runner.claimPlan(account, {
                     periodFilter: 'weekly',
                     planId: typeof params.planId === 'string' ? params.planId : undefined,
+                    campaignId: typeof params.campaignId === 'string' ? params.campaignId : undefined,
                     captchaVerifyParam: typeof params.captchaVerifyParam === 'string' ? params.captchaVerifyParam : undefined,
                     captchaRegion: typeof params.captchaRegion === 'string' && params.captchaRegion.trim() ? params.captchaRegion : undefined,
                     appVersion,
                 });
+            }
+            if (activityId === 'rewards_summary') {
+                return runner.fetchRewardsSummary(account);
             }
             if (activityId === 'get_balance') {
                 return runner.fetchBalance(account);

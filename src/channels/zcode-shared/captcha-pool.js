@@ -96,6 +96,8 @@ class ZCodeCaptchaPool {
                 region: bucket,
                 planId,
                 planName: String(info.planName || planId),
+                activityId: info.activityId === 'weekly_claim' ? 'weekly_claim' : 'daily_claim',
+                campaignId: info.campaignId ? String(info.campaignId).trim() : '',
                 accountIds: new Set(),
                 discoveredAt: now,
                 lastSeenAt: now,
@@ -105,10 +107,26 @@ class ZCodeCaptchaPool {
         if (info.planName && String(info.planName).trim()) {
             entry.planName = String(info.planName).trim();
         }
+        if (info.activityId === 'weekly_claim' || info.activityId === 'daily_claim') {
+            entry.activityId = info.activityId;
+        }
+        if (info.campaignId && String(info.campaignId).trim()) {
+            entry.campaignId = String(info.campaignId).trim();
+        }
         if (info.accountId) {
             entry.accountIds.add(String(info.accountId));
         }
         entry.lastSeenAt = now;
+    }
+    clearPendingClaims(region) {
+        const targets = region ? [this.buckets[region]] : [this.buckets.cn, this.buckets.intl];
+        let cleared = 0;
+        for (const b of targets) {
+            if (!b) continue;
+            cleared += b.pendingClaims.size;
+            b.pendingClaims.clear();
+        }
+        return cleared;
     }
     resolvePendingClaim(channelId, planId, accountId) {
         const bucket = channelId === 'zcode-intl' ? 'intl' : 'cn';
@@ -139,6 +157,8 @@ class ZCodeCaptchaPool {
                     region: entry.region,
                     planId: entry.planId,
                     planName: entry.planName,
+                    activityId: entry.activityId || 'daily_claim',
+                    campaignId: entry.campaignId || '',
                     accountIds: Array.from(entry.accountIds),
                     accountCount: entry.accountIds.size,
                     discoveredAt: entry.discoveredAt,
@@ -158,7 +178,7 @@ class ZCodeCaptchaPool {
             const bucket = item.bucket === 'cn' || item.bucket === 'intl' ? item.bucket : normalizeBucket(item.region);
             const b = this.buckets[bucket];
             this.pruneExpired(b, now);
-            const defaultRegionCode = bucket === 'intl' ? 'ga' : 'cn';
+            const defaultRegionCode = b.cachedConfig?.region || (bucket === 'intl' ? 'sgp' : 'sgp');
             const region = String(item.region || b.cachedConfig?.region || defaultRegionCode).trim() || defaultRegionCode;
             if (b.queue.length >= POOL_MAX) {
                 b.queue.shift();
