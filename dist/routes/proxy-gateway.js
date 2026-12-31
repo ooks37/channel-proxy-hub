@@ -13,6 +13,7 @@ import { executeMuseAiChatCanonical, executeMuseAiImage, startMuseAiVideoJob, ge
 import { readAllBuffer } from '../core/egress/account-transport.js';
 import { adaptGeminiImageResponseToOpenAi, adaptGeminiVeoOperationToOpenAi, extractGeminiVeoVideoAsset, extractMediaResourceId, parseBase64DataUrl } from '../core/protocol/multipart.js';
 import { computeOutputTps, parseCreditMultiplier } from '../db/repos/stats-repo.js';
+import { classifyQuarantineReason } from '../core/scheduler/account-quarantine.js';
 const NON_CHAT_PROTOCOLS = new Set([
     'images',
     'images-edits',
@@ -1213,12 +1214,13 @@ export function registerProxyGatewayRoutes(app, deps) {
         const isModelOrEndpointError = (statusCode, errSnippet = '') => !isContextLengthError(statusCode, errSnippet) && (statusCode === 404 ||
             ([400, 403, 422].includes(statusCode) &&
                 /非法模型|模型不存在|不支持该?模型|无权调用|无.*模型|param model unsupport|model[^"}\n]{0,40}(not.?found|not.?exist|unsupport|invalid|unknown)|invalid.?model|unknown.?model|does not exist|100004|forbidden.*model|not.*authorized.*model/i.test(String(errSnippet))));
-        const isFatal4xxError = (statusCode, errKind) => errKind === 'fatal' &&
+        const isFatal4xxError = (statusCode, errKind, errSnippet = '') => errKind === 'fatal' &&
             statusCode >= 400 &&
             statusCode < 500 &&
             statusCode !== 401 &&
             statusCode !== 408 &&
-            statusCode !== 429;
+            statusCode !== 429 &&
+            classifyQuarantineReason({ statusCode, errKind, message: errSnippet }) !== 'risk_blocked';
         const isAccountSelectableForFailover = (channelId, upstreamModel, acc, now) =>
             acc?.channelId === channelId && deps.router.isAvailableForModel(acc, upstreamModel, now, excludedAccountIds);
         const isSameFailedRouteTarget = (t, failedLease) => {
@@ -1367,7 +1369,26 @@ export function registerProxyGatewayRoutes(app, deps) {
             if (!isProxyErr && errKind === 'content_blocked') {
                 return { cancelled: true, breakSticky: true };
             }
-            if (!isProxyErr && isFatal4xxError(statusCode, errKind) && !isModelOrEndpointError(statusCode, errSnippet)) {
+            const quarantineCat = !isProxyErr
+                ? classifyQuarantineReason({ statusCode, errKind, message: errSnippet, isProxyErr })
+                : null;
+            if (quarantineCat === 'risk_blocked') {
+                return {
+                    failed: true,
+                    is429: false,
+                    rateLimited: true,
+                    transientConcurrency: false,
+                    accountWide: true,
+                    authFailure: false,
+                    statusCode,
+                    errKind: 'risk_blocked',
+                    isProxyErr: false,
+                    cooldownMs: 12 * 3600_000,
+                    reason: String(errSnippet || '').slice(0, 140),
+                    breakSticky: true,
+                };
+            }
+            if (!isProxyErr && isFatal4xxError(statusCode, errKind, errSnippet) && !isModelOrEndpointError(statusCode, errSnippet)) {
                 return { cancelled: true, breakSticky: true };
             }
             const isConc = errKind === 'concurrency_limited';
@@ -1382,6 +1403,9 @@ export function registerProxyGatewayRoutes(app, deps) {
                 retryAfterMs: parseRetryAfterMs(headers),
                 accountWide: errKind === 'token_expired' || isProxyErr,
                 authFailure: !isProxyErr && errKind === 'token_expired',
+                statusCode,
+                errKind,
+                isProxyErr,
                 cooldownMs: errKind === 'fatal' && isModelOrEndpointError(statusCode, errSnippet)
                     ? (podRef?.meta?.id === 'custom-api' ? 15_000 : 15 * 60_000)
                     : resolveUpstreamCooldownMs(podRef, statusCode, errPayload, headers, errKind, globalSettings),
@@ -1841,12 +1865,26 @@ export function registerProxyGatewayRoutes(app, deps) {
             const stopSessionRetry = (kind) => {
                 releaseOutcome = { cancelled: true };
                 const revoked = kind === 'session_revoked';
+                if (revoked && !isTest) {
+                    deps.quarantineManager?.recordLiveGatewayFailure?.(lease.channelId, lease.account, {
+                        statusCode: 401,
+                        errKind: 'session_revoked',
+                        message: 'WorkBuddy 会话已吊销 (session_revoked)',
+                    });
+                }
                 reply.code(revoked ? 401 : 403).send(formatProtocolError(protocol, revoked
                     ? 'WorkBuddy 国内版会话已失效，请通过官方登录重新授权。'
                     : 'WorkBuddy 国内版上游拒绝请求，未确认登录过期，已保留凭据。', 'permission_error', kind));
             };
-            const sendChatPause = (ms) => {
+            const sendChatPause = (ms, fromUpstreamRisk = false) => {
                 releaseOutcome = { cancelled: true };
+                if (fromUpstreamRisk && !isTest) {
+                    deps.quarantineManager?.recordLiveGatewayFailure?.(lease.channelId, lease.account, {
+                        statusCode: 403,
+                        errKind: 'risk_blocked',
+                        message: 'WorkBuddy 国内版触发风控/异常行为拦截 (risk_blocked)',
+                    });
+                }
                 reply.header('Retry-After', String(Math.ceil(ms / 1000))).code(403).send(formatProtocolError(protocol,
                     'WorkBuddy 国内版检测到异常行为，已暂停该渠道的对话请求。请在官方客户端核实账号状态。',
                     'permission_error', 'risk_blocked'));
@@ -2595,7 +2633,7 @@ export function registerProxyGatewayRoutes(app, deps) {
                         let parsedErr = parseRawErr(rawRes.rawErrorText);
                         let errKind = classifyChatError(rawRes.status, parsedErr);
                         if (errKind === 'session_revoked' || errKind === 'auth_unconfirmed') return stopSessionRetry(errKind);
-                        if (errKind === 'risk_blocked') return sendChatPause(pod.chatPauseMs());
+                        if (errKind === 'risk_blocked') return sendChatPause(pod.chatPauseMs(), true);
                         if (errKind === 'token_expired' && (await tryRefreshToken())) {
                             prepared = await buildPrepared(false);
                             currentPrepared = prepared;
@@ -2616,7 +2654,7 @@ export function registerProxyGatewayRoutes(app, deps) {
                             parsedErr = parseRawErr(rawRes.rawErrorText);
                             errKind = classifyChatError(rawRes.status, parsedErr);
                             if (errKind === 'session_revoked' || errKind === 'auth_unconfirmed') return stopSessionRetry(errKind);
-                            if (errKind === 'risk_blocked') return sendChatPause(pod.chatPauseMs());
+                            if (errKind === 'risk_blocked') return sendChatPause(pod.chatPauseMs(), true);
                             const errSnippet = String(rawRes.rawErrorText || '').slice(0, 300);
                             const attemptLatencyMs = Date.now() - startMs;
                             attemptsTrace.push({
@@ -2672,7 +2710,7 @@ export function registerProxyGatewayRoutes(app, deps) {
                                 debugReqJson: shouldCaptureDebug(true) ? buildRedactedDebugReq(prepared, inboundSnapshot) : null,
                                 debugResJson: shouldCaptureDebug(true) ? buildRedactedDebugRes(rawRes.status, parsedErr) : null,
                             };
-                            if (isFatal4xxError(rawRes.status, errKind) &&
+                            if (isFatal4xxError(rawRes.status, errKind, errSnippet) &&
                                 !(attempt + 1 < maxAttempts && hasRouteFailoverCandidate(lease, rawRes.status, errKind))) {
                                 safeRecordRequest(pendingFailureRecord, apiKey);
                                 pendingFailureRecord = null;
@@ -2905,7 +2943,7 @@ export function registerProxyGatewayRoutes(app, deps) {
                         let parsedErr = parseStreamErr(upstreamRes.rawErrorText);
                         let errKind = classifyChatError(upstreamRes.status, parsedErr);
                         if (errKind === 'session_revoked' || errKind === 'auth_unconfirmed') return stopSessionRetry(errKind);
-                        if (errKind === 'risk_blocked') return sendChatPause(pod.chatPauseMs());
+                        if (errKind === 'risk_blocked') return sendChatPause(pod.chatPauseMs(), true);
                         if (errKind === 'content_blocked') {
                             degradedAttempted = true;
                             prepared = streamPrepared(await buildPrepared(true));
@@ -2925,7 +2963,7 @@ export function registerProxyGatewayRoutes(app, deps) {
                             parsedErr = parseStreamErr(upstreamRes.rawErrorText);
                             errKind = classifyChatError(upstreamRes.status, parsedErr);
                             if (errKind === 'session_revoked' || errKind === 'auth_unconfirmed') return stopSessionRetry(errKind);
-                            if (errKind === 'risk_blocked') return sendChatPause(pod.chatPauseMs());
+                            if (errKind === 'risk_blocked') return sendChatPause(pod.chatPauseMs(), true);
                             const errSnippet = String(upstreamRes.rawErrorText || '').slice(0, 300);
                             attemptsTrace.push({
                                 attempt: attempt + 1,
@@ -2986,7 +3024,7 @@ export function registerProxyGatewayRoutes(app, deps) {
                                     : null,
                             };
                             // Fast-fail deterministic client 4xx errors only when no other failover target/endpoint exists
-                            if (isFatal4xxError(upstreamRes.status, errKind) &&
+                            if (isFatal4xxError(upstreamRes.status, errKind, errSnippet) &&
                                 !(attempt + 1 < maxAttempts && hasRouteFailoverCandidate(lease, upstreamRes.status, errKind))) {
                                 safeRecordRequest(pendingFailureRecord, apiKey);
                                 pendingFailureRecord = null;
@@ -3056,7 +3094,7 @@ export function registerProxyGatewayRoutes(app, deps) {
                             if (streamInnerAttempt === 0 && gateErr instanceof UpstreamStreamError) {
                                 const gateKind = classifyChatError(gateErr.statusCode, gateErr.rawPayload ?? gateErr.message);
                                 if (gateKind === 'session_revoked' || gateKind === 'auth_unconfirmed') return stopSessionRetry(gateKind);
-                                if (gateKind === 'risk_blocked') return sendChatPause(pod.chatPauseMs());
+                                if (gateKind === 'risk_blocked') return sendChatPause(pod.chatPauseMs(), true);
                                 if (gateKind === 'content_blocked' && !degradedAttempted) {
                                     degradedAttempted = true;
                                     prepared = streamPrepared(await buildPrepared(true));
@@ -3492,7 +3530,7 @@ export function registerProxyGatewayRoutes(app, deps) {
                     const effectiveStatus = resolvePathCStatus(res);
                     let errKind = classifyChatError(effectiveStatus, res.data ?? res.rawText);
                     if (errKind === 'session_revoked' || errKind === 'auth_unconfirmed') return stopSessionRetry(errKind);
-                    if (errKind === 'risk_blocked') return sendChatPause(pod.chatPauseMs());
+                    if (errKind === 'risk_blocked') return sendChatPause(pod.chatPauseMs(), true);
                     if (errKind === 'content_blocked') {
                         degradedAttempted = true;
                         prepared = await buildPrepared(true);
@@ -3534,7 +3572,7 @@ export function registerProxyGatewayRoutes(app, deps) {
                         const finalErrStatus = resolvePathCStatus(res) || 502;
                         errKind = classifyChatError(finalErrStatus, res.data ?? res.rawText);
                         if (errKind === 'session_revoked' || errKind === 'auth_unconfirmed') return stopSessionRetry(errKind);
-                        if (errKind === 'risk_blocked') return sendChatPause(pod.chatPauseMs());
+                        if (errKind === 'risk_blocked') return sendChatPause(pod.chatPauseMs(), true);
                         const errSnippet = res.rawText.slice(0, 300);
                         attemptsTrace.push({
                             attempt: attempt + 1,
@@ -3592,7 +3630,7 @@ export function registerProxyGatewayRoutes(app, deps) {
                                 ? buildRedactedDebugRes(finalErrStatus, res.data ?? res.rawText)
                                 : null,
                         };
-                        if (isFatal4xxError(finalErrStatus, errKind) &&
+                        if (isFatal4xxError(finalErrStatus, errKind, errSnippet) &&
                             !(attempt + 1 < maxAttempts && hasRouteFailoverCandidate(lease, finalErrStatus, errKind))) {
                             safeRecordRequest(pendingFailureRecord, apiKey);
                             pendingFailureRecord = null;
@@ -4067,7 +4105,7 @@ export function registerProxyGatewayRoutes(app, deps) {
                                     ? 'token_expired'
                                     : 'upstream_error';
                 if (catchErrKind === 'session_revoked' || catchErrKind === 'auth_unconfirmed') return stopSessionRetry(catchErrKind);
-                if (catchErrKind === 'risk_blocked') return sendChatPause(pod.chatPauseMs());
+                if (catchErrKind === 'risk_blocked') return sendChatPause(pod.chatPauseMs(), true);
                 const statusCode = (!isIdleStall && catchErrKind === 'content_blocked' && rawStatusCode >= 500) ? 400 : rawStatusCode;
                 const catchKeyProxyFailed = Boolean(currentPrepared?.selectedKeyHasOwnProxy && (err?.name === 'EgressProxyUnreachableError' || err?.name === 'EgressProxyMissingError'));
                 const willMarkCustomKeyPool = lease.channelId === 'custom-api' &&
@@ -4145,7 +4183,7 @@ export function registerProxyGatewayRoutes(app, deps) {
                 }
                 // Fast-fail deterministic in-stream client errors only when no other failover candidate exists
                 if (err instanceof UpstreamStreamError &&
-                    isFatal4xxError(err.statusCode, catchErrKind) &&
+                    isFatal4xxError(err.statusCode, catchErrKind, msg) &&
                     !(attempt + 1 < maxAttempts && hasRouteFailoverCandidate(lease, err.statusCode, catchErrKind))) {
                     safeRecordRequest(pendingFailureRecord, apiKey);
                     pendingFailureRecord = null;
@@ -4424,6 +4462,10 @@ export function registerProxyGatewayRoutes(app, deps) {
                             rateLimited: isQuota || isAuth,
                             transientConcurrency: isConcStream,
                             accountWide: isAuth,
+                            authFailure: isAuth,
+                            statusCode: streamStatusCode,
+                            errKind: effKind,
+                            isProxyErr: false,
                             cooldownMs,
                             breakSticky: true,
                             reason: streamErr.slice(0, 120),

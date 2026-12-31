@@ -426,6 +426,9 @@ export class ChannelScheduler {
     logRetentionJob = null;
     proxyProbeJob = null;
     versionSyncJob = null;
+    quarantineProbeJob = null;
+    bootQuarantineTimer = null;
+    quarantineManager = null;
     proxyProber = null;
     agentFactory = null;
     dbPath = null;
@@ -451,6 +454,9 @@ export class ChannelScheduler {
     }
     setDbPath(dbPath) {
         this.dbPath = typeof dbPath === 'string' ? dbPath : null;
+    }
+    setQuarantineManager(qm) {
+        this.quarantineManager = qm || null;
     }
     startAll() {
         this.stopped = false;
@@ -491,6 +497,31 @@ export class ChannelScheduler {
         this.startLogRetentionCleanup();
         this.startProxyHealthMonitor();
         this.startClientVersionSync();
+        this.startQuarantineProbeMonitor();
+    }
+    /** Periodic quiet unban/recovery probe for quarantined 401 & risk-blocked accounts (every 6h, respects per-account 7d interval) */
+    startQuarantineProbeMonitor() {
+        if (this.quarantineProbeJob) {
+            this.quarantineProbeJob.stop();
+            this.quarantineProbeJob = null;
+        }
+        clearTimeout(this.bootQuarantineTimer);
+        this.bootQuarantineTimer = null;
+        if (!this.quarantineManager) return;
+        this.quarantineProbeJob = cron.schedule('17 */6 * * *', () => {
+            if (!this.stopped && this.quarantineManager) {
+                void this.quarantineManager.runDueProbes({ dueOnly: true }).catch(() => console.error('[scheduler] quarantine probe sweep failed'));
+            }
+        }, { timezone: 'Asia/Shanghai' });
+        if (!isTestEnv()) {
+            this.bootQuarantineTimer = setTimeout(() => {
+                this.bootQuarantineTimer = null;
+                if (!this.stopped && this.quarantineManager) {
+                    void this.quarantineManager.runDueProbes({ dueOnly: true }).catch(() => console.error('[scheduler] boot quarantine probe failed'));
+                }
+            }, 5 * 60_000);
+            this.bootQuarantineTimer.unref?.();
+        }
     }
     /** Intra-day fault-tolerance catch-up sweep (12:30, 16:30, 20:30, 22:30 Asia/Shanghai) */
     startDailyCatchupMonitor() {
@@ -609,6 +640,12 @@ export class ChannelScheduler {
         }
     }
     startClientVersionSync() {
+        clearTimeout(this.bootQuarantineTimer);
+        this.bootQuarantineTimer = null;
+        if (this.quarantineProbeJob) {
+            this.quarantineProbeJob.stop();
+            this.quarantineProbeJob = null;
+        }
         if (this.versionSyncJob) {
             this.versionSyncJob.stop();
             this.versionSyncJob = null;
@@ -794,13 +831,22 @@ export class ChannelScheduler {
             delete map[acc.id];
             this._writeRevocationStrikes(map);
             this.proactiveRefreshBackoffUntil.delete(acc.id);
-            const reasonSuffix = errMsg ? `（${String(errMsg).slice(0, 120)}）` : '';
-            this.accountRepo.update(channelId, acc.id, {
-                enabled: false,
-                cooldownUntil: null,
-                lastError: `刷新令牌已吊销/失效，已自动停用隔离（凭据已保留，重新登录后自动恢复）${reasonSuffix}`,
-            });
-            try { this.agentFactory?.evictAccount?.(channelId, acc.id); } catch {}
+            if (this.quarantineManager) {
+                this.quarantineManager.quarantineAccount(channelId, acc, {
+                    category: 'auth_401',
+                    reason: errMsg || (kind === 'revoked' ? '刷新令牌已吊销/失效' : '自动续期返回空令牌'),
+                    source: 'proactive_refresh',
+                });
+            }
+            else {
+                const reasonSuffix = errMsg ? `（${String(errMsg).slice(0, 120)}）` : '';
+                this.accountRepo.update(channelId, acc.id, {
+                    enabled: false,
+                    cooldownUntil: null,
+                    lastError: `刷新令牌已吊销/失效，已自动停用隔离（凭据已保留，重新登录后自动恢复）${reasonSuffix}`,
+                });
+                try { this.agentFactory?.evictAccount?.(acc.id); } catch {}
+            }
             return { quarantined: true, count, threshold };
         }
         map[acc.id] = { count, kind, credHash, updatedAt: now };
@@ -856,14 +902,16 @@ export class ChannelScheduler {
                             failed++;
                             const strike = this._recordPermanentRefreshStrike(channelId, latestAcc, 'empty_token', '自动续期返回空令牌');
                             if (strike.quarantined) {
-                                void this.notifier?.notify({
-                                    event: 'token_refresh_failed',
-                                    level: 'info',
-                                    targetId: acc.id,
-                                    title: `[${channelId}] 已自动停用失效账号`,
-                                    message: `账号 ${latestAcc.name} (${acc.id}) 连续 ${strike.count} 次自动续期返回空令牌且近 24h 无成功对话，已自动停用隔离并保留凭据。`,
-                                    details: { channelId, accountId: acc.id, accountName: latestAcc.name, quarantined: true },
-                                });
+                                if (!this.quarantineManager) {
+                                    void this.notifier?.notify({
+                                        event: 'token_refresh_failed',
+                                        level: 'info',
+                                        targetId: acc.id,
+                                        title: `[${channelId}] 已自动停用失效账号`,
+                                        message: `账号 ${latestAcc.name} (${acc.id}) 连续 ${strike.count} 次自动续期返回空令牌且近 24h 无成功对话，已自动停用隔离并保留凭据。`,
+                                        details: { channelId, accountId: acc.id, accountName: latestAcc.name, quarantined: true },
+                                    });
+                                }
                             }
                             else {
                                 this.proactiveRefreshBackoffUntil.set(acc.id, Date.now() + 2 * 3600_000);
@@ -888,14 +936,16 @@ export class ChannelScheduler {
                         if (isPermanentRevoked) {
                             const strike = this._recordPermanentRefreshStrike(channelId, latestAcc, 'revoked', errMsg);
                             if (strike.quarantined) {
-                                void this.notifier?.notify({
-                                    event: 'token_refresh_failed',
-                                    level: 'info',
-                                    targetId: acc.id,
-                                    title: `[${channelId}] 已自动停用失效账号`,
-                                    message: `账号 ${latestAcc.name} (${acc.id}) 刷新令牌已吊销/失效且近 24h 无成功对话，已自动停用隔离并保留凭据。`,
-                                    details: { channelId, accountId: acc.id, accountName: latestAcc.name, quarantined: true },
-                                });
+                                if (!this.quarantineManager) {
+                                    void this.notifier?.notify({
+                                        event: 'token_refresh_failed',
+                                        level: 'info',
+                                        targetId: acc.id,
+                                        title: `[${channelId}] 已自动停用失效账号`,
+                                        message: `账号 ${latestAcc.name} (${acc.id}) 刷新令牌已吊销/失效且近 24h 无成功对话，已自动停用隔离并保留凭据。`,
+                                        details: { channelId, accountId: acc.id, accountName: latestAcc.name, quarantined: true },
+                                    });
+                                }
                                 continue;
                             }
                         }
@@ -943,9 +993,11 @@ export class ChannelScheduler {
             const [next] = computeNextCronRunsMs(expr, 1, now);
             if (next) nextAt = Math.min(nextAt, next);
         }
+        const quarantineProbing = Boolean(this.quarantineManager?._running);
         return { running, preparing, retries: retries.length, scheduled: this.jobs.size, refreshing: this.proactiveRefreshRunning,
+            quarantineProbing,
             nextAt: Number.isFinite(nextAt) ? nextAt : null,
-            busy: Boolean(running || preparing || this.proactiveRefreshRunning || nextAt <= now + 180000) };
+            busy: Boolean(running || preparing || this.proactiveRefreshRunning || quarantineProbing || nextAt <= now + 180000) };
     }
     scheduleSpecs = new Map();
     async recoverMissed(since, boot) {
@@ -1818,6 +1870,12 @@ export class ChannelScheduler {
         if (this.proxyProbeJob) {
             this.proxyProbeJob.stop();
             this.proxyProbeJob = null;
+        }
+        clearTimeout(this.bootQuarantineTimer);
+        this.bootQuarantineTimer = null;
+        if (this.quarantineProbeJob) {
+            this.quarantineProbeJob.stop();
+            this.quarantineProbeJob = null;
         }
         if (this.versionSyncJob) {
             this.versionSyncJob.stop();

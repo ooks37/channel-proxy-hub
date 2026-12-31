@@ -1729,8 +1729,16 @@ export class GlobalSmartRouter {
                         transientConcurrency: Boolean(outcome.transientConcurrency),
                         retryAfterMs: outcome.retryAfterMs,
                     });
-                    // Auto-isolate dead accounts after >= 3 consecutive 401/403 auth failures (12h cooldown + deduplicated alert)
-                    if (outcome.authFailure && cdRec && cdRec.consecutiveFailures >= 3) {
+                    const qRes = this.deps.onAccountQuarantineCandidate?.({
+                        channelId: lease.channelId,
+                        account: lease.account,
+                        statusCode: Number(outcome.statusCode || 0),
+                        errKind: outcome.errKind || (outcome.authFailure ? 'token_expired' : ''),
+                        message: outcome.reason || '',
+                        isProxyErr: Boolean(outcome.isProxyErr),
+                    });
+                    // Legacy fallback when no quarantine manager is wired: auto-isolate dead accounts for 12h after >= 3 consecutive 401/403 failures
+                    if (!qRes?.quarantined && !this.deps.onAccountQuarantineCandidate && outcome.authFailure && cdRec && cdRec.consecutiveFailures >= 3) {
                         const isoReason = `[自动隔离·连续${cdRec.consecutiveFailures}次鉴权失效] ${String(outcome.reason || '401/403').slice(0, 90)}`;
                         this.deps.cooldownRepo.recordFailure(lease.account.id, '*', {
                             is429: false,
@@ -1767,6 +1775,7 @@ export class GlobalSmartRouter {
                 });
                 this.recordAdaptiveConcurrencySuccess(lease.account, nowRel);
                 this.deps.cooldownRepo?.recordSuccess(lease.account.id, canonModel, lease.acquiredAt);
+                this.deps.onAccountLiveSuccess?.(lease.account.id);
             }
         }
         // Post-release server-side lock spacing for strict single-flight channels (ZCode 3008 guard):

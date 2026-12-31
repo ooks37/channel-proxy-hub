@@ -107,6 +107,7 @@ export function registerAdminGlobalResourceRoutes(app, deps) {
                             proxyId: null,
                             lastError: '绑定的代理节点已被删除，已自动停用并保持 Fail-Closed 防止直连泄漏',
                         });
+                        deps.quarantineManager?.clearAccountQuarantine?.(acc.id, 'missing_proxy');
                         disabledAccountCount++;
                     }
                 }
@@ -2297,5 +2298,40 @@ export function registerAdminGlobalResourceRoutes(app, deps) {
         catch (err) {
             return reply.code(400).send({ error: err?.message || '删除云端备份失败' });
         }
+    });
+    // ── Account Risk-Control & 401 Circuit-Breaker Quarantine + Weekly Unban Probe ──
+    app.get('/api/global/quarantine', async () => {
+        if (!deps.quarantineManager) {
+            return {
+                config: { enabled: true, probeIntervalDays: 7, authFailureThreshold: 3, riskFailureThreshold: 1, transientRetryHours: 6 },
+                running: false,
+                summary: { total: 0, dueNow: 0, riskBlocked: 0, auth401: 0, recoveredCount: 0 },
+                items: [],
+                recentRecoveries: [],
+            };
+        }
+        return deps.quarantineManager.getStatus();
+    });
+    app.put('/api/global/quarantine/config', async (req, reply) => {
+        if (!deps.quarantineManager) {
+            return reply.code(503).send({ error: '隔断试探管理器未就绪' });
+        }
+        const body = req.body && typeof req.body === 'object' ? req.body : {};
+        const config = deps.quarantineManager.updateConfig(body);
+        return { ok: true, config, status: deps.quarantineManager.getStatus() };
+    });
+    app.post('/api/global/quarantine/probe', async (req, reply) => {
+        if (!deps.quarantineManager) {
+            return reply.code(503).send({ error: '隔断试探管理器未就绪' });
+        }
+        const body = req.body && typeof req.body === 'object' ? req.body : {};
+        if (body.channelId && body.accountId) {
+            const res = await deps.quarantineManager.probeAccount(String(body.channelId), String(body.accountId), { force: true });
+            return { ok: res.ok, single: true, result: res, status: deps.quarantineManager.getStatus() };
+        }
+        const dueOnly = body.forceAll ? false : (body.dueOnly !== false);
+        const maxBatch = Number.isFinite(Number(body.maxBatch)) ? Math.min(50, Math.max(1, Math.round(Number(body.maxBatch)))) : 20;
+        const sweep = await deps.quarantineManager.runDueProbes({ dueOnly, maxBatch });
+        return { ok: !sweep.skipped, ...sweep, status: deps.quarantineManager.getStatus() };
     });
 }

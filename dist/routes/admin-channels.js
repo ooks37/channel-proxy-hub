@@ -668,6 +668,7 @@ export function registerAdminChannelRoutes(app, deps) {
             inFlight: deps.router.getInFlightCount(acc.id),
             effectiveMaxConcurrency: deps.router.getEffectiveMaxConcurrency?.(acc, now) ?? acc.maxConcurrency,
             health: deps.router.getAccountHealth?.(acc.id, now) ?? null,
+            quarantine: deps.quarantineManager?.getEntry?.(acc.id) ?? null,
             modelCooldowns: deps.cooldownRepo?.listActiveForAccount(acc.id, now) ?? [],
             modelLimitStatuses: deps.accountLimiter?.listModelLimits?.(acc, now) ?? [],
             limitStatus: deps.accountLimiter?.evaluate(acc, false, now) ?? {
@@ -719,6 +720,20 @@ export function registerAdminChannelRoutes(app, deps) {
             clearCustomApiKeyCooldowns(accountId);
         }
         return { ok: true, accountId, clearedModelCooldowns: cleared };
+    });
+    app.post('/api/channels/:channelId/accounts/:accountId/probe-recovery', async (req, reply) => {
+        const channelId = assertChannelId(req, reply);
+        if (!channelId)
+            return;
+        const accountId = String(req.params.accountId);
+        if (!deps.quarantineManager) {
+            return reply.code(503).send({ error: '风控/401 隔断试探管理器未就绪' });
+        }
+        const res = await deps.quarantineManager.probeAccount(channelId, accountId, { force: true });
+        if (res.outcome === 'not_found') {
+            return reply.code(404).send({ error: res.message || '账号不存在' });
+        }
+        return res;
     });
     // ── Custom API Power-User Endpoints (Batch Import / Concurrent Probe / Pool Runtime) ──
     app.get('/api/channels/custom-api/runtime', async () => {
@@ -3443,6 +3458,7 @@ export function registerAdminChannelRoutes(app, deps) {
         });
         if (credsChanged) {
             deps.cooldownRepo?.clearAccountCooldowns(accountId);
+            deps.quarantineManager?.clearAccountQuarantine?.(accountId, 'credentials_updated');
             if (channelId === 'custom-api') {
                 clearCustomApiKeyCooldowns(accountId);
                 materializeCustomApiSeedModels(updated);
@@ -3451,6 +3467,9 @@ export function registerAdminChannelRoutes(app, deps) {
                 triggerBestEffortChannelModelSync(channelId, updated.id);
             }
             triggerBestEffortQuotaProbe(channelId, updated.id);
+        }
+        if (body.enabled === true) {
+            deps.quarantineManager?.clearAccountQuarantine?.(accountId, 'manual_enable');
         }
         if (body.proxyMode !== undefined || body.proxyId !== undefined) {
             deps.transport.agentFactory.evictAccount(accountId);
@@ -3481,6 +3500,7 @@ export function registerAdminChannelRoutes(app, deps) {
             if (!res?.account) {
                 return reply.code(400).send({ error: '刷新令牌失败（可能缺少 refreshToken 或上游已吊销该会话）' });
             }
+            deps.quarantineManager?.clearAccountQuarantine?.(accountId, 'manual_refresh');
             return { ok: true, account: deps.accountRepo.toPublicAccount(res.account) };
         }
         catch (err) {
@@ -3535,6 +3555,7 @@ export function registerAdminChannelRoutes(app, deps) {
         if (channelId === 'custom-api')
             clearCustomApiKeyCooldowns(accountId, true);
         deps.accountLimiter?.invalidateUsage(accountId);
+        deps.quarantineManager?.clearAccountQuarantine?.(accountId, 'deleted');
         const deleted = deps.accountRepo.delete(channelId, accountId);
         return { deleted };
     });
@@ -4053,6 +4074,7 @@ export function registerAdminChannelRoutes(app, deps) {
     };
     const triggerBestEffortCustomApiModelSync = (accountId) => triggerBestEffortChannelModelSync('custom-api', accountId);
     deps.loginManager.onAccountCreated = (cid, aid) => {
+        deps.quarantineManager?.clearAccountQuarantine?.(aid, 'account_created');
         deps.scheduler.triggerOneTimeActivitiesForAccount?.(cid, aid);
         if (AUTO_SYNC_MODEL_CHANNELS.has(cid)) {
             triggerBestEffortChannelModelSync(cid, aid);

@@ -17235,3 +17235,104 @@ test("116. Codex Native GPT Image 2 Bridge & /v1/models Auto-Exposure of Usable 
     const mediaJs = fsMod.readFileSync(new URL("../dist/web/assets/cph-media-studio.js", import.meta.url), "utf8");
     assert.ok(mediaJs.includes("'codex'") && mediaJs.includes("GPT Image 2"), "cph-media-studio.js missing Codex GPT Image 2 readiness entry");
 });
+
+test("117. Account Risk-Control & 401 Circuit-Breaker Quarantine + Weekly Unban Probe (v1.32.0)", async () => {
+    const fsMod = await import("node:fs");
+    const { classifyQuarantineReason } = await import("../dist/core/scheduler/account-quarantine.js");
+
+    assert.equal(classifyQuarantineReason({ statusCode: 200, errKind: "quota_limited", message: "710022004 verify_decision" }), "risk_blocked");
+    assert.equal(classifyQuarantineReason({ statusCode: 403, errKind: "fatal", message: "account suspended" }), "risk_blocked");
+    assert.equal(classifyQuarantineReason({ statusCode: 401, errKind: "token_expired", message: "401 Unauthorized" }), "auth_401");
+    assert.equal(classifyQuarantineReason({ statusCode: 429, errKind: "quota_limited", message: "rate limit" }), null);
+    assert.equal(classifyQuarantineReason({ statusCode: 401, errKind: "token_expired", message: "401", isProxyErr: true }), null);
+
+    let unbanned = false;
+    const mockTransport = {
+        agentFactory: { evictAccount() {}, evictAll() {} },
+        async requestJson(acc) {
+            if (acc.name === "Smoke-Risk-Acc" && !unbanned) {
+                return {
+                    status: 403,
+                    headers: {},
+                    rawText: '{"error":{"message":"account has been suspended by risk control"}}',
+                    data: { error: { message: "account has been suspended by risk control" } },
+                };
+            }
+            return {
+                status: 200,
+                headers: {},
+                rawText: '{"id":"smoke-ok","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}',
+                data: { id: "smoke-ok", object: "chat.completion", choices: [{ index: 0, message: { role: "assistant", content: "ok" }, finish_reason: "stop" }] },
+            };
+        },
+    };
+
+    const app = await buildApp({ dbPath: ":memory:", disableScheduler: true, transportOverride: mockTransport });
+    try {
+        const a1 = (await app.inject({
+            method: "POST",
+            url: "/api/channels/custom-api/accounts",
+            payload: { name: "Smoke-Risk-Acc", priority: 1, credentials: { baseUrl: "https://api.example.com/v1", apiKey: "sk-smoke-risk", supportedModels: "gpt-4o" } },
+        })).json().account;
+        await app.inject({
+            method: "POST",
+            url: "/api/channels/custom-api/accounts",
+            payload: { name: "Smoke-Backup-Acc", priority: 10, credentials: { baseUrl: "https://api.example.com/v1", apiKey: "sk-smoke-ok", supportedModels: "gpt-4o" } },
+        });
+        await app.inject({ method: "PATCH", url: "/api/channels/custom-api/config", payload: { loadBalanceStrategy: "priority" } });
+
+        // Deleted-proxy Fail-Closed account must NEVER be adopted into quarantine
+        const pxRes = await app.inject({ method: "POST", url: "/api/proxies", payload: { url: "http://127.0.0.1:18999", label: "Smoke-Del-Px" } });
+        assert.equal(pxRes.statusCode, 200);
+        const pxId = pxRes.json().proxy.id;
+        const aPxRes = await app.inject({
+            method: "POST",
+            url: "/api/channels/custom-api/accounts",
+            payload: { name: "Smoke-FailClosed", proxyMode: "bound", proxyId: pxId, credentials: { baseUrl: "https://api.example.com/v1", apiKey: "sk-fc-1", supportedModels: "gpt-4o" } },
+        });
+        assert.equal(aPxRes.statusCode, 200);
+        const aPx = aPxRes.json().account;
+        await app.inject({ method: "DELETE", url: `/api/proxies/${pxId}` });
+
+        const chatRes = await app.inject({
+            method: "POST",
+            url: "/custom-api/v1/chat/completions",
+            payload: { model: "gpt-4o", stream: false, messages: [{ role: "user", content: "ping" }] },
+        });
+        assert.equal(chatRes.statusCode, 200);
+
+        const qBefore = (await app.inject({ method: "GET", url: "/api/global/quarantine" })).json();
+        assert.equal(qBefore.summary.total, 1);
+        assert.equal(qBefore.items[0].accountId, a1.id);
+        assert.equal(qBefore.items[0].category, "risk_blocked");
+        assert.ok(!qBefore.items.some((x) => x.accountId === aPx.id), "Fail-Closed missing-proxy account must never enter quarantine");
+        assert.equal(qBefore.config.probeIntervalDays, 7);
+
+        const cfgUp = (await app.inject({
+            method: "PUT",
+            url: "/api/global/quarantine/config",
+            payload: { probeIntervalDays: 7 },
+        })).json();
+        assert.equal(cfgUp.ok, true);
+
+        unbanned = true;
+        const probeRes = (await app.inject({
+            method: "POST",
+            url: `/api/channels/custom-api/accounts/${a1.id}/probe-recovery`,
+            payload: {},
+        })).json();
+        assert.equal(probeRes.ok, true);
+        assert.equal(probeRes.outcome, "recovered");
+
+        const qAfter = (await app.inject({ method: "GET", url: "/api/global/quarantine" })).json();
+        assert.equal(qAfter.summary.total, 0);
+        assert.equal(qAfter.summary.recoveredCount, 1);
+    } finally {
+        await app.close();
+    }
+
+    const mainBundle = fsMod.readFileSync(new URL("../dist/web/assets/index-BFEKiyvp.js", import.meta.url), "utf8");
+    const proViews = fsMod.readFileSync(new URL("../dist/web/assets/cph-pro-views.js", import.meta.url), "utf8");
+    assert.ok(mainBundle.includes("probe-recovery") && mainBundle.includes("试探解封"), "index-BFEKiyvp.js missing quarantine probe button");
+    assert.ok(proViews.includes("/api/global/quarantine") && proViews.includes("风控 / 401 隔断池"), "cph-pro-views.js missing global quarantine bar");
+});

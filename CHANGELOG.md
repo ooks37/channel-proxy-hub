@@ -7,6 +7,18 @@ All notable releases of **Channel Proxy Hub** follow [Semantic Versioning](https
 
 ---
 
+## [v1.32.0] — 2026-12-31
+
+### 风控 / 401 账号隔断机制与每周自动试探解封回池
+
+- **账号风控 / 401 熔断隔断与自动解封回池引擎（`src/core/scheduler/account-quarantine.js`）**：
+  - 实时识别上游风控/封禁信号（`risk_blocked`、豆包 `710022004`/`verify_decision`、403 账号封禁/停用/风控拦截等，**首次命中即刻熔断并自动故障转移至同池健康账号**）以及 401 鉴权/刷新令牌失效（`session_revoked` 即刻隔断、普通 401 连续 3 次或后台续期不可逆吊销即自动隔断），停用隔断的同时完整保留账号凭据与剩余积分，清除无效冷却并驱逐连接池，避免无意义的重复 401 告警刷屏。
+  - 启动时自动纳管存量因 401/风控停用的账号，同时严格排除代理被删触发 Fail-Closed 停用、声明式限额停用、人工停用与本地引擎不可达账号，确保零误探活、零直连泄漏。
+  - 内置非破坏性周期试探调度（默认每 **7 天**自动试探，支持 1–30 天可调；每 6 小时检查到期队列，启动 5 分钟后静默补扫一次已超期存量账号；遇临时代理/网络波动自动 6 小时后重试）：依次执行 `refreshCredentials` 续期、只读额度/会话探活，对风控隔断账号进一步执行极轻量推理验证（绝不轻信静态模型目录，且不写入请求/活动日志，确保协议监控 **0 误报**）；验证解封后自动重新启用账号、落盘新凭据与最新余额、清理缓存并重新投入活跃号池。
+- **管理端 API 与原生极简控制台入口（`admin-global-resources.js`、`admin-channels.js`、`index-BFEKiyvp.js`、`cph-pro-views.js`）**：
+  - 新增 `GET /api/global/quarantine`、`PUT /api/global/quarantine/config`、`POST /api/global/quarantine/probe` 与单号 `POST /api/channels/:channelId/accounts/:accountId/probe-recovery` 接口，`GET /api/channels/:channelId/accounts` 同步附带 `quarantine` 隔断元数据；人工重登、修改凭据、手动启用或删除账号时自动清除对应隔断记录。
+  - 渠道账号列表新增「隔断·试探 MM/DD」状态胶囊与单号「试探解封」按钮；全站积分/账号明细页新增紧凑「风控 / 401 隔断池」控制栏（支持隔断筛选、试探周期切换、试探到期 / 全部试探与自动解封回池计数）。
+
 ## [v1.31.0] — 2026-12-31
 
 ### Codex 原生 GPT Image 2 生图/改图支持 & `/v1/models` 自动暴露可用图片/视频模型

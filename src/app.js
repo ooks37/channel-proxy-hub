@@ -40,6 +40,7 @@ import { CLIENT_VERSION_DEFAULTS } from './core/disguise/version-sync.js';
 import { ProtocolSyncManager } from './core/disguise/protocol-sync-manager.js';
 import { GatewayResponseCache } from './core/cache/response-cache.js';
 import { ChannelScheduler } from './core/scheduler/channel-scheduler.js';
+import { AccountQuarantineManager } from './core/scheduler/account-quarantine.js';
 import { RemoteLoginManager } from './core/auth/remote-login-manager.js';
 import { initAdminAuthSalt, registerAdminAuthRoutes, verifyAdminRequest } from './core/auth/admin-auth.js';
 import { createChannelRegistry } from './channels/registry.js';
@@ -201,6 +202,7 @@ export async function buildApp(options = {}) {
     };
     const lookupModel = (cid, model) => modelRepo.findAnyByModelOrAlias(cid, model) ||
         (cid !== 'custom-api' ? modelRepo.findNormalizedMatch(cid, model, { includeDisabled: true }) : null);
+    let quarantineManager = null;
     const router = new GlobalSmartRouter({
         getGlobalSettings: () => globalSettingsRepo.get(),
         findRoute: (model) => routerRepo.findByModelOrAlias(model),
@@ -230,6 +232,8 @@ export async function buildApp(options = {}) {
         onCooldownAccount: (cid, accountId, cooldownUntil) => {
             accountRepo.update(cid, accountId, { cooldownUntil });
         },
+        onAccountQuarantineCandidate: (info) => quarantineManager?.recordLiveGatewayFailure(info.channelId, info.account, info),
+        onAccountLiveSuccess: (accountId) => quarantineManager?.recordLiveGatewaySuccess(accountId),
         cooldownRepo,
         accountLimiter,
         proxyRepo,
@@ -239,12 +243,27 @@ export async function buildApp(options = {}) {
         resolveCanonicalModel,
         getInFlightCount: (accId, modelScope, cid) => router.getInFlightCountForModel(accId, modelScope, cid),
     });
+    quarantineManager = new AccountQuarantineManager({
+        db,
+        registry,
+        accountRepo,
+        proxyRepo,
+        modelRepo,
+        cooldownRepo,
+        refreshMutex,
+        transport,
+        notifier,
+        responseCache,
+    });
+    quarantineManager.adoptExistingDisabledAccounts();
     const scheduler = new ChannelScheduler(registry, accountRepo, configRepo, proxyRepo, statsRepo, refreshMutex, globalSettingsRepo, cooldownRepo, notifier);
     scheduler.setAgentFactory?.(transport.agentFactory);
     scheduler.setDbPath?.(dbPath);
+    scheduler.setQuarantineManager?.(quarantineManager);
     const loginManager = new RemoteLoginManager(transport, accountRepo, proxyRepo);
     loginManager.onAccountRefreshed = (_cid, accountId) => {
         cooldownRepo.clearAuthCooldowns(accountId);
+        quarantineManager.clearAccountQuarantine(accountId, 'remote_login_refreshed');
     };
     const updateManager = new SystemUpdateManager({
         getAutomation: () => ({
@@ -727,6 +746,7 @@ export async function buildApp(options = {}) {
         disguiseWatchManager,
         protocolSyncManager,
         protocolWatchManager,
+        quarantineManager,
     });
     registerAdminChannelRoutes(app, {
         registry,
@@ -744,6 +764,7 @@ export async function buildApp(options = {}) {
         accountLimiter,
         refreshMutex,
         responseCache,
+        quarantineManager,
         isAllowedAdminOrigin,
     });
     registerAdminGlobalRouterRoutes(app, {
@@ -800,6 +821,7 @@ export async function buildApp(options = {}) {
         promptSanitizer,
         accountLimiter,
         responseCache,
+        quarantineManager,
         isAllowedAdminOrigin,
     });
     disguiseWatchManager.onNewVersions = registerUpdateHealth(app, { db, registry, accountRepo, modelRepo, routerRepo,
