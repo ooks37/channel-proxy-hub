@@ -11601,7 +11601,8 @@ test("119. v1.34.0: 17-Channel Core Slim-Down, Muse/Muse.ai Usability Fixes, Wor
     });
     assert.equal(canaryBad.status, "failed", "canary must fail when read-only previewActivities detects 404/400 endpoint drift");
 
-    // 6. Boot sanitizer prunes retired-channel targets from global_model_routes cleanly
+    // 6. Boot sanitizer prunes retired-channel targets from global_model_routes cleanly & ProtocolWatch ignores retired logs
+    const { ProtocolWatchManager } = await import("../dist/core/disguise/protocol-watch-manager.js");
     const tmpDir = fsMod.mkdtempSync(path.join(os.tmpdir(), "cph-boot-prune-"));
     const dbFile = path.join(tmpDir, "prune.db");
     try {
@@ -11612,6 +11613,16 @@ test("119. v1.34.0: 17-Channel Core Slim-Down, Muse/Muse.ai Usability Fixes, Wor
                 { channelId: "autoclaw-cn", upstreamModel: "old", priority: 1, enabled: true },
                 { channelId: "workbuddy-cn", upstreamModel: "deepseek-v4.1-flash", priority: 2, enabled: true },
             ]), nowMs, nowMs);
+        for (let i = 0; i < 6; i++) {
+            db.prepare(`INSERT INTO channel_activity_logs (channel_id, account_id, account_name, activity_id, activity_name, success, already_completed, message, created_at) VALUES ('autoclaw-intl', ?, 'OldAcc', 'checkin', '签到', 0, 0, '登录态已过期 (401)', ?)`)
+                .run(`old-acc-${i % 3}`, nowMs - i * 1000);
+        }
+        const pwFiltered = new ProtocolWatchManager({ db, activeChannelIds: CHANNEL_IDS });
+        await pwFiltered.runCheck({ trigger: "test-1" });
+        await pwFiltered.runCheck({ trigger: "test-2" });
+        const pwStatus = pwFiltered.getStatus();
+        assert.equal(pwStatus.layers.usable.summary.openIncidents, 0, "ProtocolWatch must ignore historical activity logs of retired channels");
+        assert.equal(pwStatus.layers.needsHuman.length, 0, "ProtocolWatch must have 0 needsHuman items for retired channels");
         db.close();
         const app = await buildApp({ dbPath: dbFile, disableScheduler: true });
         try {

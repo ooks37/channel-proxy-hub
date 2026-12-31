@@ -1,4 +1,4 @@
-import { AddRoute } from './cph-add-route.js?v=1.34.0';
+import { AddRoute } from './cph-add-route.js?v=1.34.1';
 /* ZYAPI Bespoke Pod Studio Views (ModelScope Studio) */
 /* Breaks out of the legacy ChannelPodView template with domain-native architectures */
 

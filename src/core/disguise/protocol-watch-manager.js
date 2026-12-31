@@ -86,6 +86,9 @@ export class ProtocolWatchManager {
     this.onAutoRollback = typeof deps.onAutoRollback === 'function' ? deps.onAutoRollback : null;
     this.onReverifyRelease = typeof deps.onReverifyRelease === 'function' ? deps.onReverifyRelease : null;
     this.withReleaseTransaction = deps.withReleaseTransaction || ((_key, fn) => fn());
+    this.activeChannelIds = Array.isArray(deps.activeChannelIds) && deps.activeChannelIds.length > 0
+      ? new Set(deps.activeChannelIds)
+      : null;
     this._revision = 0;
     this._timer = null;
     this._nextRunAt = null;
@@ -482,6 +485,7 @@ export class ProtocolWatchManager {
       const byChannel = {};
       for (const r of rows) {
         const ch = String(r.channel_id || 'unknown');
+        if (this.activeChannelIds && !this.activeChannelIds.has(ch)) continue;
         const c = byChannel[ch] || (byChannel[ch] = { total: 0, ok: 0, categories: {}, statusClasses: {}, sample: null });
         c.total++;
         const sc = Number(r.status_code || 0);
@@ -621,8 +625,10 @@ export class ProtocolWatchManager {
       const byAct = {};
       const recent24hCutoff = Date.now() - 24 * 3600_000;
       for (const r of actRows) {
+        const rowCh = String(r.channel_id || '');
+        if (this.activeChannelIds && !this.activeChannelIds.has(rowCh)) continue;
         const accIdStr = String(r.account_id || '');
-        const chStat = channelAccountStats.get(String(r.channel_id || ''));
+        const chStat = channelAccountStats.get(rowCh);
         // Ignore stale failure logs from accounts that have already been disabled (prevents ghost incidents)
         if (accIdStr && (disabledAccountIds.has(accIdStr) || (chStat && !knownAccounts.has(`${r.channel_id}:${accIdStr}`)))) continue;
         if (chStat && chStat.total > 0 && chStat.enabled === 0) continue;
@@ -779,6 +785,15 @@ export class ProtocolWatchManager {
                 note: !actState ? 'no-enabled-failures-in-window' : actState.failures === 0 ? 'non-fatal-cleared' : transientCleared ? 'transient-cleared' : 'category-superseded',
               });
             }
+          }
+        }
+      }
+      if (this.activeChannelIds) {
+        state.incidents = state.incidents.filter((inc) => !inc?.channelId || inc.channelId === '*' || this.activeChannelIds.has(inc.channelId));
+        if (state.observations && typeof state.observations === 'object') {
+          for (const okKey of Object.keys(state.observations)) {
+            const obsCh = okKey.startsWith('act:') ? okKey.slice(4).split(':')[0] : okKey;
+            if (obsCh && !this.activeChannelIds.has(obsCh)) delete state.observations[okKey];
           }
         }
       }

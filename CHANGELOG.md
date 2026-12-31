@@ -7,6 +7,15 @@ All notable releases of **Channel Proxy Hub** follow [Semantic Versioning](https
 
 ---
 
+## [v1.34.1] — 2027-01-01
+
+### 协议巡检退役渠道日志过滤与 ZCode 4.2.4 残留版本号提示清零
+
+- **`ProtocolWatchManager` 过滤已退役渠道历史日志 (`src/core/disguise/protocol-watch-manager.js`, `src/app.js`)**：接入 `activeChannelIds: CHANNEL_IDS`，巡检 `channel_request_logs` 与 `channel_activity_logs` 时忽略已下线渠道（如 `autoclaw-intl`）的 7 天存量日志并清理其残余观测/告警，杜绝精简后退役渠道复发告警。
+- **清理 ZCode 表单标签残留旧版本号 (`src/channels/zcode-cn/index.js`, `src/channels/zcode-intl/index.js`)**：将活动参数提示中的 `如 4.2.1` 更新为 `如 4.2.4`，使线上伪装自检保持 `pass: 35 / fail: 0 / warn: 0`。
+
+---
+
 ## [v1.34.0] — 2027-01-01
 
 ### 架构精简（41 → 17 核心专区）、Muse / Muse.ai 端到端修复、Token 主动滚动续期与 WorkBuddy / 小浣熊 / ZCode 自动更新加固

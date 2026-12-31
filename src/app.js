@@ -423,6 +423,7 @@ export async function buildApp(options = {}) {
     const protocolWatchManager = new ProtocolWatchManager({
         db,
         notifier,
+        activeChannelIds: CHANNEL_IDS,
         getSettings: () => globalSettingsRepo.get(),
         getOverridesSnapshot: () => protocolSyncManager.getClientOverridesSnapshot(),
         onRollbackVersion: (key, version) => protocolSyncManager.upsertClientProtocol(
