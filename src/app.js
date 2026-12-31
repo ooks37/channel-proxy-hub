@@ -150,7 +150,7 @@ export async function buildApp(options = {}) {
         }
     }
     // One-time idempotent backfill: populate newly added built-in image/video models on existing databases without overwriting user customizations
-    if (!hasMetaSentinel('media_models_backfill_v1290')) {
+    if (!hasMetaSentinel('media_models_backfill_v1310')) {
         for (const cid of CHANNEL_IDS) {
             const pod = registry[cid];
             const existing = new Set(modelRepo.listByChannel(cid).map((m) => String(m.modelId || '').toLowerCase()));
@@ -170,6 +170,7 @@ export async function buildApp(options = {}) {
             }
         }
         setMetaSentinel('media_models_backfill_v1290');
+        setMetaSentinel('media_models_backfill_v1310');
     }
     // Seed a starter DeepSeek V4.1 Flash cross-channel route once on initial install
     if (!hasMetaSentinel('initial_global_route_seeded')) {

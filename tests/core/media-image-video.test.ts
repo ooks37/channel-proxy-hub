@@ -23,6 +23,7 @@ import { createDoubaoChannel, DOUBAO_DEFAULT_MODELS } from '../../src/channels/d
 import { createJimengChannel, JIMENG_DEFAULT_MODELS, parseJimengSessionInput } from '../../src/channels/jimeng/index.js';
 import { createMuseChannel, MUSE_DEFAULT_MODELS } from '../../src/channels/muse/index.js';
 import { createMuseAiChannel, MUSE_AI_DEFAULT_MODELS, parseMuseAiAuthInput } from '../../src/channels/muse-ai/index.js';
+import { createCodexChannel, CODEX_DEFAULT_MODELS, CODEX_IMAGE_MODEL } from '../../src/channels/codex/index.js';
 import {
   NoiseSymmetricState,
   decodeProtoFields,
@@ -1020,6 +1021,114 @@ describe('Image & Video Generation Complete Stack (v1.28.0)', () => {
       for (const s of wsSockets) { try { s.destroy(); } catch {} }
       await app.close();
       await closeServer(museServer);
+    }
+  });
+
+  it('supports Codex GPT Image 2 (/v1/images/generations & multipart /edits via Responses image_generation) and exposes usable media models on /v1/models alongside global routes (v1.31.0)', async () => {
+    process.env.ALLOW_LOCAL_UPSTREAM = '1';
+    expect(CODEX_DEFAULT_MODELS.some((m) => m.modelId === 'gpt-image-2-codex' && m.capabilities.imageGeneration && m.capabilities.imageEditing)).toBe(true);
+    expect(CODEX_IMAGE_MODEL.aliases).toContain('gpt-image-2');
+
+    const capturedBodies: any[] = [];
+    const codexSrv = await startMockServer((req, res) => {
+      const chunks: Buffer[] = [];
+      req.on('data', (c) => chunks.push(c));
+      req.on('end', () => {
+        const raw = Buffer.concat(chunks).toString('utf8');
+        if ((req.url || '').startsWith('/models')) {
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ models: [{ slug: 'gpt-6.3-astra', display_name: 'GPT-6.3 Astra', visibility: 'list', supported_in_api: true }] }));
+          return;
+        }
+        if ((req.url || '').endsWith('/responses')) {
+          const parsed = JSON.parse(raw || '{}');
+          capturedBodies.push(parsed);
+          res.writeHead(200, { 'content-type': 'text/event-stream' });
+          res.write(`event: response.output_item.added\ndata: ${JSON.stringify({ type: 'response.output_item.added', output_index: 0, item: { type: 'image_generation_call', id: 'ig_codex_1', status: 'in_progress' } })}\n\n`);
+          res.write(`event: response.image_generation_call.completed\ndata: ${JSON.stringify({ type: 'response.image_generation_call.completed', output_index: 0, item_id: 'ig_codex_1' })}\n\n`);
+          res.write(`event: response.output_item.done\ndata: ${JSON.stringify({ type: 'response.output_item.done', output_index: 0, item: { type: 'image_generation_call', id: 'ig_codex_1', status: 'completed', output_format: 'png', revised_prompt: 'A crisp red circle on white', result: TINY_PNG_B64 } })}\n\n`);
+          res.write(`event: response.completed\ndata: ${JSON.stringify({ type: 'response.completed', response: { id: 'resp_cx1', status: 'completed', usage: { input_tokens: 40, output_tokens: 515, total_tokens: 555 } } })}\n\n`);
+          res.end();
+          return;
+        }
+        res.writeHead(404);
+        res.end('{}');
+      });
+    });
+
+    const app = await buildApp({ dbPath: ':memory:', disableScheduler: true });
+    try {
+      // Seed a Codex account pointing at our mock Codex Responses endpoint
+      const addCodex = await app.inject({
+        method: 'POST',
+        url: '/api/channels/codex/accounts',
+        payload: {
+          name: 'Codex-Img-Test',
+          credentials: {
+            accessToken: 'eyJhbGciOiJub25lIn0.eyJleHAiOjE5OTk5OTk5OTl9.',
+            endpoint: codexSrv.baseUrl,
+            planType: 'pro',
+          },
+        },
+      });
+      expect(addCodex.statusCode).toBe(200);
+      const codexAcc = addCodex.json().account;
+
+      // Also add a global chat route so allRoutes.length > 0 — /v1/models must STILL expose usable Codex image model!
+      const routeRes = await app.inject({
+        method: 'POST',
+        url: '/api/global-router/routes',
+        payload: {
+          unifiedModel: 'my-chat-route',
+          displayName: 'My Chat Route',
+          enabled: true,
+          targets: [{ channelId: 'codex', upstreamModel: 'gpt-6.1-sol', priority: 1, enabled: true }],
+        },
+      });
+      expect(routeRes.statusCode).toBe(200);
+
+      // 1. Standard GET /v1/models (WITHOUT ?includeChannels=1) surfaces both global route AND usable dedicated media models
+      const listRes = await app.inject({ method: 'GET', url: '/v1/models' });
+      expect(listRes.statusCode).toBe(200);
+      const ids = listRes.json().data.map((m: any) => m.id);
+      expect(ids).toContain('my-chat-route');
+      expect(ids).toContain('gpt-image-2-codex');
+      expect(ids).not.toContain('jimeng-4.0'); // 0 accounts on jimeng -> stays hidden
+      expect(ids).not.toContain('gpt-6-luna'); // chat channel models stay hidden unless ?includeChannels=1
+      const cxModelMeta = listRes.json().data.find((m: any) => m.id === 'gpt-image-2-codex');
+      expect(cxModelMeta?.supports_image_generation).toBe(true);
+      expect(cxModelMeta?.supports_image_editing).toBe(true);
+
+      // 2. syncModels preserves gpt-image-2-codex even when upstream /models only returns chat slugs
+      const syncRes = await app.inject({ method: 'POST', url: '/api/channels/codex/models/sync', payload: { accountId: codexAcc.id } });
+      expect(syncRes.statusCode).toBe(200);
+      const chModels = await app.inject({ method: 'GET', url: '/codex/v1/models' });
+      expect(chModels.json().data.some((m: any) => m.id === 'gpt-image-2-codex' && m.supports_image_generation)).toBe(true);
+
+      // 3. POST /v1/images/generations with model: 'gpt-image-2-codex' (and alias 'gpt-image-2') -> real PNG b64_json
+      const genRes = await app.inject({
+        method: 'POST',
+        url: '/v1/images/generations',
+        payload: { model: 'gpt-image-2-codex', prompt: 'Draw a red circle', size: '1792x1024', quality: 'hd' },
+      });
+      expect(genRes.statusCode).toBe(200);
+      expect(genRes.json().data[0].b64_json).toBe(TINY_PNG_B64);
+      expect(genRes.json().data[0].revised_prompt).toBe('A crisp red circle on white');
+      expect(capturedBodies[0].tools[0]).toMatchObject({ type: 'image_generation', size: '1536x1024', quality: 'high', output_format: 'png' });
+
+      // 4. POST /v1/images/edits (JSON base64 reference) -> includes input_image in Codex Responses input
+      const editRes = await app.inject({
+        method: 'POST',
+        url: '/v1/images/edits',
+        payload: { model: 'gpt-image-2', prompt: 'Turn circle blue', image: `data:image/png;base64,${TINY_PNG_B64}` },
+      });
+      expect(editRes.statusCode).toBe(200);
+      expect(editRes.json().data[0].b64_json).toBe(TINY_PNG_B64);
+      const userMsg = capturedBodies[1].input.find((x: any) => x.role === 'user');
+      expect(userMsg.content.some((p: any) => p.type === 'input_image')).toBe(true);
+    } finally {
+      await app.close();
+      await closeServer(codexSrv.server);
     }
   });
 });

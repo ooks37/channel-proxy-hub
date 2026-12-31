@@ -5,6 +5,7 @@
 import { parseUpstreamQuotaCooldownMs } from '../../core/router/quota-cooldown.js';
 import { isContextLengthError } from '../../core/router/context-window.js';
 import { sanitizeNativeResponsesBody } from '../../core/protocol/canonical.js';
+import { parseBase64DataUrl } from '../../core/protocol/multipart.js';
 import {
     CODEX_DEFAULT_ENDPOINT,
     CODEX_OAUTH_CLIENT_ID,
@@ -33,32 +34,78 @@ export {
     resolveCodexEndpoint,
 };
 
-export const CODEX_DEFAULT_MODELS = [
-    ['gpt-5.5', 'GPT-5.5 (ChatGPT)', true],
-    ['gpt-5.6-luna', 'GPT-5.6 Luna', true],
-    ['gpt-5.6-sol', 'GPT-5.6 Sol', true],
-    ['gpt-5.6-terra', 'GPT-5.6 Terra', true],
-    ['gpt-6-astra', 'GPT-6 Astra', true],
-    ['gpt-6-luna', 'GPT-6 Luna', true],
-    ['gpt-6-sol', 'GPT-6 Sol', true],
-    ['gpt-6.1-sol', 'GPT-6.1 Sol', true],
-    ['gpt-6.1-terra', 'GPT-6.1 Terra', true],
-].map(([id, displayName, reasoning]) => ({
-    modelId: id,
-    upstreamId: id,
-    displayName,
-    aliases: [`codex/${id}`, `chatgpt/${id}`],
+export const CODEX_IMAGE_HOST_MODEL = 'gpt-6.2-astra';
+
+export const CODEX_IMAGE_MODEL = {
+    modelId: 'gpt-image-2-codex',
+    upstreamId: CODEX_IMAGE_HOST_MODEL,
+    displayName: 'GPT Image 2 · Codex 原生生图 / 改图',
+    aliases: ['codex/gpt-image-2', 'codex/image', 'codex-image', 'gpt-image-2', 'gpt-image-1', 'gpt-image-1.5', 'chatgpt/image'],
     capabilities: {
-        chat: true,
+        chat: false,
+        image: true,
+        imageGeneration: true,
+        imageEditing: true,
         vision: true,
-        tools: true,
-        reasoning,
-        protocols: ['chat', 'responses', 'messages'],
-        maxInputTokens: 272000,
-        maxOutputTokens: 128000,
-        reasoningEfforts: ['low', 'medium', 'high', 'xhigh'],
+        tools: false,
+        reasoning: false,
+        protocols: ['images'],
+        description: '通过 ChatGPT Codex /backend-api/codex/responses 内置 image_generation 工具（gpt-image-2-codex）生成与编辑图片',
     },
-}));
+};
+
+export const CODEX_DEFAULT_MODELS = [
+    ...[
+        ['gpt-5.5', 'GPT-5.5 (ChatGPT)', true],
+        ['gpt-5.6-luna', 'GPT-5.6 Luna', true],
+        ['gpt-5.6-sol', 'GPT-5.6 Sol', true],
+        ['gpt-5.6-terra', 'GPT-5.6 Terra', true],
+        ['gpt-6-astra', 'GPT-6 Astra', true],
+        ['gpt-6-luna', 'GPT-6 Luna', true],
+        ['gpt-6-sol', 'GPT-6 Sol', true],
+        ['gpt-6.1-sol', 'GPT-6.1 Sol', true],
+        ['gpt-6.1-terra', 'GPT-6.1 Terra', true],
+    ].map(([id, displayName, reasoning]) => ({
+        modelId: id,
+        upstreamId: id,
+        displayName,
+        aliases: [`codex/${id}`, `chatgpt/${id}`],
+        capabilities: {
+            chat: true,
+            vision: true,
+            tools: true,
+            reasoning,
+            protocols: ['chat', 'responses', 'messages'],
+            maxInputTokens: 272000,
+            maxOutputTokens: 128000,
+            reasoningEfforts: ['low', 'medium', 'high', 'xhigh'],
+        },
+    })),
+    CODEX_IMAGE_MODEL,
+];
+
+function normalizeCodexImageSize(raw) {
+    const s = String(raw || '').trim().toLowerCase();
+    if (!s || s === 'auto') return 'auto';
+    if (s === '1024x1024' || s === '1:1' || s === '512x512') return '1024x1024';
+    if (s === '1536x1024' || s === '1792x1024' || s === '16:9' || s === '1280x720' || s === '1920x1080' || s === '3:2' || s === 'landscape') return '1536x1024';
+    if (s === '1024x1536' || s === '1024x1792' || s === '9:16' || s === '720x1280' || s === '1080x1920' || s === '2:3' || s === 'portrait') return '1024x1536';
+    return 'auto';
+}
+
+function normalizeCodexImageQuality(raw) {
+    const s = String(raw || '').trim().toLowerCase();
+    if (!s) return undefined;
+    if (s === 'hd') return 'high';
+    if (s === 'standard') return 'medium';
+    if (['low', 'medium', 'high', 'auto'].includes(s)) return s;
+    return undefined;
+}
+
+function isCodexImageAliasModel(m) {
+    const low = String(m || '').trim().toLowerCase().replace(/^(?:codex|chatgpt)\//, '');
+    return !low || low === 'image' || low === 'codex-image' || low.startsWith('gpt-image') || low.startsWith('dall-e');
+}
 
 function classifyCodexUpstreamError(status, body) {
     const text = typeof body === 'string' ? body : JSON.stringify(body ?? {});
@@ -338,25 +385,11 @@ export function createCodexChannel(transport) {
 
         prepareChatRequest(account, req) {
             const creds = account?.credentials || {};
-            const model = String(req.upstreamModel || req.model || req.body?.model || 'gpt-5.5').trim();
-            let responsesBody;
-            if (req.rawProtocol === 'responses' && req.rawBody && typeof req.rawBody === 'object' && Array.isArray(req.rawBody.input)) {
-                responsesBody = sanitizeNativeResponsesBody(req.rawBody, { stripPreviousResponseId: true });
-            }
-            else {
-                responsesBody = openAiChatToResponsesBody(req.body, model, true);
-            }
-            const sticky = String(req.stickyKey || `${account?.id || 'codex'}:${model}`);
+            const rawModel = String(req.upstreamModel || req.model || req.body?.model || 'gpt-5.5').trim();
+            const isImgProto = req.protocol === 'images' || req.protocol === 'images-edits' || req.protocol === 'images-variations';
+            const sticky = String(req.stickyKey || `${account?.id || 'codex'}:${rawModel}`);
             const sessionId = codexStableUuid(`codex-session:${account?.id || ''}:${sticky}`);
             const threadId = codexStableUuid(`codex-thread:${account?.id || ''}:${sticky}`);
-            const effort = String(req.body?.reasoning_effort || req.body?.reasoning?.effort || req.rawBody?.reasoning?.effort || req.modelCapabilities?.reasoningEffort || '').trim();
-            const { body } = toCodexBackendBody(responsesBody, {
-                model,
-                effort,
-                sessionId,
-                threadId,
-                installationId: String(creds.installationId || ''),
-            });
             const base = resolveCodexEndpoint(creds);
             const headers = buildCodexHeaders(creds, creds.accessToken, {
                 'session-id': sessionId,
@@ -366,6 +399,89 @@ export function createCodexChannel(transport) {
             });
             if (!headers['chatgpt-account-id'])
                 delete headers['chatgpt-account-id'];
+
+            if (isImgProto) {
+                const hostModel = isCodexImageAliasModel(rawModel) ? CODEX_IMAGE_HOST_MODEL : rawModel.replace(/^(?:codex|chatgpt)\//i, '');
+                const content = [];
+                if (req.protocol === 'images-edits' || req.protocol === 'images-variations') {
+                    const mpFiles = Array.isArray(req.multipartParts)
+                        ? req.multipartParts.filter((p) => p && p.isFile && p.buffer && (p.name === 'image' || p.name === 'image[]' || p.name === 'mask'))
+                        : [];
+                    if (mpFiles.length > 0) {
+                        for (const f of mpFiles) {
+                            content.push({
+                                type: 'input_image',
+                                image_url: `data:${f.contentType || 'image/png'};base64,${f.buffer.toString('base64')}`,
+                            });
+                        }
+                    }
+                    else {
+                        const rawImgs = Array.isArray(req.body?.images)
+                            ? req.body.images
+                            : (Array.isArray(req.body?.image) ? req.body.image : (req.body?.image ? [req.body.image] : []));
+                        for (const rawImg of rawImgs) {
+                            const s = String(rawImg?.image_url?.url || rawImg?.url || rawImg || '').trim();
+                            if (parseBase64DataUrl(s) || /^https?:\/\//i.test(s)) {
+                                content.push({ type: 'input_image', image_url: s });
+                            }
+                        }
+                    }
+                }
+                const promptText = String(req.body?.prompt || (req.protocol === 'images-variations' ? 'Create an artistic variation of the attached image.' : 'Generate an image')).trim();
+                content.push({ type: 'input_text', text: promptText });
+                const imgQuality = normalizeCodexImageQuality(req.body?.quality);
+                const imgFmtRaw = String(req.body?.output_format || '').trim().toLowerCase();
+                const imgFmt = ['png', 'jpeg', 'webp'].includes(imgFmtRaw) ? imgFmtRaw : 'png';
+                const imgBgRaw = String(req.body?.background || '').trim().toLowerCase();
+                const imgBg = ['transparent', 'opaque', 'auto'].includes(imgBgRaw) ? imgBgRaw : undefined;
+                const imgTool = {
+                    type: 'image_generation',
+                    size: normalizeCodexImageSize(req.body?.size || req.body?.aspect_ratio),
+                    output_format: imgFmt,
+                    ...(imgQuality ? { quality: imgQuality } : {}),
+                    ...(imgBg ? { background: imgBg } : {}),
+                };
+                const { body } = toCodexBackendBody({
+                    model: hostModel,
+                    instructions: 'You are an image generation assistant. Immediately call the image_generation tool to fulfill the user request without asking clarifying questions.',
+                    input: [{ type: 'message', role: 'user', content }],
+                    tools: [imgTool],
+                    stream: true,
+                }, {
+                    model: hostModel,
+                    effort: 'low',
+                    sessionId,
+                    threadId,
+                    installationId: String(creds.installationId || ''),
+                });
+                return {
+                    url: `${base}/responses`,
+                    method: 'POST',
+                    headers,
+                    body,
+                    disguiseReport: `Codex CLI ${codexClientVersion()} · GPT Image 2 (${hostModel} · image_generation)`,
+                    upstreamProtocol: 'openai-responses',
+                    forceUpstreamStream: true,
+                    responseAdapter: 'stream-to-openai-image',
+                };
+            }
+
+            const model = rawModel;
+            let responsesBody;
+            if (req.rawProtocol === 'responses' && req.rawBody && typeof req.rawBody === 'object' && Array.isArray(req.rawBody.input)) {
+                responsesBody = sanitizeNativeResponsesBody(req.rawBody, { stripPreviousResponseId: true });
+            }
+            else {
+                responsesBody = openAiChatToResponsesBody(req.body, model, true);
+            }
+            const effort = String(req.body?.reasoning_effort || req.body?.reasoning?.effort || req.rawBody?.reasoning?.effort || req.modelCapabilities?.reasoningEffort || '').trim();
+            const { body } = toCodexBackendBody(responsesBody, {
+                model,
+                effort,
+                sessionId,
+                threadId,
+                installationId: String(creds.installationId || ''),
+            });
             return {
                 url: `${base}/responses`,
                 method: 'POST',
@@ -398,8 +514,13 @@ export function createCodexChannel(transport) {
                     const data = res.data || {};
                     const list = Array.isArray(data.models) ? data.models : Array.isArray(data.data) ? data.data : [];
                     const models = list.map(normalizeRemoteModel).filter(Boolean);
-                    if (models.length > 0)
+                    if (models.length > 0) {
+                        const preferredHost = models.find((m) => /gpt-6\.2-astra|gpt-6\.3-astra|gpt-6\.1-sol|gpt-5\.5/i.test(m.modelId))?.modelId || models[0].modelId || CODEX_IMAGE_HOST_MODEL;
+                        if (!models.some((m) => m.modelId === CODEX_IMAGE_MODEL.modelId)) {
+                            models.push({ ...CODEX_IMAGE_MODEL, upstreamId: preferredHost, capabilities: { ...CODEX_IMAGE_MODEL.capabilities } });
+                        }
                         return models;
+                    }
                 }
             }
             catch {

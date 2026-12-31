@@ -51,6 +51,7 @@ const IMAGE_MODEL_RE = /dall-e|gpt-image|flux|sdxl|sd-?3|stable-diffusion|imagen
 const IMAGE_EDIT_RE = /gpt-image|dall-e-2|image-edit|kontext|flux-.*edit|gemini.*image|nano-banana|gpt-4o-image|qwen-image-edit|seededit|step-1x-edit|bagel|muse-image|muse-ai-image/i;
 const VIDEO_MODEL_RE = /^(?:sora|veo|kling|runway|luma|seedance|cogvideo|hailuo|vidu|pixverse|pika|gen-[34]|ltx-video|skyreels|muse-video|muse-ai-video)|(?:minimax|hunyuan|step|grok|jimeng|doubao|muse|wanx?|mochi|allegro)[-_./].*(?:video|seedance)|^wan[-_.]?2\.[12]/i;
 const MEDIA_CHANNEL_DEFS = [
+  { id: 'codex', label: 'Codex (GPT Image 2)', tag: '生图 / 改图' },
   { id: 'muse-ai', label: 'Muse.ai', tag: '图 / 音画视频' },
   { id: 'jimeng', label: '即梦 AI', tag: '图 / 视频' },
   { id: 'doubao', label: '豆包', tag: '图 / 视频' },

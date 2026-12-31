@@ -4588,43 +4588,46 @@ export function registerProxyGatewayRoutes(app, deps) {
             for (const name of [r.unifiedModel, ...(r.aliases || [])])
                 reservedRouteKeys.add(name.trim().toLowerCase());
         }
-        // Fall back to scanning channel catalogs with usable accounts when no global routes exist (or caller explicitly asks ?includeChannels=1)
-        if (includeChannels || allRoutes.length === 0 || (list.length === 0 && allRoutes.some((r) => r.enabled))) {
-            for (const cid of CHANNEL_IDS) {
-                if (allowedCh && !allowedCh.has(cid))
+        // Fall back to scanning channel catalogs with usable accounts when no global routes exist (or caller explicitly asks ?includeChannels=1).
+        // Even when global chat routes exist, also surface usable dedicated image/video models (chat === false) from enabled channels so OpenAI clients calling /v1/models discover them automatically.
+        const includeAllChannelModels = includeChannels || allRoutes.length === 0 || (list.length === 0 && allRoutes.some((r) => r.enabled));
+        for (const cid of CHANNEL_IDS) {
+            if (allowedCh && !allowedCh.has(cid))
+                continue;
+            if (!includeUnusable && !deps.accountRepo.listByChannel(cid).some((a) => a.enabled))
+                continue;
+            for (const m of deps.modelRepo.listByChannel(cid)) {
+                if (!m.enabled)
                     continue;
-                if (!includeUnusable && !deps.accountRepo.listByChannel(cid).some((a) => a.enabled))
+                const caps = m.capabilities || {};
+                const isDedicatedMedia = caps.chat === false && Boolean(caps.imageGeneration || caps.imageEditing || caps.videoGeneration);
+                if (!includeAllChannelModels && !isDedicatedMedia)
                     continue;
-                for (const m of deps.modelRepo.listByChannel(cid)) {
-                    if (!m.enabled)
-                        continue;
-                    if (!includeChannels && reservedRouteKeys.has(String(m.modelId || '').trim().toLowerCase()))
-                        continue;
-                    if (!includeUnusable && !isChannelModelUsable(cid, m, now))
-                        continue;
-                    const aliasMatch = exposedModelId(allowedModelPats, m.modelId, m.aliases);
-                    if (!aliasMatch || (!includeChannels && reservedRouteKeys.has(aliasMatch.toLowerCase())))
-                        continue;
-                    if (!seen.has(aliasMatch)) {
-                        seen.add(aliasMatch);
-                        const caps = m.capabilities || {};
-                        list.push({
-                            id: aliasMatch,
-                            object: 'model',
-                            created: Math.floor(Date.now() / 1000),
-                            owned_by: cid,
-                            ...(m.displayName && m.displayName !== m.modelId ? { name: m.displayName, display_name: m.displayName } : {}),
-                            ...(caps.credits ? { credits: caps.credits } : {}),
-                            ...(caps.maxInputTokens ? { max_input_tokens: caps.maxInputTokens, context_window: caps.maxInputTokens } : {}),
-                            ...(caps.maxOutputTokens ? { max_output_tokens: caps.maxOutputTokens } : {}),
-                            ...(typeof caps.vision === 'boolean' ? { supports_images: caps.vision } : {}),
-                            ...(caps.imageGeneration || caps.image ? { supports_image_generation: true } : {}),
-                            ...(caps.imageEditing ? { supports_image_editing: true } : {}),
-                            ...(caps.videoGeneration || caps.video ? { supports_video_generation: true } : {}),
-                            ...(typeof caps.reasoning === 'boolean' ? { supports_reasoning: caps.reasoning } : {}),
-                            ...(typeof caps.tools === 'boolean' ? { supports_tool_call: caps.tools } : {}),
-                        });
-                    }
+                if (!includeChannels && reservedRouteKeys.has(String(m.modelId || '').trim().toLowerCase()))
+                    continue;
+                if (!includeUnusable && !isChannelModelUsable(cid, m, now))
+                    continue;
+                const aliasMatch = exposedModelId(allowedModelPats, m.modelId, m.aliases);
+                if (!aliasMatch || (!includeChannels && reservedRouteKeys.has(aliasMatch.toLowerCase())))
+                    continue;
+                if (!seen.has(aliasMatch)) {
+                    seen.add(aliasMatch);
+                    list.push({
+                        id: aliasMatch,
+                        object: 'model',
+                        created: Math.floor(Date.now() / 1000),
+                        owned_by: cid,
+                        ...(m.displayName && m.displayName !== m.modelId ? { name: m.displayName, display_name: m.displayName } : {}),
+                        ...(caps.credits ? { credits: caps.credits } : {}),
+                        ...(caps.maxInputTokens ? { max_input_tokens: caps.maxInputTokens, context_window: caps.maxInputTokens } : {}),
+                        ...(caps.maxOutputTokens ? { max_output_tokens: caps.maxOutputTokens } : {}),
+                        ...(typeof caps.vision === 'boolean' ? { supports_images: caps.vision } : {}),
+                        ...(caps.imageGeneration || caps.image ? { supports_image_generation: true } : {}),
+                        ...(caps.imageEditing ? { supports_image_editing: true } : {}),
+                        ...(caps.videoGeneration || caps.video ? { supports_video_generation: true } : {}),
+                        ...(typeof caps.reasoning === 'boolean' ? { supports_reasoning: caps.reasoning } : {}),
+                        ...(typeof caps.tools === 'boolean' ? { supports_tool_call: caps.tools } : {}),
+                    });
                 }
             }
         }

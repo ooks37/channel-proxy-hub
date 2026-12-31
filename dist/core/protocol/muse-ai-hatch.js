@@ -1534,7 +1534,7 @@ function formatChatMessagesToMusePrompt(body = {}) {
                 } else if (p?.type === 'image_url') {
                     const u = typeof p.image_url === 'string' ? p.image_url : p.image_url?.url;
                     const parsed = parseBase64DataUrl(u);
-                    if (parsed) refItems.push({ mime: parsed.mimeType, base64: parsed.base64, filename: 'chat-ref.png' });
+                    if (parsed) refItems.push({ mime: parsed.mimeType, base64: parsed.data, filename: 'chat-ref.png' });
                 }
             }
             if (parts.length > 0) textBlocks.push(role ? `${role}\n${parts.join('\n')}` : parts.join('\n'));
@@ -1557,7 +1557,7 @@ function collectReferenceBuffers(body = {}, multipartParts = []) {
         if (typeof raw === 'string') {
             const parsed = parseBase64DataUrl(raw);
             if (parsed) {
-                refs.push({ buffer: Buffer.from(parsed.base64, 'base64'), mime: parsed.mimeType, filename });
+                refs.push({ buffer: Buffer.from(parsed.data, 'base64'), mime: parsed.mimeType, filename });
                 return;
             }
             if (/^[A-Za-z0-9+/=\s]{64,}$/.test(raw) && !raw.startsWith('http')) {
@@ -1572,9 +1572,10 @@ function collectReferenceBuffers(body = {}, multipartParts = []) {
     };
     if (Array.isArray(multipartParts)) {
         for (const p of multipartParts) {
-            if (p && p.filename && Buffer.isBuffer(p.data) && p.data.length > 0) {
+            const pBuf = Buffer.isBuffer(p?.buffer) ? p.buffer : (Buffer.isBuffer(p?.data) ? p.data : null);
+            if (p && (p.isFile || p.filename) && pBuf && pBuf.length > 0) {
                 if (['image', 'image[]', 'images', 'input_reference', 'reference_image', 'mask'].includes(p.name)) {
-                    refs.push({ buffer: p.data, mime: p.contentType || 'image/png', filename: p.filename });
+                    refs.push({ buffer: pBuf, mime: p.contentType || 'image/png', filename: p.filename || 'reference.png' });
                 }
             }
         }

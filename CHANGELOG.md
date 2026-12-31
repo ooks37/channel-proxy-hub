@@ -7,6 +7,19 @@ All notable releases of **Channel Proxy Hub** follow [Semantic Versioning](https
 
 ---
 
+## [v1.31.0] — 2026-12-31
+
+### Codex 原生 GPT Image 2 生图/改图支持 & `/v1/models` 自动暴露可用图片/视频模型
+
+- **Codex（ChatGPT 订阅）原生生图与改图桥接（`src/channels/codex/index.js`）**：
+  - 内置 `gpt-image-2-codex` 模型（别名 `gpt-image-2` / `gpt-image-1` / `codex-image` / `codex/image`），并在 `syncModels()` 同步上游模型列表时持久保留，同时在启动时通过 `media_models_backfill_v1310` 自动为存量数据库补全。
+  - `prepareChatRequest` 完整支持 `/v1/images/generations`、`/v1/images/edits` 与 `/v1/images/variations`：自动通过 `chatgpt.com/backend-api/codex/responses` 挂载内置 `image_generation` 工具（自动规范化 `size`/`quality`/`output_format`/`background` 并转换参考图为 `input_image`），经 `stream-to-openai-image` 桥接输出标准 OpenAI `b64_json` PNG。
+- **`GET /v1/models` 自动露出已配号渠道的图片 / 视频模型（`src/routes/proxy-gateway.js`）**：
+  - 解决配置了全局文本对话路由后外部客户端（Cherry Studio / Open WebUI / LobeChat 等）拉取 `/v1/models` 看不到生图/生视频模型的问题：在保持全局文本路由精简不泛滥的同时，自动追加已配号可用渠道的专用媒体模型（`chat === false` 的生图/改图/生视频模型，仍严格遵循 API Key 渠道/模型白名单及 0 账号隐藏规则）。
+- **媒体工坊与细节修复**：
+  - 媒体工坊顶部就绪栏（`web/overlays/cph-media-studio.js`）新增 `Codex (GPT Image 2)` 首位入口。
+  - 修复 `muse-ai-hatch.js` 读取 `parseBase64DataUrl`（`.data`）与 `multipartParts`（`.buffer`）参考图时的字段映射问题。
+
 ## [v1.30.0] — 2026-12-31
 
 ### 新增第 41 专区：Meta Muse Web（`muse-ai` — `muse.ai`）纯协议 Noise 生图 / 音画生视频 / 对话

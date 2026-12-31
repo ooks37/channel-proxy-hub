@@ -17193,3 +17193,45 @@ test("115. Meta Muse Web (muse.ai) 41st Channel Pod — Pure-Node Noise_XX Engin
     assert.ok(mediaJs.includes("'muse-ai'") && mediaJs.includes("Muse.ai"), "cph-media-studio.js missing muse-ai channel strip entry");
     assert.ok(mainBundle.includes('"muse-ai"') && mainBundle.includes("hatch_sess="), "index-BFEKiyvp.js missing muse-ai token form");
 });
+
+test("116. Codex Native GPT Image 2 Bridge & /v1/models Auto-Exposure of Usable Media Models (v1.31.0)", async () => {
+    const fsMod = await import("node:fs");
+    const { CODEX_DEFAULT_MODELS, createCodexChannel } = await import("../dist/channels/codex/index.js");
+    assert.ok(CODEX_DEFAULT_MODELS.some((m) => m.modelId === "gpt-image-2-codex" && m.capabilities.imageGeneration && m.capabilities.imageEditing));
+
+    const codexPod = createCodexChannel({});
+    const prep = codexPod.prepareChatRequest(
+        { id: "c1", credentials: { accessToken: "tok" } },
+        { protocol: "images", upstreamModel: "gpt-image-2-codex", body: { prompt: "Sunset lighthouse", size: "1792x1024", quality: "hd" } },
+    );
+    assert.equal(prep.upstreamProtocol, "openai-responses");
+    assert.equal(prep.responseAdapter, "stream-to-openai-image");
+    assert.equal(prep.body.tools?.[0]?.type, "image_generation");
+    assert.equal(prep.body.tools?.[0]?.size, "1536x1024");
+    assert.equal(prep.body.tools?.[0]?.quality, "high");
+
+    const app = await buildApp({ dbPath: ":memory:", disableScheduler: true });
+    try {
+        await app.inject({
+            method: "POST",
+            url: "/api/channels/codex/accounts",
+            payload: { name: "Codex-Smoke-Img", credentials: { accessToken: "eyJhbGciOiJub25lIn0.eyJleHAiOjE5OTk5OTk5OTl9." } },
+        });
+        await app.inject({
+            method: "POST",
+            url: "/api/global-router/routes",
+            payload: { unifiedModel: "smoke-chat", enabled: true, targets: [{ channelId: "codex", upstreamModel: "gpt-6.1-sol", priority: 1, enabled: true }] },
+        });
+        const modelsRes = await app.inject({ method: "GET", url: "/v1/models" });
+        assert.equal(modelsRes.statusCode, 200);
+        const ids = modelsRes.json().data.map((m) => m.id);
+        assert.ok(ids.includes("smoke-chat"));
+        assert.ok(ids.includes("gpt-image-2-codex"), "/v1/models must expose usable dedicated media models even when global chat routes exist");
+        assert.ok(!ids.includes("jimeng-4.0"), "0-account channel media models must stay hidden");
+    } finally {
+        await app.close();
+    }
+
+    const mediaJs = fsMod.readFileSync(new URL("../dist/web/assets/cph-media-studio.js", import.meta.url), "utf8");
+    assert.ok(mediaJs.includes("'codex'") && mediaJs.includes("GPT Image 2"), "cph-media-studio.js missing Codex GPT Image 2 readiness entry");
+});
