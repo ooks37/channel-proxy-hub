@@ -47,16 +47,17 @@ function injectMediaStudioStyles() {
   document.head.appendChild(style);
 }
 
-const IMAGE_MODEL_RE = /dall-e|gpt-image|flux|sdxl|sd-?3|stable-diffusion|imagen|kolors|cogview|image-gen|recraft|ideogram|seedream|seededit|jimeng(?!.*video)|wanx(?!.*video)|qwen-image|z-image|grok-.*image|grok-imagine|midjourney|hidream|hunyuan-image|step-1x|gemini.*image|nano-banana|gpt-4o-image|mobook-image|muse-image/i;
-const IMAGE_EDIT_RE = /gpt-image|dall-e-2|image-edit|kontext|flux-.*edit|gemini.*image|nano-banana|gpt-4o-image|qwen-image-edit|seededit|step-1x-edit|bagel|muse-image/i;
-const VIDEO_MODEL_RE = /^(?:sora|veo|kling|runway|luma|seedance|cogvideo|hailuo|vidu|pixverse|pika|gen-[34]|ltx-video|skyreels)|(?:minimax|hunyuan|step|grok|jimeng|doubao|wanx?|mochi|allegro)[-_./].*(?:video|seedance)|^wan[-_.]?2\.[12]/i;
+const IMAGE_MODEL_RE = /dall-e|gpt-image|flux|sdxl|sd-?3|stable-diffusion|imagen|kolors|cogview|image-gen|recraft|ideogram|seedream|seededit|jimeng(?!.*video)|wanx(?!.*video)|qwen-image|z-image|grok-.*image|grok-imagine|midjourney|hidream|hunyuan-image|step-1x|gemini.*image|nano-banana|gpt-4o-image|mobook-image|muse-image|muse-ai-image/i;
+const IMAGE_EDIT_RE = /gpt-image|dall-e-2|image-edit|kontext|flux-.*edit|gemini.*image|nano-banana|gpt-4o-image|qwen-image-edit|seededit|step-1x-edit|bagel|muse-image|muse-ai-image/i;
+const VIDEO_MODEL_RE = /^(?:sora|veo|kling|runway|luma|seedance|cogvideo|hailuo|vidu|pixverse|pika|gen-[34]|ltx-video|skyreels|muse-video|muse-ai-video)|(?:minimax|hunyuan|step|grok|jimeng|doubao|muse|wanx?|mochi|allegro)[-_./].*(?:video|seedance)|^wan[-_.]?2\.[12]/i;
 const MEDIA_CHANNEL_DEFS = [
+  { id: 'muse-ai', label: 'Muse.ai', tag: '图 / 音画视频' },
   { id: 'jimeng', label: '即梦 AI', tag: '图 / 视频' },
   { id: 'doubao', label: '豆包', tag: '图 / 视频' },
   { id: 'doubao-work', label: '豆包工作', tag: '图 / 视频' },
   { id: 'modelscope-cn', label: '魔搭国内', tag: '生图 / 改图' },
   { id: 'modelscope-intl', label: '魔搭国际', tag: '生图 / 改图' },
-  { id: 'muse', label: 'Meta Muse', tag: '生图 / 改图' },
+  { id: 'muse', label: 'Muse Code', tag: '生图 / 改图' },
   { id: 'gemini', label: 'Gemini Web', tag: '生图' },
   { id: 'mobook', label: '书灵墨宝', tag: '生图' },
   { id: 'custom-api', label: '自定义 API', tag: 'OpenAI / Veo / Sora / 可灵' },

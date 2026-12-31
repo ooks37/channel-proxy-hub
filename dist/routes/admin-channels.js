@@ -42,6 +42,7 @@ import { parseClineAuthInput } from '../channels/cline/index.js';
 import { parseFactoryAuthInput } from '../channels/factory/index.js';
 import { parseNousAuthInput } from '../channels/nous/index.js';
 import { parseJimengSessionInput } from '../channels/jimeng/index.js';
+import { parseMuseAiAuthInput } from '../channels/muse-ai/index.js';
 
 const MAGPIE_CRED_PARSERS = {
     muse: { parse: parseMuseAuthInput, err: 'Meta Muse Code 账号必须提供 LLM| Key、dca: Token 或 auth.json' },
@@ -56,11 +57,12 @@ const MAGPIE_CRED_PARSERS = {
     factory: { parse: parseFactoryAuthInput, err: 'Factory Droid 账号必须提供 API Key (fk-...) 或 WorkOS OAuth 凭据' },
     nous: { parse: parseNousAuthInput, err: 'Nous Portal 账号必须提供 OAuth accessToken 或 refreshToken' },
     jimeng: { parse: parseJimengSessionInput, err: '即梦 AI 账号必须提供有效 sessionid 或完整 Cookie' },
+    'muse-ai': { parse: parseMuseAiAuthInput, err: 'Muse.ai 账号必须提供含 hatch_sess 的 Cookie / JSON 或 wss:// 链接' },
 };
 const AUTO_SYNC_MODEL_CHANNELS = new Set([
     'opencode', 'loomy', 'officeace', 'doubao', 'doubao-work', 'stepcode', 'kimi-work', 'kiro',
     'aws-quick', 'phanthy-work', 'bohrium', 'codex', 'gemini', 'antigravity',
-    'muse', 'github-copilot', 'minimax-code-cn', 'minimax-code-intl', 'mobook', 'meoo',
+    'muse', 'muse-ai', 'github-copilot', 'minimax-code-cn', 'minimax-code-intl', 'mobook', 'meoo',
     'bailucode', 'opendesign', 'cline', 'factory', 'nous', 'jimeng',
 ]);
 import { CHANNEL_INVITE_SUPPORT } from '../core/auth/remote-login-manager.js';

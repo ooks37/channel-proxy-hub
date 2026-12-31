@@ -43,7 +43,7 @@ test('App boots cleanly: health, metrics, slim logs, lazy log detail, SSE ticket
         assert.equal(h.statusCode, 200);
         const hJson = h.json();
         assert.equal(hJson.ok, true);
-        assert.equal(hJson.channels, 40);
+        assert.equal(hJson.channels, 41);
         assert.equal(hJson.ready, true);
         assert.equal((await app.inject('/ready')).statusCode, 200);
         assert.equal((await app.inject('/assets/not-a-real-module.js')).statusCode, 404);
@@ -64,7 +64,7 @@ test('App boots cleanly: health, metrics, slim logs, lazy log detail, SSE ticket
         assert.equal(ov.statusCode, 200);
         const ovJson = ov.json();
         assert.ok(Array.isArray(ovJson.channels));
-        assert.equal(ovJson.channels.length, 40);
+        assert.equal(ovJson.channels.length, 41);
         assert.ok(ovJson.channels.some((c) => c.channelId === 'codearts'));
         assert.ok(ovJson.channels.some((c) => c.channelId === 'kiro'));
         assert.ok(ovJson.channels.some((c) => c.channelId === 'aws-quick'));
@@ -16645,11 +16645,11 @@ test("108. Magpie 11-Channel Reverse-Proxy Expansion (Muse Code, GitHub Copilot,
     const mockPort = mockSrv.address().port;
     const app = await buildApp({ dbPath: ":memory:", disableScheduler: true });
     try {
-        // Overview lists all 40 channels including all 11 Magpie pods + jimeng with loginModes & defaultModels
+        // Overview lists all 41 channels including all 11 Magpie pods + jimeng + muse-ai with loginModes & defaultModels
         const ov = await app.inject({ method: "GET", url: "/api/global/overview" });
         assert.equal(ov.statusCode, 200);
         const chans = ov.json().channels;
-        assert.equal(chans.length, 40);
+        assert.equal(chans.length, 41);
         for (const cid of newChannels) {
             const c = chans.find((x) => x.channelId === cid);
             assert.ok(c, `overview missing channel ${cid}`);
@@ -17142,4 +17142,54 @@ test("114. Built-in Image & Video Models Catalog — Jimeng 40th Pod, Doubao See
     const proJs = fsMod.readFileSync(new URL("../dist/web/assets/cph-pro-views.js", import.meta.url), "utf8");
     assert.ok(mediaJs.includes("MEDIA_CHANNEL_DEFS") && mediaJs.includes("即梦 AI") && mediaJs.includes("支持生图/生视频的渠道"), "cph-media-studio.js missing media channel readiness strip");
     assert.ok(proJs.includes("OpenAI 生图/Sora") && proJs.includes("火山方舟 Seedream/Seedance"), "cph-pro-views.js missing media provider presets");
+});
+
+test("115. Meta Muse Web (muse.ai) 41st Channel Pod — Pure-Node Noise_XX Engine, Models, Login & Media Studio Parity (v1.30.0)", async () => {
+    const fsMod = await import("node:fs");
+    const { MUSE_AI_DEFAULT_MODELS, parseMuseAiAuthInput } = await import("../dist/channels/muse-ai/index.js");
+    const { NoiseXXInitiator, isMuseAiVideoId } = await import("../dist/core/protocol/muse-ai-hatch.js");
+
+    assert.ok(MUSE_AI_DEFAULT_MODELS.some((m) => m.modelId === "muse-ai-chat" && m.capabilities.chat));
+    assert.ok(MUSE_AI_DEFAULT_MODELS.some((m) => m.modelId === "muse-ai-image" && m.capabilities.imageGeneration && m.capabilities.imageEditing));
+    assert.ok(MUSE_AI_DEFAULT_MODELS.some((m) => m.modelId === "muse-ai-video" && m.capabilities.videoGeneration));
+
+    const parsed = parseMuseAiAuthInput("hatch_sess=test_sess_987; __Host-hatch_one_tap=ot_123");
+    assert.equal(parsed.hasCredential, true);
+    assert.equal(parsed.hatchSess, "test_sess_987");
+    assert.equal(parsed.credentials.hasOneTap, true);
+    assert.equal(isMuseAiVideoId("ma_0123456789abcdef1234"), true);
+
+    const initiator = new NoiseXXInitiator();
+    await initiator.initialize();
+    const m1 = await initiator.writeMessage1(new Uint8Array([0x0a, 0x20, ...new Uint8Array(32)]));
+    assert.equal(m1.length, 66);
+
+    const app = await buildApp({ dbPath: ":memory:", disableScheduler: true });
+    try {
+        const metaRes = await app.inject({ method: "GET", url: "/api/channels/muse-ai" });
+        assert.equal(metaRes.statusCode, 200);
+        const meta = metaRes.json().meta;
+        assert.equal(meta.id, "muse-ai");
+        assert.ok(meta.loginModes.some((m) => m.id === "token") && meta.loginModes.some((m) => m.id === "browser"));
+        assert.ok(meta.activities.some((a) => a.id === "keepalive"));
+
+        const addRes = await app.inject({
+            method: "POST",
+            url: "/api/channels/muse-ai/accounts",
+            payload: { name: "MuseWeb 烟测号", credentials: { cookieHeader: "hatch_sess=smoke_sess_1; __Host-hatch_one_tap=ot_1" } },
+        });
+        assert.equal(addRes.statusCode, 200);
+        const modelsRes = await app.inject({ method: "GET", url: "/muse-ai/v1/models" });
+        assert.equal(modelsRes.statusCode, 200);
+        const list = modelsRes.json().data;
+        assert.ok(list.some((m) => m.id === "muse-ai-image" && m.supports_image_generation && m.supports_image_editing));
+        assert.ok(list.some((m) => m.id === "muse-ai-video" && m.supports_video_generation));
+    } finally {
+        await app.close();
+    }
+
+    const mediaJs = fsMod.readFileSync(new URL("../dist/web/assets/cph-media-studio.js", import.meta.url), "utf8");
+    const mainBundle = fsMod.readFileSync(new URL("../dist/web/assets/index-BFEKiyvp.js", import.meta.url), "utf8");
+    assert.ok(mediaJs.includes("'muse-ai'") && mediaJs.includes("Muse.ai"), "cph-media-studio.js missing muse-ai channel strip entry");
+    assert.ok(mainBundle.includes('"muse-ai"') && mainBundle.includes("hatch_sess="), "index-BFEKiyvp.js missing muse-ai token form");
 });

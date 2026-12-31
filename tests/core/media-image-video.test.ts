@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -21,6 +22,16 @@ import { createGeminiChannel } from '../../src/channels/gemini/index.js';
 import { createDoubaoChannel, DOUBAO_DEFAULT_MODELS } from '../../src/channels/doubao/index.js';
 import { createJimengChannel, JIMENG_DEFAULT_MODELS, parseJimengSessionInput } from '../../src/channels/jimeng/index.js';
 import { createMuseChannel, MUSE_DEFAULT_MODELS } from '../../src/channels/muse/index.js';
+import { createMuseAiChannel, MUSE_AI_DEFAULT_MODELS, parseMuseAiAuthInput } from '../../src/channels/muse-ai/index.js';
+import {
+  NoiseSymmetricState,
+  decodeProtoFields,
+  encodeNoiseTransportFrame,
+  getMuseAiWssExpiry,
+  mergeMuseAiSetCookies,
+  writeBytesField,
+  writeVarintField,
+} from '../../src/core/protocol/muse-ai-hatch.js';
 import { signJimengRequest } from '../../src/core/protocol/jimeng-media.js';
 import { parseUpstreamStreamToCanonical } from '../../src/core/protocol/stream-translator.js';
 import { buildApp } from '../../src/app.js';
@@ -644,6 +655,371 @@ describe('Image & Video Generation Complete Stack (v1.28.0)', () => {
     } finally {
       await app.close();
       await closeServer(jmServer.server);
+    }
+  });
+
+  it('supports Meta Muse Web (muse.ai) 41st pod: Cookie/WSS parsing, One-Tap + VM wake, live Noise_XX_25519_AESGCM_SHA256 WebSocket Chat, Image & Async Video', async () => {
+    // 1. Credential & Cookie rotation helpers
+    const p1 = parseMuseAiAuthInput('Cookie: hatch_sess=sess_abc123; __Host-hatch_one_tap=ot_999; hatch_native_auth_device=dev1');
+    expect(p1.hasCredential).toBe(true);
+    expect(p1.hatchSess).toBe('sess_abc123');
+    expect(p1.credentials.hasOneTap).toBe(true);
+
+    const p2 = parseMuseAiAuthInput(JSON.stringify([{ name: 'hatch_sess', value: 'sess_json_456' }, { name: 'hatch_gw', value: 'gw1' }]));
+    expect(p2.hasCredential).toBe(true);
+    expect(p2.hatchSess).toBe('sess_json_456');
+
+    const p3 = parseMuseAiAuthInput('wss://hatch.metaaivm.com/v1/noise?vm_id=vm_demo_01&auth_token=tok1&notary_token=timeout:1999999999\nhatch_sess=sess_hyb');
+    expect(p3.hasCredential).toBe(true);
+    expect(p3.vmId).toBe('vm_demo_01');
+    expect(p3.hatchSess).toBe('sess_hyb');
+    expect(getMuseAiWssExpiry(p3.credentials.wsUrl)).toBe(1999999999000);
+
+    const merged = mergeMuseAiSetCookies('hatch_sess=old_s; datr=abc', ['hatch_sess=; Max-Age=0', 'hatch_sess=new_s; Path=/', 'hatch_vml=v2']);
+    expect(merged).toContain('hatch_sess=new_s');
+    expect(merged).toContain('hatch_vml=v2');
+    expect(merged).toContain('datr=abc');
+
+    expect(MUSE_AI_DEFAULT_MODELS.some((m) => m.modelId === 'muse-ai-chat' && m.capabilities.chat)).toBe(true);
+    expect(MUSE_AI_DEFAULT_MODELS.some((m) => m.modelId === 'muse-ai-image' && m.capabilities.imageGeneration && m.capabilities.imageEditing)).toBe(true);
+    expect(MUSE_AI_DEFAULT_MODELS.some((m) => m.modelId === 'muse-ai-video' && m.capabilities.videoGeneration)).toBe(true);
+
+    // 2. Real loopback HTTP + RFC 6455 WebSocket + Noise_XX_25519_AESGCM_SHA256 Responder mock
+    let sessionStep = 0;
+    let oneTapDone = false;
+    let wokeVm = false;
+    const wc = globalThis.crypto;
+
+    function buildWsServerFrame(payload: Buffer): Buffer {
+      const len = payload.length;
+      if (len < 126) return Buffer.concat([Buffer.from([0x82, len]), payload]);
+      if (len < 65536) {
+        const h = Buffer.alloc(4);
+        h[0] = 0x82; h[1] = 126; h.writeUInt16BE(len, 2);
+        return Buffer.concat([h, payload]);
+      }
+      const h = Buffer.alloc(10);
+      h[0] = 0x82; h[1] = 127; h.writeBigUInt64BE(BigInt(len), 2);
+      return Buffer.concat([h, payload]);
+    }
+
+    function encodeSvcResp(streamId: bigint, status: number, bodyStr: string, endBody = true, isChunk = false): Uint8Array {
+      const bodyBytes = new TextEncoder().encode(bodyStr);
+      let sf: Uint8Array;
+      if (isChunk) {
+        const bc = Buffer.concat([
+          Buffer.from(writeBytesField(1, bodyBytes)),
+          ...(endBody ? [Buffer.from(writeVarintField(2, 1))] : []),
+        ]);
+        sf = Buffer.concat([Buffer.from(writeVarintField(1, streamId)), Buffer.from(writeBytesField(4, bc))]);
+      } else {
+        const ar = Buffer.concat([
+          Buffer.from(writeVarintField(1, status)),
+          Buffer.from(writeBytesField(3, bodyBytes)),
+          ...(endBody ? [Buffer.from(writeVarintField(4, 1))] : []),
+        ]);
+        sf = Buffer.concat([Buffer.from(writeVarintField(1, streamId)), Buffer.from(writeBytesField(3, ar))]);
+      }
+      return Buffer.from(writeBytesField(1, sf));
+    }
+
+    const museServer = http.createServer((req, res) => {
+      const chunks: Buffer[] = [];
+      req.on('data', (c) => chunks.push(c));
+      req.on('end', () => {
+        const url = req.url || '';
+        const cookie = String(req.headers.cookie || '');
+        if (url.startsWith('/api/session')) {
+          sessionStep++;
+          if (cookie.includes('hatch_sess=expired_sess') && !oneTapDone) {
+            res.writeHead(401, { 'content-type': 'application/json' });
+            res.end(JSON.stringify({ error: 'unauthorized' }));
+            return;
+          }
+          if (!wokeVm && sessionStep === 2) {
+            res.writeHead(200, { 'content-type': 'application/json' });
+            res.end(JSON.stringify({ status: 'assigned', vm_id: 'vm_muse_test', vm_name: 'vm_muse_test', vm_state: 'SLEEPING', endpoint_url: 'wss://vm_muse_test.metaaivm.com/' }));
+            return;
+          }
+          res.writeHead(200, { 'content-type': 'application/json', 'set-cookie': 'hatch_vml=fresh_vml; Path=/' });
+          res.end(JSON.stringify({ status: 'assigned', vm_id: 'vm_muse_test', vm_name: 'vm_muse_test', vm_state: 'RUNNING', endpoint_url: 'wss://vm_muse_test.metaaivm.com/' }));
+          return;
+        }
+        if (url === '/api/auth/native/restart') {
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ csrf_token: 'csrf_test_1', saved_accounts: [{ saved_account_id: 'sa_1', one_tap_available: true, display_label: 'demo@muse.ai' }] }));
+          return;
+        }
+        if (url === '/api/auth/native/one-tap-login') {
+          oneTapDone = true;
+          res.writeHead(200, { 'content-type': 'application/json', 'set-cookie': ['hatch_sess=renewed_sess_ok; Path=/', '__Host-hatch_one_tap=ot_rotated; Path=/'] });
+          res.end(JSON.stringify({ ok: true }));
+          return;
+        }
+        if (url === '/api/hatch/vm/wake') {
+          wokeVm = true;
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ ok: true }));
+          return;
+        }
+        if (url === '/api/hatch/token') {
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ token: 's0:mock_hatch_tok', notary_token: 'timeout:1999999999' }));
+          return;
+        }
+        res.writeHead(404);
+        res.end('{}');
+      });
+    });
+
+    // Attach real Noise_XX_25519_AESGCM_SHA256 WebSocket responder
+    const wsSockets = new Set<any>();
+    museServer.on('upgrade', (req, socket) => {
+      wsSockets.add(socket);
+      socket.once('close', () => wsSockets.delete(socket));
+      const wsKey = String(req.headers['sec-websocket-key'] || '');
+      const accept = crypto.createHash('sha1').update(wsKey + '258EAFA5-E914-47DA-95CA-C5AB0DC85B11').digest('base64');
+      socket.write(
+        'HTTP/1.1 101 Switching Protocols\r\n' +
+        'Upgrade: websocket\r\n' +
+        'Connection: Upgrade\r\n' +
+        `Sec-WebSocket-Accept: ${accept}\r\n\r\n`,
+      );
+
+      let buf = Buffer.alloc(0);
+      let phase = 1;
+      const sym = new NoiseSymmetricState();
+      let rePair: any = null;
+      let rsPair: any = null;
+      let clientE: Uint8Array | null = null;
+      let recvCipher: any = null;
+      let sendCipher: any = null;
+      let subStreamId = 1n;
+      let chunkSeq = 100n;
+      let q = Promise.resolve();
+
+      const sendEncrypted = async (svcResp: Uint8Array) => {
+        const frame = encodeNoiseTransportFrame(chunkSeq++, 0, 1, svcResp);
+        const enc = await sendCipher.encryptWithAd(new Uint8Array(0), frame);
+        socket.write(buildWsServerFrame(Buffer.from(enc)));
+      };
+
+      const handleClientMessage = async (payload: Buffer) => {
+        const u8 = new Uint8Array(payload.buffer, payload.byteOffset, payload.byteLength);
+        if (phase === 1) {
+          await sym.initialize();
+          clientE = new Uint8Array(u8.subarray(0, 32));
+          await sym.mixHash(clientE);
+          await sym.decryptAndHash(u8.subarray(32)); // client nonce
+          rePair = await wc.subtle.generateKey({ name: 'X25519' }, false, ['deriveBits']);
+          rsPair = await wc.subtle.generateKey({ name: 'X25519' }, false, ['deriveBits']);
+          const rePub = new Uint8Array(await wc.subtle.exportKey('raw', rePair.publicKey));
+          const rsPub = new Uint8Array(await wc.subtle.exportKey('raw', rsPair.publicKey));
+          await sym.mixHash(rePub);
+          const cPubKey = await wc.subtle.importKey('raw', clientE, { name: 'X25519' }, false, []);
+          const ee = new Uint8Array(await wc.subtle.deriveBits({ name: 'X25519', public: cPubKey }, rePair.privateKey, 256));
+          await sym.mixKey(ee);
+          const encRs = await sym.encryptAndHash(rsPub);
+          const es = new Uint8Array(await wc.subtle.deriveBits({ name: 'X25519', public: cPubKey }, rsPair.privateKey, 256));
+          await sym.mixKey(es);
+          const encPayload = await sym.encryptAndHash(new Uint8Array(0));
+          const msg2 = Buffer.concat([Buffer.from(rePub), Buffer.from(encRs), Buffer.from(encPayload)]);
+          socket.write(buildWsServerFrame(msg2));
+          phase = 2;
+          return;
+        }
+        if (phase === 2) {
+          const clientS = await sym.decryptAndHash(u8.subarray(0, 48));
+          const cSKey = await wc.subtle.importKey('raw', clientS, { name: 'X25519' }, false, []);
+          const se = new Uint8Array(await wc.subtle.deriveBits({ name: 'X25519', public: cSKey }, rePair.privateKey, 256));
+          await sym.mixKey(se);
+          await sym.decryptAndHash(u8.subarray(48));
+          const [c1, c2] = await sym.split();
+          // Initiator sends with c1 and receives with c2; responder receives with c1 and sends with c2
+          recvCipher = c1;
+          sendCipher = c2;
+          phase = 3;
+          return;
+        }
+        const dec = await recvCipher.decryptWithAd(new Uint8Array(0), u8);
+        const tf = decodeProtoFields(dec);
+        const rawSvcReq = tf.find((f) => f.fieldNum === 4)?.value;
+        if (!rawSvcReq) return;
+        const srFields = decodeProtoFields(rawSvcReq);
+        const sfBytes = srFields.find((f) => f.fieldNum === 2)?.value;
+        if (!sfBytes) return;
+        const sf = decodeProtoFields(sfBytes);
+        const streamId = (sf.find((f) => f.fieldNum === 1)?.value ?? 1n) as bigint;
+        const reqBytes = sf.find((f) => f.fieldNum === 2)?.value;
+        if (!reqBytes) return;
+        const ar = decodeProtoFields(reqBytes);
+        const reqPath = new TextDecoder().decode(ar.find((f) => f.fieldNum === 2)?.value || new Uint8Array(0));
+        const bodyRaw = new TextDecoder().decode(ar.find((f) => f.fieldNum === 4)?.value || new Uint8Array(0));
+        const body = bodyRaw ? JSON.parse(bodyRaw) : {};
+
+        if (reqPath === '/chat/subscribe') {
+          subStreamId = streamId;
+          await sendEncrypted(encodeSvcResp(streamId, 200, JSON.stringify({ status: 'ok' }) + '\n', false, false));
+          return;
+        }
+        if (reqPath === '/chat/stream') {
+          const sid = body.session_id || 's1';
+          const textItem = (body.items || []).find((it: any) => it.type === 'text');
+          const pText = String(textItem?.text || '');
+          await sendEncrypted(encodeSvcResp(streamId, 200, JSON.stringify({ session_id: sid, ok: true }), true, false));
+          if (pText.includes('图片') || pText.toLowerCase().includes('image')) {
+            await sendEncrypted(encodeSvcResp(subStreamId, 200, JSON.stringify({
+              event: 'delta.presentation',
+              payload: { session_id: sid, kind: 'image', data: { images: [{ path: 'sandbox://workspace/out/muse_img.png', mime: 'image/png' }] } },
+            }) + '\n', false, true));
+          } else if (pText.includes('视频') || pText.toLowerCase().includes('video')) {
+            await sendEncrypted(encodeSvcResp(subStreamId, 200, JSON.stringify({
+              event: 'delta.presentation',
+              payload: { session_id: sid, kind: 'video', data: { videos: [{ path: 'sandbox://workspace/out/muse_vid.mp4', mime: 'video/mp4' }] } },
+            }) + '\n', false, true));
+          } else {
+            await sendEncrypted(encodeSvcResp(subStreamId, 200, JSON.stringify({
+              event: 'delta.text_append',
+              payload: { session_id: sid, text: 'Hello from ' },
+            }) + '\n', false, true));
+            await sendEncrypted(encodeSvcResp(subStreamId, 200, JSON.stringify({
+              event: 'delta.text_append',
+              payload: { session_id: sid, text: 'Muse.ai Noise!' },
+            }) + '\n', false, true));
+            await sendEncrypted(encodeSvcResp(subStreamId, 200, JSON.stringify({
+              event: 'delta.message_done',
+              payload: { session_id: sid, status: 'completed' },
+            }) + '\n', false, true));
+          }
+          return;
+        }
+        if (reqPath === '/fs/read') {
+          const isVid = String(body.path || '').endsWith('.mp4');
+          const dataBuf = isVid ? FAKE_MP4_BUF : TINY_PNG_BUF;
+          await sendEncrypted(encodeSvcResp(streamId, 200, JSON.stringify({
+            ok: true,
+            result: { data_base64: dataBuf.toString('base64'), len: dataBuf.length, eof: true },
+          }), true, false));
+          return;
+        }
+        await sendEncrypted(encodeSvcResp(streamId, 200, JSON.stringify({ ok: true, result: { deleted: true } }), true, false));
+      };
+
+      socket.on('data', (chunk) => {
+        buf = Buffer.concat([buf, chunk]);
+        while (buf.length >= 2) {
+          const b0 = buf[0];
+          const b1 = buf[1];
+          const opcode = b0 & 0x0f;
+          const masked = Boolean(b1 & 0x80);
+          let len = b1 & 0x7f;
+          let off = 2;
+          if (len === 126) { if (buf.length < 4) return; len = buf.readUInt16BE(2); off = 4; }
+          else if (len === 127) { if (buf.length < 10) return; len = Number(buf.readBigUInt64BE(2)); off = 10; }
+          const mLen = masked ? 4 : 0;
+          if (buf.length < off + mLen + len) return;
+          const raw = Buffer.from(buf.subarray(off + mLen, off + mLen + len));
+          if (masked) {
+            const mask = buf.subarray(off, off + 4);
+            for (let i = 0; i < len; i++) raw[i] ^= mask[i & 3];
+          }
+          buf = buf.subarray(off + mLen + len);
+          if (opcode === 0x8) { socket.destroy(); return; }
+          if (opcode === 0x9) { socket.write(Buffer.from([0x8a, 0x00])); continue; }
+          if (opcode === 0x1 || opcode === 0x2) {
+            q = q.then(() => handleClientMessage(raw)).catch(() => {});
+          }
+        }
+      });
+    });
+
+    await new Promise<void>((resolve) => museServer.listen(0, '127.0.0.1', () => resolve()));
+    const mPort = (museServer.address() as any).port;
+    const mockHttpBase = `http://127.0.0.1:${mPort}`;
+    const mockWsBase = `ws://127.0.0.1:${mPort}/v1/noise`;
+
+    const app = await buildApp({ dbPath: ':memory:', disableScheduler: true });
+    try {
+      const addRes = await app.inject({
+        method: 'POST',
+        url: '/api/channels/muse-ai/accounts',
+        payload: {
+          name: 'MuseWeb 测试号',
+          credentials: {
+            cookieHeader: 'hatch_sess=expired_sess; __Host-hatch_one_tap=ot_init_1',
+            baseUrl: mockHttpBase,
+            wsEndpointOverride: mockWsBase,
+          },
+        },
+      });
+      expect(addRes.statusCode).toBe(200);
+      const maAcc = addRes.json().account;
+
+      // Test keepalive activity: triggers 401 -> One-Tap silent renewal -> VM wake -> RUNNING!
+      const actRes = await app.inject({
+        method: 'POST',
+        url: '/api/channels/muse-ai/activities/keepalive/run',
+        payload: { accountId: maAcc.id },
+      });
+      expect(actRes.statusCode).toBe(200);
+      const actPayload = actRes.json().result ?? actRes.json();
+      expect(actPayload.success).toBe(true);
+      expect(actPayload.message).toContain('One-Tap 已免密续签');
+      expect(oneTapDone).toBe(true);
+      expect(wokeVm).toBe(true);
+
+      // Test /muse-ai/v1/models flags
+      const mRes = await app.inject({ method: 'GET', url: '/muse-ai/v1/models' });
+      expect(mRes.statusCode).toBe(200);
+      const mData = mRes.json().data;
+      expect(mData.find((m: any) => m.id === 'muse-ai-image')?.supports_image_generation).toBe(true);
+      expect(mData.find((m: any) => m.id === 'muse-ai-image')?.supports_image_editing).toBe(true);
+      expect(mData.find((m: any) => m.id === 'muse-ai-video')?.supports_video_generation).toBe(true);
+
+      // Test real end-to-end Noise_XX WebSocket Chat (non-stream JSON)
+      const chatRes = await app.inject({
+        method: 'POST',
+        url: '/v1/chat/completions',
+        payload: { model: 'muse-ai-chat', stream: false, messages: [{ role: 'user', content: 'Say hello' }] },
+      });
+      expect(chatRes.statusCode).toBe(200);
+      expect(chatRes.json().choices[0].message.content).toBe('Hello from Muse.ai Noise!');
+
+      // Test real end-to-end Noise_XX WebSocket Image Generation -> /fs/read -> b64_json
+      const imgRes = await app.inject({
+        method: 'POST',
+        url: '/v1/images/generations',
+        payload: { model: 'muse-ai-image', prompt: 'A glowing paper lantern in Kyoto', size: '1024x1024' },
+      });
+      expect(imgRes.statusCode).toBe(200);
+      expect(imgRes.json().data[0].b64_json).toBe(TINY_PNG_B64);
+
+      // Test real end-to-end Noise_XX WebSocket Async Video -> poll -> MP4 content
+      const vidCreate = await app.inject({
+        method: 'POST',
+        url: '/v1/videos',
+        payload: { model: 'muse-ai-video', prompt: 'Ocean waves at sunrise', seconds: '6', size: '1280x720' },
+      });
+      expect(vidCreate.statusCode).toBe(200);
+      const vidId = vidCreate.json().id;
+      expect(vidId).toMatch(/^ma_[a-f0-9]+$/);
+
+      let polled: any = null;
+      for (let i = 0; i < 30; i++) {
+        const p = await app.inject({ method: 'GET', url: `/v1/videos/${vidId}` });
+        polled = p.json();
+        if (polled.status === 'completed' || polled.status === 'failed') break;
+        await new Promise((r) => setTimeout(r, 80));
+      }
+      expect(polled?.status).toBe('completed');
+
+      const vidContent = await app.inject({ method: 'GET', url: `/v1/videos/${vidId}/content` });
+      expect(vidContent.statusCode).toBe(200);
+      expect(vidContent.rawPayload.equals(FAKE_MP4_BUF)).toBe(true);
+    } finally {
+      for (const s of wsSockets) { try { s.destroy(); } catch {} }
+      await app.close();
+      await closeServer(museServer);
     }
   });
 });

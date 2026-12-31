@@ -7,6 +7,18 @@ All notable releases of **Channel Proxy Hub** follow [Semantic Versioning](https
 
 ---
 
+## [v1.30.0] — 2026-12-31
+
+### 新增第 41 专区：Meta Muse Web（`muse-ai` — `muse.ai`）纯协议 Noise 生图 / 音画生视频 / 对话
+
+- **纯 Node.js 零依赖 `muse.ai` Hatch Noise 协议引擎（`src/core/protocol/muse-ai-hatch.js`）**：
+  - 原生实现 `Noise_XX_25519_AESGCM_SHA256` 握手与传输加密、零依赖 Hatch Protobuf 分片编解码以及严格走账号绑定代理（Fail-Closed HTTP/HTTPS/SOCKS5h）的 RFC 6455 WebSocket 客户端，**无需浏览器进程即可直连 `wss://hatch.metaaivm.com/v1/noise`**。
+  - 完整打通纯 HTTP 会话初始化与保活链路：`GET /api/session?vm_state=live`、自动 Cookie 轮换、休眠工作区 `POST /api/hatch/vm/wake` 唤醒、遇 401 且含 `__Host-hatch_one_tap` 时触发 30/90 天静默 **One-Tap 免密续签**（`/api/auth/native/{restart,saved-accounts,one-tap-login}`）以及 `POST /api/hatch/token` 令牌签发。
+  - 完整支持三种凭据格式：`hatch_sess=...` Cookie 字符串、浏览器导出的 Cookie JSON 数组、直连 `wss://` 链接（及混合 `wss:// + Cookie` 自动续签）、`__HATCH_GATEWAY_INIT__` JSON。
+- **第 41 个一等反代专区 `muse-ai`（与 `muse` Meta Muse Code 独立并存）**：
+  - 内置 3 款一等模型：`muse-ai-chat`（流式多模态对话，原生兼容 OpenAI Chat / Anthropic Messages / OpenAI Responses）、`muse-ai-image`（Muse Image 2 文生图与多参考图编辑，经 `/fs/read` 回传 `b64_json`）、`muse-ai-video`（Muse Video 2.0 4-30 秒原生音画同步文生视频/图生视频，别名含 `muse-video` / `muse-video-2` / `muse-video-2.0`，异步返回 `ma_<hex>` 并通过 `/v1/videos/:id` 实时查进度及 `/content` 下载 MP4）。
+  - 支持粘贴 Cookie / `wss://` 入库与云端同代理浏览器登录 `https://muse.ai/login`，内置 `keepalive`（会话保活 + VM 唤醒 + One-Tap 续签）与 `check_session` 活动任务，同步接入控制台品牌徽章与媒体工坊顶部「Muse.ai」就绪栏。
+
 ## [v1.29.0] — 2026-12-31
 
 ### 内置生图与生视频模型全景补全、即梦 AI（第 40 专区）与豆包原生画图/生视频

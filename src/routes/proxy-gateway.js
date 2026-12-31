@@ -9,6 +9,7 @@ import { applyAnthropicContextManagementPreEdits, buildAnthropicCompactionChatBo
 import { aggregateCanonicalStreamToJson, formatCanonicalStreamForClient, inferJsonErrorStatus, openGatedCanonicalStream, parseUpstreamStreamToCanonical, StreamIdleTimeoutError, UpstreamStreamError, withIdleStallGuard, } from '../core/protocol/stream-translator.js';
 import { executeModelScopeAsyncImage, UncertainImageChargeError, } from '../core/protocol/modelscope-images.js';
 import { executeJimengAsyncImage, adaptJimengHistoryToOpenAiVideo, extractJimengHistoryId, extractJimengHistoryRecord, extractJimengVideoUrlFromRecord } from '../core/protocol/jimeng-media.js';
+import { executeMuseAiChatCanonical, executeMuseAiImage, startMuseAiVideoJob, getMuseAiVideoJob, getMuseAiVideoFile, isMuseAiVideoId } from '../core/protocol/muse-ai-hatch.js';
 import { readAllBuffer } from '../core/egress/account-transport.js';
 import { adaptGeminiImageResponseToOpenAi, adaptGeminiVeoOperationToOpenAi, extractGeminiVeoVideoAsset, extractMediaResourceId, parseBase64DataUrl } from '../core/protocol/multipart.js';
 import { computeOutputTps, parseCreditMultiplier } from '../db/repos/stats-repo.js';
@@ -973,7 +974,9 @@ export function registerProxyGatewayRoutes(app, deps) {
         if (!requestedModel) {
             if (isResourceOptionalModel) {
                 if (!forcedChannelId) {
-                    forcedChannelId = 'custom-api';
+                    forcedChannelId = isMuseAiVideoId(resourceId)
+                        ? 'muse-ai'
+                        : (String(resourceId || '').startsWith('jm_') ? 'jimeng' : 'custom-api');
                 }
             }
             else {
@@ -2059,6 +2062,342 @@ export function registerProxyGatewayRoutes(app, deps) {
                 syncCustomKeySlot(prepared);
                 const effReqTimeoutMs = prepared.timeoutMsOverride || requestTimeoutMs;
                 const upstreamProto = prepared.upstreamProtocol ?? 'openai-chat';
+                // ── Path A-MuseAi: Meta Muse Web (muse.ai) Pure-Protocol Noise Chat / Image / Video ──
+                if (lease.channelId === 'muse-ai') {
+                    const persistMuseCreds = (updatedCreds) => {
+                        try {
+                            deps.accountRepo.update('muse-ai', lease.account.id, { credentials: updatedCreds });
+                        } catch {}
+                    };
+                    if (upstreamProto === 'muse-ai-image') {
+                        const imgRes = await executeMuseAiImage({
+                            transport: deps.transport,
+                            account: lease.account,
+                            creds: prepared.museAiCreds,
+                            model: prepared.museAiModel || lease.upstreamModel,
+                            body: prepared.body,
+                            multipartParts: prepared.multipartParts || [],
+                            onCredentialsUpdated: persistMuseCreds,
+                            signal: abortController.signal,
+                        });
+                        const latencyMs = Date.now() - startMs;
+                        attemptsTrace.push({
+                            attempt: attempt + 1,
+                            routeModel: lease.routeTargetModel || lease.upstreamModel,
+                            outboundModel: lease.outboundModel || lease.upstreamModel,
+                            channelId: lease.channelId,
+                            accountId: lease.account.id,
+                            accountName: lease.account.name,
+                            proxyLabel,
+                            statusCode: imgRes.status,
+                            latencyMs,
+                            error: imgRes.status >= 400 ? JSON.stringify(imgRes.data).slice(0, 200) : null,
+                            stickyHit: lease.stickyHit,
+                        });
+                        const imgRecord = {
+                            channelId: lease.channelId,
+                            accountId: lease.account.id,
+                            proxyId: lease.account.proxyId,
+                            proxyLabel,
+                            model: requestedModel,
+                            upstreamModel: lease.upstreamModel,
+                            routeSource,
+                            statusCode: imgRes.status,
+                            inputTokens: 0,
+                            outputTokens: 0,
+                            cachedTokens: 0,
+                            latencyMs,
+                            ttftMs: latencyMs,
+                            apiKeyId: apiKey?.id ?? null,
+                            apiKeyName: auth?.keyLabel ?? null,
+                            isTest,
+                            stickyHit: lease.stickyHit,
+                            attemptsCount: attemptsTrace.length,
+                            trace: [...attemptsTrace],
+                            disguiseReport: prepared.disguiseReport,
+                            errorMsg: imgRes.status >= 400 ? JSON.stringify(imgRes.data).slice(0, 200) : null,
+                            outputTps: null,
+                            debugReqJson: shouldCaptureDebug(imgRes.status >= 400) ? buildRedactedDebugReq(prepared, inboundSnapshot) : null,
+                            debugResJson: shouldCaptureDebug(imgRes.status >= 400) ? buildRedactedDebugRes(imgRes.status, imgRes.data) : null,
+                        };
+                        if (imgRes.status >= 200 && imgRes.status < 300) {
+                            safeRecordRequest(imgRecord, apiKey);
+                            if (lease.account.lastError) {
+                                try { deps.accountRepo.update(lease.channelId, lease.account.id, { lastError: null }); } catch {}
+                            }
+                            exposeHeaders(reply.code(imgRes.status), attemptsTrace.length).send(imgRes.data);
+                            return;
+                        }
+                        const imgErrSnippet = JSON.stringify(imgRes.data ?? '').slice(0, 300);
+                        const imgErrKind = classifyChatError(imgRes.status, imgRes.data);
+                        if (isFatal4xxError(imgRes.status, imgErrKind) &&
+                            imgRes.status !== 403 &&
+                            !(attempt + 1 < maxAttempts && hasRouteFailoverCandidate(lease, imgRes.status, imgErrKind))) {
+                            safeRecordRequest(imgRecord, apiKey);
+                            releaseOutcome = { cancelled: true, breakSticky: true };
+                            exposeHeaders(reply.code(imgRes.status), attemptsTrace.length).send(imgRes.data);
+                            return;
+                        }
+                        pendingFailureRecord = imgRecord;
+                        excludeChannelIfScopedFatal(lease, imgRes.status, imgErrKind);
+                        excludedAccountIds.add(lease.account.id);
+                        rememberRetry(imgRes.status, imgRes.headers);
+                        lastErrorStatus = imgRes.status;
+                        lastErrorBody = imgRes.data;
+                        releaseOutcome = buildFailureReleaseOutcome(pod, imgRes.status, imgErrKind, imgRes.data, imgRes.headers, imgErrSnippet);
+                        if (!shouldRetryError(imgRes.status, imgErrKind, attempt, lease, imgErrSnippet))
+                            break;
+                        scheduleRetry(imgErrKind);
+                        continue;
+                    }
+                    if (upstreamProto === 'muse-ai-video-create') {
+                        const job = startMuseAiVideoJob({
+                            transport: deps.transport,
+                            account: lease.account,
+                            creds: prepared.museAiCreds,
+                            model: prepared.museAiModel || lease.upstreamModel,
+                            body: prepared.body,
+                            multipartParts: prepared.multipartParts || [],
+                            onCredentialsUpdated: persistMuseCreds,
+                        });
+                        rememberResourceAffinity('videos', job.id, {
+                            channelId: lease.channelId,
+                            accountId: lease.account.id,
+                            model: lease.upstreamModel,
+                            seconds: job.seconds,
+                            size: job.size,
+                        });
+                        const latencyMs = Date.now() - startMs;
+                        attemptsTrace.push({
+                            attempt: attempt + 1,
+                            routeModel: lease.routeTargetModel || lease.upstreamModel,
+                            outboundModel: lease.outboundModel || lease.upstreamModel,
+                            channelId: lease.channelId,
+                            accountId: lease.account.id,
+                            accountName: lease.account.name,
+                            proxyLabel,
+                            statusCode: 200,
+                            latencyMs,
+                            stickyHit: lease.stickyHit,
+                        });
+                        safeRecordRequest({
+                            channelId: lease.channelId,
+                            accountId: lease.account.id,
+                            proxyId: lease.account.proxyId,
+                            proxyLabel,
+                            model: requestedModel,
+                            upstreamModel: lease.upstreamModel,
+                            routeSource,
+                            statusCode: 200,
+                            inputTokens: 0,
+                            outputTokens: 0,
+                            cachedTokens: 0,
+                            latencyMs,
+                            ttftMs: latencyMs,
+                            apiKeyId: apiKey?.id ?? null,
+                            apiKeyName: auth?.keyLabel ?? null,
+                            isTest,
+                            stickyHit: lease.stickyHit,
+                            attemptsCount: attemptsTrace.length,
+                            trace: [...attemptsTrace],
+                            disguiseReport: `${prepared.disguiseReport} [Async Video Job]`,
+                            errorMsg: null,
+                            outputTps: null,
+                            debugReqJson: shouldCaptureDebug(false) ? buildRedactedDebugReq(prepared, inboundSnapshot) : null,
+                            debugResJson: shouldCaptureDebug(false) ? buildRedactedDebugRes(200, job) : null,
+                        }, apiKey);
+                        exposeHeaders(reply.code(200), attemptsTrace.length).send(job);
+                        return;
+                    }
+                    if (upstreamProto === 'muse-ai-video-poll') {
+                        const vid = prepared.museAiMeta?.videoId || resourceId;
+                        const job = getMuseAiVideoJob(vid);
+                        if (!job) {
+                            exposeHeaders(reply.code(404), attemptsTrace.length + 1).send(formatProtocolError(protocol, `未找到 Muse.ai 视频任务 ${vid} 或已过期`, 'not_found_error'));
+                            return;
+                        }
+                        exposeHeaders(reply.code(200), attemptsTrace.length + 1).send(job);
+                        return;
+                    }
+                    if (upstreamProto === 'muse-ai-video-content') {
+                        const vid = prepared.museAiMeta?.videoId || resourceId;
+                        const vFile = getMuseAiVideoFile(vid);
+                        if (vFile.status !== 200) {
+                            exposeHeaders(reply.code(vFile.status), attemptsTrace.length + 1).send(formatProtocolError(protocol, vFile.error, vFile.status === 409 ? 'invalid_request_error' : 'server_error', vFile.status === 409 ? 'video_not_ready' : undefined));
+                            return;
+                        }
+                        leaseTransferredToStream = true;
+                        const safeFileId = String(vid || 'muse-ai-video').replace(/[^A-Za-z0-9._-]/g, '_').slice(0, 64);
+                        const outHeaders = {
+                            'Content-Type': vFile.mimeType || 'video/mp4',
+                            'Content-Length': String(vFile.size),
+                            'Content-Disposition': `inline; filename="${safeFileId}.mp4"`,
+                            'X-Content-Type-Options': 'nosniff',
+                            'Access-Control-Allow-Origin': '*',
+                            'X-CPH-Request-Id': cphRequestId,
+                            'X-CPH-Channel': lease.channelId,
+                            'X-CPH-Account': encodeURIComponent(lease.account.name),
+                        };
+                        try {
+                            reply.hijack();
+                            reply.raw.writeHead(200, outHeaders);
+                            for await (const chunk of vFile.createStream()) {
+                                if (reply.raw.destroyed || abortController.signal.aborted) break;
+                                if (!reply.raw.write(chunk)) await new Promise((r) => reply.raw.once('drain', r));
+                            }
+                        }
+                        finally {
+                            try { if (!reply.raw.writableEnded) reply.raw.end(); } catch {}
+                            detachPreStreamListeners();
+                            deps.router.unregisterInFlightRequest(inFlightId);
+                            deps.router.releaseLease(lease.leaseId, { ok: true, latencyMs: Date.now() - startMs });
+                        }
+                        return;
+                    }
+                    if (upstreamProto === 'muse-ai-chat') {
+                        const rawMuseEvents = executeMuseAiChatCanonical({
+                            transport: deps.transport,
+                            account: lease.account,
+                            creds: prepared.museAiCreds,
+                            body: prepared.body,
+                            onCredentialsUpdated: persistMuseCreds,
+                            signal: abortController.signal,
+                            timeoutMs: effReqTimeoutMs,
+                        });
+                        let gatedMuse;
+                        try {
+                            gatedMuse = await openGatedCanonicalStream(rawMuseEvents);
+                        } catch (mErr) {
+                            const mStatus = Number(mErr?.status || mErr?.statusCode) || (mErr?.code === 'MUSE_AUTH_EXPIRED' ? 401 : 502);
+                            const mBody = formatProtocolError(protocol, mErr?.message || 'Muse.ai 纯协议对话失败', mStatus === 401 ? 'authentication_error' : 'server_error');
+                            const mKind = classifyChatError(mStatus, mBody);
+                            pendingFailureRecord = {
+                                channelId: lease.channelId,
+                                accountId: lease.account.id,
+                                proxyId: effectiveProxyId,
+                                proxyLabel,
+                                model: requestedModel,
+                                upstreamModel: lease.upstreamModel,
+                                routeSource,
+                                statusCode: mStatus,
+                                inputTokens: 0,
+                                outputTokens: 0,
+                                cachedTokens: 0,
+                                latencyMs: Date.now() - startMs,
+                                ttftMs: null,
+                                outputTps: null,
+                                apiKeyId: apiKey?.id ?? null,
+                                apiKeyName: auth?.keyLabel ?? null,
+                                isTest,
+                                stickyHit: lease.stickyHit,
+                                attemptsCount: attemptsTrace.length + 1,
+                                trace: [...attemptsTrace],
+                                disguiseReport: prepared.disguiseReport,
+                                errorMsg: String(mErr?.message || 'Muse.ai chat error').slice(0, 300),
+                                debugReqJson: shouldCaptureDebug(true) ? buildRedactedDebugReq(prepared, inboundSnapshot) : null,
+                                debugResJson: shouldCaptureDebug(true) ? buildRedactedDebugRes(mStatus, mBody) : null,
+                            };
+                            excludedAccountIds.add(lease.account.id);
+                            lastErrorStatus = mStatus;
+                            lastErrorBody = mBody;
+                            releaseOutcome = buildFailureReleaseOutcome(pod, mStatus, mKind, mBody, {}, String(mErr?.message || ''));
+                            if (!shouldRetryError(mStatus, mKind, attempt, lease, String(mErr?.message || '')))
+                                break;
+                            scheduleRetry(mKind);
+                            continue;
+                        }
+                        const museTtftMs = Date.now() - startMs;
+                        const museFormatOpts = { fallbackInputTokens: ctxEst.estInputTokens };
+                        if (!clientWantsStream) {
+                            const { payload, usage, reconstructed } = await aggregateCanonicalStreamToJson(protocol, gatedMuse.stream, requestedModel, museFormatOpts);
+                            const latencyMs = Date.now() - startMs;
+                            const outputTps = computeOutputTps(usage.output, latencyMs, museTtftMs);
+                            attemptsTrace.push({
+                                attempt: attempt + 1,
+                                routeModel: lease.routeTargetModel || lease.upstreamModel,
+                                outboundModel: lease.outboundModel || lease.upstreamModel,
+                                channelId: lease.channelId,
+                                accountId: lease.account.id,
+                                accountName: lease.account.name,
+                                proxyLabel,
+                                statusCode: 200,
+                                latencyMs,
+                                stickyHit: lease.stickyHit,
+                            });
+                            safeRecordRequest({
+                                channelId: lease.channelId,
+                                accountId: lease.account.id,
+                                proxyId: effectiveProxyId,
+                                proxyLabel,
+                                model: requestedModel,
+                                upstreamModel: lease.upstreamModel,
+                                routeSource,
+                                statusCode: 200,
+                                inputTokens: usage.input,
+                                outputTokens: usage.output,
+                                cachedTokens: usage.cached,
+                                latencyMs,
+                                ttftMs: museTtftMs,
+                                outputTps,
+                                apiKeyId: apiKey?.id ?? null,
+                                apiKeyName: auth?.keyLabel ?? null,
+                                isTest,
+                                stickyHit: lease.stickyHit,
+                                attemptsCount: attemptsTrace.length,
+                                creditMultiplier: resolveCreditMultiplier(lease),
+                                trace: [...attemptsTrace],
+                                disguiseReport: prepared.disguiseReport,
+                                errorMsg: null,
+                                debugReqJson: shouldCaptureDebug(false) ? buildRedactedDebugReq(prepared, inboundSnapshot) : null,
+                                debugResJson: shouldCaptureDebug(false) ? buildRedactedDebugRes(200, payload, { streamed: false, ttftMs: museTtftMs, latencyMs, outputTps, usage, reconstructed }) : null,
+                            }, apiKey);
+                            exposeHeaders(reply.code(200), attemptsTrace.length).send(payload);
+                            return;
+                        }
+                        leaseTransferredToStream = true;
+                        const usageState = { input: 0, output: 0, cached: 0 };
+                        const streamCapture = { text: '', reasoning: '', toolCalls: [], finishReason: '' };
+                        const formattedOut = formatCanonicalStreamForClient(protocol, gatedMuse.stream, requestedModel, (u) => {
+                            usageState.input = u.input;
+                            usageState.output = u.output;
+                            usageState.cached = u.cached;
+                        }, streamCapture, museFormatOpts);
+                        await pipeFormattedStreamToReply({
+                            stream: formattedOut,
+                            req,
+                            reply,
+                            abortController,
+                            detachPreStreamListeners,
+                            getAbortState: () => ({ clientDisconnected, adminAborted, idleStalled }),
+                            inFlightId,
+                            lease,
+                            effectiveProxyId,
+                            proxyLabel,
+                            requestedModel,
+                            protocol,
+                            routeSource,
+                            disguiseReport: prepared.disguiseReport,
+                            effectiveReasoning: '',
+                            preparedForDebug: prepared,
+                            inboundForDebug: inboundSnapshot,
+                            streamCapture,
+                            shouldCaptureDebug,
+                            startMs,
+                            ttftMs: museTtftMs,
+                            usageState,
+                            apiKey,
+                            keyLabel: auth?.keyLabel ?? null,
+                            isTest: Boolean(isTest),
+                            priorAttempts: attemptsTrace,
+                            idleStallMs,
+                            keepaliveSec: streamKeepaliveSec,
+                            creditMultiplier: resolveCreditMultiplier(lease),
+                            customKeySlot: activeCustomKeySlot,
+                            cphRequestId,
+                        });
+                        return;
+                    }
+                }
                 // ── Path A-Jimeng: 即梦 AI Async Image Generation ──────────
                 if (isImageReq && lease.channelId === 'jimeng') {
                     const imgRes = await executeJimengAsyncImage({

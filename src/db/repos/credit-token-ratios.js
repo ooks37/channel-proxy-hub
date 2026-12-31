@@ -282,6 +282,14 @@ export const CHANNEL_BILLING_PROFILES = {
         outputWeight: 4,
         note: '即梦 AI（jimeng.jianying.com）：每日签到赠送免费积分，支持 Seedream 4.0/3.1 文生图与 Seedance 3.0 文生视频',
     },
+    'muse-ai': {
+        billingKind: 'free_quota',
+        billingUnit: 'Muse 额度',
+        isFree: true,
+        cacheWeight: 0.1,
+        outputWeight: 4,
+        note: 'Meta Muse Web（muse.ai）：纯协议 Noise 隧道支持 Muse Image 2 文生图/改图、Muse Video 2.0 音画视频与多模态对话',
+    },
     'custom-api': {
         billingKind: 'custom',
         billingUnit: '自定义/余额',

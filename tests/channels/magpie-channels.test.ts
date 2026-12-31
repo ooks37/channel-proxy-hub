@@ -52,7 +52,7 @@ const NEW_CHANNELS = [
 describe('Magpie Reverse-Proxy Channel Expansion (11 pods)', () => {
   it('registers all 11 new pods in CHANNEL_IDS and registry with valid meta/loginModes/defaultModels', () => {
     const registry = createChannelRegistry({ requestJson: vi.fn() } as any);
-    expect(CHANNEL_IDS.length).toBe(40);
+    expect(CHANNEL_IDS.length).toBe(41);
     for (const cid of NEW_CHANNELS) {
       expect(CHANNEL_IDS).toContain(cid);
       const pod = (registry as any)[cid];

@@ -38,6 +38,7 @@ export const CHANNEL_IDS = [
     'factory',
     'nous',
     'jimeng',
+    'muse-ai',
     'custom-api',
 ];
 export function isChannelId(value) {

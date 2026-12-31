@@ -40,6 +40,8 @@ import { fetchFactoryWhoami, initFactoryDeviceLogin, parseFactoryAuthInput, poll
 import { initNousDeviceLogin, parseNousAuthInput, pollNousDeviceLogin } from '../../channels/nous/index.js';
 import { parseJimengSessionInput } from '../../channels/jimeng/index.js';
 import { JIMENG_ORIGIN } from '../../core/protocol/jimeng-media.js';
+import { parseMuseAiAuthInput } from '../../channels/muse-ai/index.js';
+import { MUSE_AI_ORIGIN } from '../../core/protocol/muse-ai-hatch.js';
 import { RemoteBrowserManager, } from './remote-browser-session.js';
 /**
  * Guard against legacy/shared UI state leaking OpenCode Zen's default baseUrl
@@ -493,6 +495,7 @@ export class RemoteLoginManager {
             const incomingOcKey = channelId === 'opencode' ? String(creds.apiKey || '').trim() : '';
             const incomingExtraKey = channelId === 'officeace' ? String(creds.accountId || creds.modelAppKey || '').trim()
                 : (channelId === 'doubao' || channelId === 'doubao-work' || channelId === 'jimeng') ? String(creds.sessionid || '').trim()
+                    : channelId === 'muse-ai' ? String(creds.vmId || creds.hatchSess || creds.wsUrl || '').trim()
                     : channelId === 'stepcode' ? String(creds.apiKey || '').trim()
                         : channelId === 'kimi-work' ? String(creds.workToken || '').trim() : channelId === 'kiro' ? String(creds.profileArn || creds.refreshToken || '').trim() : channelId === 'aws-quick' ? String(creds.email || creds.actorArn || creds.awsAccountId || '').trim() : channelId === 'phanthy-work' ? String(creds.accountUuid || creds.email || creds.refreshToken || '').trim() : channelId === 'bohrium' ? String(creds.uid || creds.apiKey || creds.brmToken || '').trim() : channelId === 'codex' ? String(creds.chatgptUserId || creds.accountId || creds.email || creds.refreshToken || '').trim() : channelId === 'antigravity' ? String(creds.email || creds.projectId || creds.refreshToken || '').trim() : channelId === 'gemini' ? String(creds.psid || extractCookieValue(creds.cookieHeader || '', '__Secure-1PSID') || creds.email || '').trim()
                             : ['muse', 'github-copilot', 'minimax-code-cn', 'minimax-code-intl', 'mobook', 'meoo', 'bailucode', 'opendesign', 'cline', 'factory', 'nous'].includes(channelId)
@@ -507,6 +510,7 @@ export class RemoteLoginManager {
                     const accOcKey = channelId === 'opencode' ? String(c.apiKey || '').trim() : '';
                     const accExtraKey = channelId === 'officeace' ? String(c.accountId || c.modelAppKey || '').trim()
                         : (channelId === 'doubao' || channelId === 'doubao-work' || channelId === 'jimeng') ? String(c.sessionid || '').trim()
+                            : channelId === 'muse-ai' ? String(c.vmId || c.hatchSess || c.wsUrl || '').trim()
                             : channelId === 'stepcode' ? String(c.apiKey || '').trim()
                                 : channelId === 'kimi-work' ? String(c.workToken || '').trim() : channelId === 'kiro' ? String(c.profileArn || c.refreshToken || '').trim() : channelId === 'aws-quick' ? String(c.email || c.actorArn || c.awsAccountId || '').trim() : channelId === 'phanthy-work' ? String(c.accountUuid || c.email || c.refreshToken || '').trim() : channelId === 'bohrium' ? String(c.uid || c.apiKey || c.brmToken || '').trim() : channelId === 'codex' ? String(c.chatgptUserId || c.accountId || c.email || c.refreshToken || '').trim() : channelId === 'antigravity' ? String(c.email || c.projectId || c.refreshToken || '').trim() : channelId === 'gemini' ? String(c.psid || extractCookieValue(c.cookieHeader || '', '__Secure-1PSID') || c.email || '').trim()
                                     : ['muse', 'github-copilot', 'minimax-code-cn', 'minimax-code-intl', 'mobook', 'meoo', 'bailucode', 'opendesign', 'cline', 'factory', 'nous'].includes(channelId)
@@ -1433,6 +1437,23 @@ export class RemoteLoginManager {
             }
             maxConcurrency = 2;
         }
+        else if (input.channelId === 'muse-ai') {
+            const parsed = parseMuseAiAuthInput({
+                sessionJson: input.sessionJson || rawToken,
+                cookieHeader: input.cookieHeader || '',
+                accessToken: input.accessToken || '',
+                baseUrl: input.baseUrl || '',
+            });
+            if (!parsed.hasCredential) {
+                throw new Error('Muse.ai 必须提供包含 hatch_sess= 的 Cookie / Cookie JSON 或 wss:// 链接');
+            }
+            credentials = parsed.credentials;
+            if (!input.accountName?.trim() && derivedName === defaultName) {
+                const suffix = String(credentials.vmId || credentials.hatchSess || 'web').slice(-6);
+                derivedName = `Muse.ai-${suffix}`;
+            }
+            maxConcurrency = 2;
+        }
         else if (input.channelId === 'mobook') {
             const parsed = parseMoBookAuthInput({
                 sessionJson: input.sessionJson || (rawToken.startsWith('{') ? rawToken : ''),
@@ -2347,6 +2368,9 @@ export class RemoteLoginManager {
         }
         if (input.channelId === 'jimeng') {
             return this.startJimengBrowserLogin(input, loginId, defaultName, now, expiresAt, exitLabel, proxy);
+        }
+        if (input.channelId === 'muse-ai') {
+            return this.startMuseAiBrowserLogin(input, loginId, defaultName, now, expiresAt, exitLabel, proxy);
         }
         if (input.channelId === 'codex') {
             return this.startCodexOAuthLogin(input, loginId, defaultName, now, expiresAt, exitLabel, proxy);
@@ -6057,6 +6081,87 @@ export class RemoteLoginManager {
                 if (internal.finalizing) {
                     session.status = 'failed';
                     session.error = err?.message || '即梦 AI Cookie 解析失败';
+                    session._internal = undefined;
+                    void this.browserManager.close(session.loginId, '登录失败');
+                }
+            } finally {
+                if (session._internal) session._internal.polling = false;
+            }
+        }, 2000);
+        this.timers.set(loginId, timer);
+        return this.publicSession(session);
+    }
+    async startMuseAiBrowserLogin(input, loginId, defaultName, now, expiresAt, exitLabel, proxy) {
+        const loginUrl = `${MUSE_AI_ORIGIN}/login`;
+        const session = {
+            loginId,
+            channelId: 'muse-ai',
+            mode: 'browser',
+            proxyMode: input.proxyMode,
+            proxyId: input.proxyId,
+            accountName: defaultName,
+            status: 'pending',
+            authUrl: loginUrl,
+            exitLabel,
+            hint: `正在通过 ${exitLabel} 打开 Muse.ai (https://muse.ai/login)…`,
+            createdAt: now,
+            expiresAt,
+            _internal: { polling: false, finalizing: false },
+        };
+        this.sessions.set(loginId, session);
+        try {
+            await this.openCloudBrowser('muse-ai', loginId);
+            session.hint = `云端隔离浏览器已打开 Muse.ai：请完成 Meta 登录，进入对话页后将自动捕获 hatch_sess 与 One-Tap 续签凭据入库…`;
+        } catch (err) {
+            this.sessions.delete(loginId);
+            throw err;
+        }
+        const timer = setInterval(async () => {
+            if (session.status !== 'pending') { this.stopTimer(session); return; }
+            if (Date.now() > session.expiresAt) {
+                this.stopTimer(session);
+                session.status = 'failed';
+                session.error = 'Muse.ai 云端浏览器登录已超时，请重新发起';
+                session._internal = undefined;
+                void this.browserManager.close(session.loginId, '登录超时');
+                return;
+            }
+            const internal = session._internal;
+            if (!internal || internal.polling || internal.finalizing) return;
+            internal.polling = true;
+            try {
+                const browser = this.browserManager.get(session.loginId);
+                if (!browser || browser.isClosed) return;
+                const rawCookies = await browser.getCookies();
+                const museCookies = (Array.isArray(rawCookies) ? rawCookies : []).filter((c) => {
+                    const dom = String(c?.domain || '').toLowerCase();
+                    return dom.includes('muse.ai') && String(c?.value || '').trim();
+                });
+                const sessCookie = museCookies.find((c) => c.name === 'hatch_sess');
+                if (!sessCookie?.value) return;
+                internal.finalizing = true;
+                this.stopTimer(session);
+                const parsed = parseMuseAiAuthInput(JSON.stringify(museCookies));
+                if (!parsed.hasCredential) throw new Error('捕获的 Muse.ai Cookie 缺少 hatch_sess');
+                const derivedName = session.accountName.startsWith('muse-ai-')
+                    ? `Muse.ai-${String(parsed.credentials.hatchSess || '').slice(-6)}`
+                    : session.accountName;
+                const account = this.upsertAccountByIdentity('muse-ai', {
+                    name: derivedName,
+                    proxyMode: session.proxyMode,
+                    proxyId: session.proxyId,
+                    maxConcurrency: 2,
+                    credentials: parsed.credentials,
+                });
+                session.status = 'completed';
+                session.accountId = account.id;
+                session._internal = undefined;
+                void this.browserManager.close(session.loginId, 'Muse.ai 登录成功');
+                this.onAccountCreated?.('muse-ai', account.id);
+            } catch (err) {
+                if (internal.finalizing) {
+                    session.status = 'failed';
+                    session.error = err?.message || 'Muse.ai Cookie 解析失败';
                     session._internal = undefined;
                     void this.browserManager.close(session.loginId, '登录失败');
                 }

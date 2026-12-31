@@ -485,6 +485,26 @@ export function evaluateAccountRenewal(acc) {
             tokenExpiresAt: null,
         };
     }
+    if (channelId === 'muse-ai') {
+        const hasCookie = Boolean(str('hatchSess') || str('cookieHeader'));
+        const hasWss = Boolean(str('wsUrl'));
+        const hasOneTap = Boolean(c.hasOneTap || str('cookieHeader').includes('__Host-hatch_one_tap='));
+        return {
+            channelSupportsRefresh: hasCookie,
+            renewable: hasCookie,
+            status: (hasCookie || hasWss) ? (hasOneTap ? 'renewable' : 'permanent') : 'missing_material',
+            badge: hasOneTap ? 'Cookie+One-Tap' : (hasCookie ? 'hatch_sess Cookie' : (hasWss ? '直连 wss://' : '缺少凭据')),
+            method: hasOneTap ? 'Muse.ai Cookie + One-Tap 30/90d 自动续签' : (hasCookie ? 'Muse.ai hatch_sess Cookie' : 'Muse.ai 直连 Noise WebSocket'),
+            detail: hasOneTap
+                ? '已含 hatch_sess 与 __Host-hatch_one_tap，支持纯协议 Noise 对话/生图/生视频、VM 唤醒与 30/90 天静默续签'
+                : hasCookie
+                    ? '已配 hatch_sess Cookie，支持纯协议 Noise 对话/生图/生视频与定时 VM 保活'
+                    : hasWss
+                        ? '直连 wss:// 链接模式（约 20 小时有效，建议补充 hatch_sess Cookie 以自动续期）'
+                        : '缺少凭据，请粘贴 muse.ai Cookie (hatch_sess=...) 或使用云端浏览器登录',
+            tokenExpiresAt: null,
+        };
+    }
     if (channelId === 'meoo') {
         const hasAk = Boolean(str('apiKey'));
         const hasPak = Boolean(str('projectAk'));
