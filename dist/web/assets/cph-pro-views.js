@@ -1,10 +1,10 @@
-import { quotaLines, quotaWindow } from './cph-quota-windows.js?v=1.36.0';
-import { AddRoute } from './cph-add-route.js?v=1.36.0';
-import { healthPanel } from './cph-update-health.js?v=1.36.0';
-import { createVisibility } from './cph-visibility.js?v=1.36.0';
+import { quotaLines, quotaWindow } from './cph-quota-windows.js?v=1.37.0';
+import { AddRoute } from './cph-add-route.js?v=1.37.0';
+import { healthPanel } from './cph-update-health.js?v=1.37.0';
+import { createVisibility } from './cph-visibility.js?v=1.37.0';
 /* Auto-compiled via @vue/compiler-sfc 3.5.46 */
-import { create_CreditTokenRatioTab } from './cph-ratio-calc.js?v=1.36.0';
-export { create_GlobalRouterView } from './cph-router-pro.js?v=1.36.0';
+import { create_CreditTokenRatioTab } from './cph-ratio-calc.js?v=1.37.0';
+export { create_GlobalRouterView } from './cph-router-pro.js?v=1.37.0';
 // ── Shared UX helpers (single source for version / units / danger confirms / skeleton / pager) ──
 function checkinOutcome(res) {
   return `本次成功 ${res.totalSucceeded || 0} · 今日已完成 ${res.skippedAlreadyDone || 0} · 无活动或不适用 ${res.totalSkipped || 0} · 暂缓 ${res.totalDeferred || 0} · 失败 ${res.totalFailed || 0}`;
@@ -8029,6 +8029,22 @@ export function create_CreditsHubView() {
         return map;
       });
 
+      const isAuthOrRiskAcc = (a) => {
+        const code = a?.diagnosis?.code;
+        return code === 'risk_blocked' || code === 'auth_401' || code === 'token_revoked' || Boolean(quarantineByAccId.value[a.accountId]);
+      };
+      const isOtherIssueAcc = (a) => {
+        const code = a?.diagnosis?.code;
+        return Boolean(code && code !== 'healthy' && code !== 'manual_disabled' && !isAuthOrRiskAcc(a));
+      };
+      const diagPillClass = (d) => {
+        if (!d) return 'slate';
+        if (d.severity === 'danger') return 'red';
+        if (d.severity === 'warn') return 'amber';
+        if (d.severity === 'ok') return 'green';
+        return 'slate';
+      };
+
       // Account status filter counts
       const accountFilterCounts = computed(() => {
         const all = rawAccountList.value;
@@ -8039,6 +8055,8 @@ export function create_CreditsHubView() {
           low: all.filter((a) => a.isLow).length,
           unsynced: all.filter((a) => !a.unlimited && a.remainCredits == null).length,
           disabled: all.filter((a) => !a.enabled).length,
+          authRisk: all.filter((a) => isAuthOrRiskAcc(a)).length,
+          otherIssue: all.filter((a) => isOtherIssueAcc(a)).length,
           quarantined: all.filter((a) => !a.enabled && Boolean(qMap[a.accountId])).length,
         };
       });
@@ -8056,6 +8074,10 @@ export function create_CreditsHubView() {
           rows = rows.filter((a) => !a.unlimited && a.remainCredits == null);
         } else if (accountStatusFilter.value === 'disabled') {
           rows = rows.filter((a) => !a.enabled);
+        } else if (accountStatusFilter.value === 'auth_risk') {
+          rows = rows.filter((a) => isAuthOrRiskAcc(a));
+        } else if (accountStatusFilter.value === 'other_issue') {
+          rows = rows.filter((a) => isOtherIssueAcc(a));
         } else if (accountStatusFilter.value === 'quarantined') {
           const qMap = quarantineByAccId.value;
           rows = rows.filter((a) => !a.enabled && Boolean(qMap[a.accountId]));
@@ -8065,7 +8087,9 @@ export function create_CreditsHubView() {
           rows = rows.filter((a) =>
             String(a.accountName || '').toLowerCase().includes(q) ||
             String(a.channelId || '').toLowerCase().includes(q) ||
-            String(a.planName || '').toLowerCase().includes(q)
+            String(a.planName || '').toLowerCase().includes(q) ||
+            String(a.diagnosis?.label || '').toLowerCase().includes(q) ||
+            String(a.diagnosis?.reason || '').toLowerCase().includes(q)
           );
         }
         if (creditSort.value === 'runnable-desc') {
@@ -8764,6 +8788,8 @@ export function create_CreditsHubView() {
                             ['expiring', `临期预警 (${fCnt.expiring})`],
                             ['low', `余额偏低 (${fCnt.low})`],
                             ['unsynced', `待同步 (${fCnt.unsynced})`],
+                            ...(fCnt.authRisk > 0 ? [['auth_risk', `401 / 风控 (${fCnt.authRisk})`]] : []),
+                            ...(fCnt.otherIssue > 0 ? [['other_issue', `代理 / 异常 (${fCnt.otherIssue})`]] : []),
                             ['disabled', `已停用 (${fCnt.disabled})`],
                             ...(fCnt.quarantined > 0 ? [['quarantined', `隔断池 (${fCnt.quarantined})`]] : []),
                           ].map(([id, lbl]) => h('button', {
@@ -8777,13 +8803,13 @@ export function create_CreditsHubView() {
                           h('input', {
                             type: 'text',
                             class: 'input cph-cr-search',
-                            placeholder: '搜账号名 / 渠道 / 套餐...',
+                            placeholder: '搜账号名 / 渠道 / 401 / 风控原因...',
                             value: accountSearch.value,
                             onInput: (ev) => { accountSearch.value = ev.target.value; },
                           }),
                         ]),
                       ]),
-                      quarantineData.value && ((quarantineData.value.summary?.total || 0) > 0 || (quarantineData.value.summary?.recoveredCount || 0) > 0)
+                      quarantineData.value && ((quarantineData.value.summary?.total || 0) > 0 || (quarantineData.value.summary?.recoveredCount || 0) > 0 || (quarantineData.value.issueSummary?.totalIssues || 0) > 0)
                         ? h('div', {
                             style: {
                               display: 'flex',
@@ -8800,13 +8826,24 @@ export function create_CreditsHubView() {
                             },
                           }, [
                             h('div', { class: 'row', style: { gap: '8px', 'flex-wrap': 'wrap', 'align-items': 'center' } }, [
-                              h('strong', { style: { color: 'var(--ink)' } }, '风控 / 401 隔断池'),
-                              h('span', { class: 'pill amber tabular' }, `隔断中 ${quarantineData.value.summary?.total ?? 0}`),
-                              (quarantineData.value.summary?.riskBlocked || 0) > 0
-                                ? h('span', { class: 'pill red tabular' }, `风控 ${quarantineData.value.summary.riskBlocked}`)
+                              h('strong', { style: { color: 'var(--ink)' } }, '风控 / 401 隔断池与异常账号监控'),
+                              (quarantineData.value.issueSummary?.riskBlocked || quarantineData.value.summary?.riskBlocked || 0) > 0
+                                ? h('span', { class: 'pill red tabular' }, `风控封控 ${quarantineData.value.issueSummary?.riskBlocked || quarantineData.value.summary?.riskBlocked}`)
                                 : null,
-                              (quarantineData.value.summary?.auth401 || 0) > 0
-                                ? h('span', { class: 'pill slate tabular' }, `401 失效 ${quarantineData.value.summary.auth401}`)
+                              (quarantineData.value.issueSummary?.auth401 || quarantineData.value.summary?.auth401 || 0) > 0
+                                ? h('span', { class: 'pill red tabular' }, `401 失效 ${quarantineData.value.issueSummary?.auth401 || quarantineData.value.summary?.auth401}`)
+                                : null,
+                              (quarantineData.value.issueSummary?.tokenRevoked || 0) > 0
+                                ? h('span', { class: 'pill red tabular' }, `令牌吊销 ${quarantineData.value.issueSummary.tokenRevoked}`)
+                                : null,
+                              (quarantineData.value.issueSummary?.proxyBlocked || 0) > 0
+                                ? h('span', { class: 'pill amber tabular' }, `代理阻断 ${quarantineData.value.issueSummary.proxyBlocked}`)
+                                : null,
+                              (quarantineData.value.issueSummary?.captchaRequired || 0) > 0
+                                ? h('span', { class: 'pill amber tabular' }, `需验证码 ${quarantineData.value.issueSummary.captchaRequired}`)
+                                : null,
+                              (quarantineData.value.summary?.total || 0) > 0
+                                ? h('span', { class: 'pill slate tabular' }, `隔断池 ${quarantineData.value.summary.total}`)
                                 : null,
                               (quarantineData.value.summary?.dueNow || 0) > 0
                                 ? h('span', { class: 'pill blue tabular' }, `待试探 ${quarantineData.value.summary.dueNow}`)
@@ -8874,19 +8911,28 @@ export function create_CreditsHubView() {
                                         h('span', { class: 'pill', style: { background: b.bg, color: b.color, borderColor: b.border, 'font-size': '10.5px', 'flex-shrink': '0' } }, acc.channelId),
                                         h('button', { type: 'button', class: 'cph-link-btn', onClick: () => emit('open-channel', acc.channelId) }, acc.accountName),
                                       ]),
-                                      acc.lastError
-                                        ? h('div', { class: 'text-rose', style: { 'font-size': '10.5px', 'margin-top': '2px', 'max-width': '220px', overflow: 'hidden', 'text-overflow': 'ellipsis', 'white-space': 'nowrap' }, title: acc.lastError }, `⚠ ${acc.lastError}`)
+                                      (acc.diagnosis?.reason || acc.lastError)
+                                        ? h('div', {
+                                            class: acc.diagnosis?.severity === 'info' ? 'text-muted' : 'text-rose',
+                                            style: { 'font-size': '10.5px', 'margin-top': '2px', 'max-width': '240px', overflow: 'hidden', 'text-overflow': 'ellipsis', 'white-space': 'nowrap' },
+                                            title: acc.diagnosis?.reason || acc.lastError,
+                                          }, acc.diagnosis?.reason || acc.lastError)
                                         : null,
                                     ]),
                                     h('td', null, [
                                       h('div', { class: 'row', style: { gap: '5px', 'flex-wrap': 'wrap' } }, [
-                                        h('span', { class: wt(['pill', acc.enabled ? 'green' : 'red']) }, acc.enabled ? '启用' : '停用'),
-                                        !acc.enabled && quarantineByAccId.value[acc.accountId]
+                                        acc.diagnosis && acc.diagnosis.code !== 'healthy'
+                                          ? h('span', {
+                                              class: wt(['pill', diagPillClass(acc.diagnosis)]),
+                                              title: `${acc.diagnosis.label}${acc.diagnosis.reason ? ` · ${acc.diagnosis.reason}` : ''}`,
+                                            }, acc.diagnosis.label)
+                                          : h('span', { class: wt(['pill', acc.enabled ? 'green' : 'slate']) }, acc.enabled ? '启用' : '手动停用'),
+                                        !acc.enabled && (quarantineByAccId.value[acc.accountId] || acc.quarantine)
                                           ? h('span', {
                                               class: 'pill amber mono',
                                               style: { 'font-size': '10.5px' },
-                                              title: `${quarantineByAccId.value[acc.accountId].category === 'risk_blocked' ? '风控隔断' : '401 隔断'} · 已试探 ${quarantineByAccId.value[acc.accountId].probeCount || 0} 次 · ${quarantineByAccId.value[acc.accountId].reason || ''}`,
-                                            }, `隔断 · 试探 ${fmtTime(quarantineByAccId.value[acc.accountId].nextProbeAt)}`)
+                                              title: `${(quarantineByAccId.value[acc.accountId] || acc.quarantine).category === 'risk_blocked' ? '风控隔断' : '401 隔断'} · 已试探 ${(quarantineByAccId.value[acc.accountId] || acc.quarantine).probeCount || 0} 次 · ${(quarantineByAccId.value[acc.accountId] || acc.quarantine).reason || ''}`,
+                                            }, `隔断 · 试探 ${fmtTime((quarantineByAccId.value[acc.accountId] || acc.quarantine).nextProbeAt)}`)
                                           : null,
                                         acc.planName ? h('span', { class: 'text-muted', style: { 'font-size': '11.5px' } }, acc.planName) : null,
                                         hasPkgs
@@ -8946,7 +8992,7 @@ export function create_CreditsHubView() {
                                           h('div', null, `调 ${fmtTime(acc.lastUsedAt)}`),
                                           h('div', null, `刷 ${fmtTime(acc.quotaUpdatedAt)}`),
                                         ]),
-                                        !acc.enabled && quarantineByAccId.value[acc.accountId]
+                                        !acc.enabled && (quarantineByAccId.value[acc.accountId] || acc.quarantine || acc.diagnosis?.isAuthOrRisk)
                                           ? h('button', {
                                               type: 'button',
                                               class: 'cph-ratio-chip accent',

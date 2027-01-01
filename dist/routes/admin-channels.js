@@ -7,6 +7,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { classifyActivity, isValidWindowBoundaryInput } from '../core/scheduler/activity-catalog.js';
 import { isNonFatalActivityMessage } from '../core/scheduler/channel-scheduler.js';
+import { diagnoseAccountStatus, summarizeDiagnoses } from '../core/scheduler/account-diagnosis.js';
 import crypto from 'node:crypto';
 import cron from 'node-cron';
 import { CHANNEL_IDS, isChannelId, } from '../types/channel.js';
@@ -499,7 +500,9 @@ export function registerAdminChannelRoutes(app, deps) {
     // Top-level list of all isolated pods (pure navigation metadata + per-pod summary badges)
     app.get('/api/channels', async () => {
         const now = Date.now();
-        const globalProxyCount = deps.proxyRepo.listAll().length;
+        const allProxies = deps.proxyRepo.listAll();
+        const proxyById = new Map(allProxies.map((p) => [p.id, p]));
+        const globalProxyCount = allProxies.length;
         const todayActs = deps.statsRepo?.getTodayActivitySummaryByChannel?.(now) || {};
         const activeModelCooldowns = deps.cooldownRepo?.listAllActive?.(now) || {};
         const channels = CHANNEL_IDS.map((cid) => {
@@ -515,6 +518,21 @@ export function registerAdminChannelRoutes(app, deps) {
             const totalRemainCredits = probedAccounts.length > 0
                 ? Math.round(probedAccounts.reduce((s, a) => s + Number(a.remainCredits || 0), 0) * 100) / 100
                 : null;
+            const journalEntries = deps.scheduler?.journal?.entries?.(cid, now) || [];
+            const diagnoses = accounts.map((a) => {
+                const px = a.proxyMode === 'bound' && a.proxyId ? (proxyById.get(a.proxyId) || null) : null;
+                return diagnoseAccountStatus(a, {
+                    quarantineEntry: deps.quarantineManager?.getEntry?.(a.id) ?? null,
+                    liveStrike: deps.quarantineManager?.getLiveStrike?.(a.id) ?? null,
+                    proxy: px,
+                    proxyMissing: a.proxyMode === 'bound' && (!a.proxyId || !px),
+                    modelCooldowns: activeModelCooldowns[a.id] ?? [],
+                    limitStatus: deps.accountLimiter?.evaluate?.(a, false, now) ?? null,
+                    journalEntries,
+                    now,
+                });
+            });
+            const issueCounts = summarizeDiagnoses(diagnoses);
             return {
                 meta: pod.meta,
                 stats: {
@@ -532,6 +550,7 @@ export function registerAdminChannelRoutes(app, deps) {
                     hasCheckinActivity: Boolean(pod.meta.activities?.some((a) => classifyActivity(cid, a).scheduleKind === 'daily_checkin')),
                     todayCheckinOk: todayActs[cid]?.checkinOk ?? 0,
                     todayCheckinFail: todayActs[cid]?.checkinFail ?? 0,
+                    issueCounts,
                     activeCooldownCount: accounts.reduce((sum, a) => {
                         const mc = activeModelCooldowns[a.id]?.length ?? 0;
                         return sum + (mc > 0 ? mc : (a.cooldownUntil && a.cooldownUntil > now ? 1 : 0));
@@ -628,44 +647,64 @@ export function registerAdminChannelRoutes(app, deps) {
         if (!channelId)
             return;
         const now = Date.now();
-        const accounts = deps.accountRepo.listByChannel(channelId).map((acc) => ({
-            ...deps.accountRepo.toPublicAccount(acc),
-            inFlight: deps.router.getInFlightCount(acc.id),
-            effectiveMaxConcurrency: deps.router.getEffectiveMaxConcurrency?.(acc, now) ?? acc.maxConcurrency,
-            health: deps.router.getAccountHealth?.(acc.id, now) ?? null,
-            quarantine: deps.quarantineManager?.getEntry?.(acc.id) ?? null,
-            modelCooldowns: deps.cooldownRepo?.listActiveForAccount(acc.id, now) ?? [],
-            modelLimitStatuses: deps.accountLimiter?.listModelLimits?.(acc, now) ?? [],
-            limitStatus: deps.accountLimiter?.evaluate(acc, false, now) ?? {
+        const pxMap = new Map((deps.proxyRepo?.listAll?.() || []).map((p) => [p.id, p]));
+        const journalEntries = deps.scheduler?.journal?.entries?.(channelId, now) || [];
+        const accounts = deps.accountRepo.listByChannel(channelId).map((acc) => {
+            const quarantine = deps.quarantineManager?.getEntry?.(acc.id) ?? null;
+            const liveStrike = deps.quarantineManager?.getLiveStrike?.(acc.id) ?? null;
+            const modelCooldowns = deps.cooldownRepo?.listActiveForAccount(acc.id, now) ?? [];
+            const limitStatus = deps.accountLimiter?.evaluate(acc, false, now) ?? {
                 limited: false,
                 todayTokens: 0,
                 todayRequests: 0,
-            },
-            ...(channelId === 'phanthy-work' ? {
-                referral: {
-                    inviteCode: String(acc.credentials?.inviteCode || '').trim(),
-                    shareUrl: String(acc.credentials?.referralShareUrl || '').trim(),
-                    codes: Array.isArray(acc.credentials?.referralCodes) ? acc.credentials.referralCodes : (acc.credentials?.inviteCode ? [String(acc.credentials.inviteCode).trim()] : []),
-                    rewardedCount: Number(acc.credentials?.referralRewardedCount || 0),
-                    earnedPoints: Number(acc.credentials?.referralEarnedPoints || 0),
-                    updatedAt: acc.credentials?.referralUpdatedAt || null,
-                },
-            } : {}),
-            ...(channelId === 'custom-api' ? (() => {
-                const pxMap = new Map((deps.proxyRepo?.listAll?.() || []).map((p) => [p.id, p]));
-                const keyStatuses = getCustomApiKeyPoolStatus(acc, pxMap);
-                return {
-                    latencyMs: getCustomApiLatencyMs(acc.id),
-                    latencyInfo: getCustomApiLatencySnapshot(acc.id),
-                    keyCount: keyStatuses.length,
-                    healthyKeys: keyStatuses.filter((k) => k.healthy).length,
-                    cooledKeys: keyStatuses.filter((k) => k.inCooldown).length,
-                    keyStatuses,
-                    weight: getCustomApiWeight(acc),
-                };
-            })() : {}),
-        }));
-        return { channelId, accounts };
+            };
+            const boundProxy = acc.proxyMode === 'bound' && acc.proxyId ? (pxMap.get(acc.proxyId) || null) : null;
+            const diagnosis = diagnoseAccountStatus(acc, {
+                quarantineEntry: quarantine,
+                liveStrike,
+                proxy: boundProxy,
+                proxyMissing: acc.proxyMode === 'bound' && (!acc.proxyId || !boundProxy),
+                modelCooldowns,
+                limitStatus,
+                journalEntries,
+                now,
+            });
+            return {
+                ...deps.accountRepo.toPublicAccount(acc),
+                inFlight: deps.router.getInFlightCount(acc.id),
+                effectiveMaxConcurrency: deps.router.getEffectiveMaxConcurrency?.(acc, now) ?? acc.maxConcurrency,
+                health: deps.router.getAccountHealth?.(acc.id, now) ?? null,
+                quarantine,
+                diagnosis,
+                modelCooldowns,
+                modelLimitStatuses: deps.accountLimiter?.listModelLimits?.(acc, now) ?? [],
+                limitStatus,
+                ...(channelId === 'phanthy-work' ? {
+                    referral: {
+                        inviteCode: String(acc.credentials?.inviteCode || '').trim(),
+                        shareUrl: String(acc.credentials?.referralShareUrl || '').trim(),
+                        codes: Array.isArray(acc.credentials?.referralCodes) ? acc.credentials.referralCodes : (acc.credentials?.inviteCode ? [String(acc.credentials.inviteCode).trim()] : []),
+                        rewardedCount: Number(acc.credentials?.referralRewardedCount || 0),
+                        earnedPoints: Number(acc.credentials?.referralEarnedPoints || 0),
+                        updatedAt: acc.credentials?.referralUpdatedAt || null,
+                    },
+                } : {}),
+                ...(channelId === 'custom-api' ? (() => {
+                    const keyStatuses = getCustomApiKeyPoolStatus(acc, pxMap);
+                    return {
+                        latencyMs: getCustomApiLatencyMs(acc.id),
+                        latencyInfo: getCustomApiLatencySnapshot(acc.id),
+                        keyCount: keyStatuses.length,
+                        healthyKeys: keyStatuses.filter((k) => k.healthy).length,
+                        cooledKeys: keyStatuses.filter((k) => k.inCooldown).length,
+                        keyStatuses,
+                        weight: getCustomApiWeight(acc),
+                    };
+                })() : {}),
+            };
+        });
+        const issueCounts = summarizeDiagnoses(accounts.map((a) => a.diagnosis));
+        return { channelId, accounts, issueCounts };
     });
     app.post('/api/channels/:channelId/accounts/:accountId/clear-cooldown', async (req, reply) => {
         const channelId = assertChannelId(req, reply);
@@ -678,8 +717,11 @@ export function registerAdminChannelRoutes(app, deps) {
         const body = req.body || {};
         const targetModel = typeof body.model === 'string' && body.model.trim() ? body.model.trim() : undefined;
         const cleared = deps.cooldownRepo?.clearAccountCooldowns(accountId, targetModel) ?? 0;
-        if ((!targetModel || targetModel === '*') && (existing.cooldownUntil || existing.lastError)) {
-            deps.accountRepo.update(channelId, accountId, { cooldownUntil: null, lastError: null });
+        if ((!targetModel || targetModel === '*') && (existing.cooldownUntil || (existing.lastError && (existing.enabled || body.clearError === true)))) {
+            deps.accountRepo.update(channelId, accountId, {
+                cooldownUntil: null,
+                ...(existing.enabled || body.clearError === true ? { lastError: null } : {}),
+            });
         }
         if (channelId === 'custom-api') {
             clearCustomApiKeyCooldowns(accountId);
@@ -2834,14 +2876,13 @@ export function registerAdminChannelRoutes(app, deps) {
         const parsedRemain = body.remainCredits !== undefined ? parseOptionalNumber(body.remainCredits) : undefined;
         const parsedExpiry = body.nearestExpiryAt !== undefined ? parseOptionalNumber(body.nearestExpiryAt) : undefined;
         const nextName = typeof body.name === 'string' && body.name.trim() ? body.name.trim() : undefined;
-        const proxyChangedPre = (body.proxyMode !== undefined && body.proxyMode !== existing.proxyMode) ||
-            (body.proxyId !== undefined && (body.proxyId || null) !== (existing.proxyId || null));
+        const proxyChangedPre = nextProxyMode !== existing.proxyMode || (nextProxyId || null) !== (existing.proxyId || null);
         const shouldClearStaleProxyErr = proxyChangedPre && String(existing.lastError || '').includes('绑定的代理节点已被删除');
         const updated = deps.accountRepo.update(channelId, accountId, {
             name: nextName,
             enabled: typeof body.enabled === 'boolean' ? body.enabled : undefined,
-            proxyMode: body.proxyMode,
-            proxyId: body.proxyId !== undefined ? (body.proxyId || null) : undefined,
+            proxyMode: isAutoPatch || body.proxyMode !== undefined ? nextProxyMode : undefined,
+            proxyId: isAutoPatch || body.proxyId !== undefined || body.proxyMode !== undefined ? (nextProxyMode === 'bound' ? nextProxyId : null) : undefined,
             maxConcurrency: typeof parsedMaxConc === 'number' ? Math.max(1, Math.round(parsedMaxConc)) : undefined,
             priority: typeof parsedPrio === 'number' ? parsedPrio : undefined,
             weight: typeof parsedWeight === 'number' ? Math.min(100, Math.max(1, Math.round(parsedWeight))) : undefined,
@@ -2866,10 +2907,9 @@ export function registerAdminChannelRoutes(app, deps) {
         if (body.enabled === true) {
             deps.quarantineManager?.clearAccountQuarantine?.(accountId, 'manual_enable');
         }
-        if (body.proxyMode !== undefined || body.proxyId !== undefined) {
+        if (isAutoPatch || body.proxyMode !== undefined || body.proxyId !== undefined) {
             deps.transport.agentFactory.evictAccount(accountId);
-            const proxyChanged = body.proxyMode !== existing.proxyMode || (body.proxyId || null) !== (existing.proxyId || null);
-            if (proxyChanged) {
+            if (proxyChangedPre) {
                 deps.cooldownRepo?.clearProxyCooldowns?.(accountId);
             }
         }

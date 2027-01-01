@@ -8,6 +8,7 @@ import { refreshAllClientVersions } from '../disguise/version-sync.js';
 import { CHANNEL_IDS } from '../../types/channel.js';
 import { redactProxyUrl } from '../egress/proxy-agent-factory.js';
 import { classifyActivity, getPrimaryCheckinActivity, isWithinScheduleWindow, isSkippedActivity } from './activity-catalog.js';
+import { sanitizeDiagnosticMessage } from './account-diagnosis.js';
 const TRAE_IAT_REFRESH_AGE_MS = 15 * 86400_000; // 15 days
 const TRAE_EXPIRY_LEAD_MS = 24 * 3600_000; // 24 hours
 const WORKBUDDY_EXPIRY_LEAD_MS = 5 * 86400_000; // 5 days (protect AT & RT before simultaneous expiry)
@@ -587,12 +588,6 @@ export class ChannelScheduler {
         }
     }
     startClientVersionSync() {
-        clearTimeout(this.bootQuarantineTimer);
-        this.bootQuarantineTimer = null;
-        if (this.quarantineProbeJob) {
-            this.quarantineProbeJob.stop();
-            this.quarantineProbeJob = null;
-        }
         if (this.versionSyncJob) {
             this.versionSyncJob.stop();
             this.versionSyncJob = null;
@@ -698,10 +693,6 @@ export class ChannelScheduler {
         if (this.proactiveRefreshJob) {
             this.proactiveRefreshJob.stop();
             this.proactiveRefreshJob = null;
-        }
-        if (this.dailyCatchupJob) {
-            this.dailyCatchupJob.stop();
-            this.dailyCatchupJob = null;
         }
         this.proactiveRefreshJob = cron.schedule('*/15 * * * *', () => {
             void this.runProactiveTokenRefreshPass(true);
@@ -1404,7 +1395,14 @@ export class ChannelScheduler {
                         this.accountRepo.update(channelId, acc.id, { lastError: null });
                     }
                     else if (!res.success && res.message && !isNonFatalActivityMessage(res.message)) {
-                        this.accountRepo.update(channelId, acc.id, { lastError: res.message });
+                        const cleanErr = sanitizeDiagnosticMessage(res.message, 240);
+                        this.accountRepo.update(channelId, acc.id, { lastError: cleanErr });
+                        if (!res.data?.captchaRequired) {
+                            this.quarantineManager?.recordActivityFailure?.(channelId, acc, {
+                                message: cleanErr,
+                                activityId,
+                            });
+                        }
                     }
                     const isCheckinAct = (actSpec?.category === 'checkin' && activityId !== 'get_activity_status') || activityId.includes('checkin');
                     if (isCheckinAct) {
@@ -1464,9 +1462,14 @@ export class ChannelScheduler {
                     });
                 }
                 catch (err) {
-                    const message = err?.message || String(err);
+                    const message = sanitizeDiagnosticMessage(err?.message || String(err), 240);
                     if (!isNonFatalActivityMessage(message)) {
                         this.accountRepo.update(channelId, acc.id, { lastError: message });
+                        this.quarantineManager?.recordActivityFailure?.(channelId, acc, {
+                            statusCode: Number(err?.statusCode || err?.status || 0),
+                            message,
+                            activityId,
+                        });
                     }
                     const isCheckinActErr = (actSpec?.category === 'checkin' && activityId !== 'get_activity_status') || activityId.includes('checkin');
                     if (isCheckinActErr) {

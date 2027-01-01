@@ -8,6 +8,16 @@ import crypto from 'node:crypto';
 import { CHANNEL_IDS } from '../../types/channel.js';
 import { parseUpstreamStreamToCanonical, openGatedCanonicalStream } from '../protocol/stream-translator.js';
 import { executeMuseAiChatCanonical } from '../protocol/muse-ai-hatch.js';
+import {
+    RISK_OR_BAN_PATTERN,
+    AUTH_401_PATTERN,
+    TOKEN_REVOKED_PATTERN,
+    PROXY_MISSING_PATTERN,
+    LOCAL_ENGINE_PATTERN,
+    LIMIT_DISABLE_PATTERN,
+    sanitizeDiagnosticMessage,
+    extractAccountFailureEvidence,
+} from './account-diagnosis.js';
 
 export const QUARANTINE_STATE_META_KEY = 'account_quarantine_v1';
 export const QUARANTINE_CONFIG_META_KEY = 'account_quarantine_config_v1';
@@ -21,11 +31,11 @@ const PROBE_TIMEOUT_MS = 20_000;
 
 const LEGACY_ACC_FIRST_CHANNELS = new Set([]);
 
-const RISK_OR_BAN_RE = /risk[_\s-]?block|710022004|verify_decision|account[_\s-]?(?:suspend|ban|disabled|deactivated|blocked|frozen|locked|restricted)|access_program_not_enabled|key\s+suspended|user\s+banned|account\s+has\s+been\s+(?:disabled|suspended|banned|blocked|locked)|风控|封禁|封号|账号异常|异常行为|安全验证|人机验证|已暂停该渠道的对话请求|反作弊|触发安全校验/i;
+const RISK_OR_BAN_RE = RISK_OR_BAN_PATTERN;
 
-const AUTH_401_RE = /\b401\b|STS5\.180[46]|APIG\.030[13]|APIG\.0602|refresh token has been used|invalid_grant|expiredrefreshtoken|token[_\s-]?revoked|refresh token.*(?:expired|invalid|revoked)|session_revoked|muse_auth_expired|token_expired|unauthenticated|unauthorized|刷新令牌已吊销|刷新令牌已失效|令牌失效|鉴权失效|鉴权拒绝|凭证已过期|凭据已过期|登录态已失效|登录已过期|自动续期返回空令牌/i;
+const AUTH_401_RE = new RegExp(`${AUTH_401_PATTERN.source}|${TOKEN_REVOKED_PATTERN.source}`, 'i');
 
-const NON_QUARANTINE_DISABLED_RE = /绑定的代理节点已被删除|Fail-Closed|防直连泄漏|防止直连泄漏|触发声明式限额自动停用|127\.0\.0\.1|opencode2api|手动停用/i;
+const NON_QUARANTINE_DISABLED_RE = new RegExp(`${PROXY_MISSING_PATTERN.source}|${LIMIT_DISABLE_PATTERN.source}|${LOCAL_ENGINE_PATTERN.source}|手动停用`, 'i');
 
 const TRANSIENT_PROBE_ERR_RE = /proxy connection timed out|connect ETIMEDOUT|ECONNREFUSED|ECONNRESET|ECONNABORTED|ENOTFOUND|EAI_AGAIN|EHOSTUNREACH|ENETUNREACH|TLS|socket hang up|fetch failed|timed?\s*out|请求超时|超时|50[0234]\b|HTTP 5\d\d|service unavailable|bad gateway|gateway timeout|429\b|too many requests|rate.?limit|限流|并发/i;
 
@@ -388,8 +398,79 @@ export class AccountQuarantineManager {
     }
 
     /**
+     * Record a scheduled/manual activity failure (e.g. daily checkin HTTP 401 or upstream risk block).
+     * Uses conservative strike tracking so a single transient glitch does not disable a healthy account,
+     * while permanent revocation or repeated 401/risk failures accurately quarantine & annotate it.
+     */
+    recordActivityFailure(channelId, acc, { statusCode = 0, message = '', activityId = '', now = Date.now() } = {}) {
+        if (!channelId || !acc?.id) return { quarantined: false, category: null, count: 0, threshold: 0, entry: null };
+        const cfg = this.getConfig();
+        if (!cfg.enabled) return { quarantined: false, category: null, count: 0, threshold: 0, entry: null };
+        const cleanMsg = sanitizeDiagnosticMessage(message);
+        if (!cleanMsg) return { quarantined: false, category: null, count: 0, threshold: 0, entry: null };
+        const isRevoked = TOKEN_REVOKED_PATTERN.test(cleanMsg);
+        const category = classifyQuarantineReason({
+            statusCode,
+            errKind: isRevoked ? 'session_revoked' : '',
+            message: cleanMsg,
+            isProxyErr: false,
+        });
+        if (!category) return { quarantined: false, category: null, count: 0, threshold: 0, entry: null };
+        if (this._hasMissingBoundProxy(acc)) {
+            return { quarantined: false, category, count: 0, threshold: 0, entry: null };
+        }
+        const threshold = category === 'risk_blocked'
+            ? cfg.riskFailureThreshold
+            : (isRevoked ? 2 : cfg.authFailureThreshold);
+
+        const state = this._readState();
+        const credHash = this._credHash(acc);
+        const prev = state.liveStrikes[acc.id];
+        const sameWindow = Boolean(prev && prev.credHash === credHash && prev.category === category && (now - Number(prev.updatedAt || 0) <= 24 * 3600_000));
+        const count = (sameWindow ? Number(prev.count || 0) : 0) + 1;
+
+        if (count >= threshold) {
+            const entry = this.quarantineAccount(channelId, acc, {
+                category,
+                reason: `${activityId ? `[${activityId}] ` : ''}${cleanMsg}`,
+                source: 'activity_failure',
+                now,
+            });
+            return { quarantined: Boolean(entry), category, count, threshold, entry };
+        }
+        state.liveStrikes[acc.id] = {
+            count,
+            category,
+            credHash,
+            updatedAt: now,
+            lastReason: cleanMsg.slice(0, 140),
+        };
+        this._writeState(state);
+        return { quarantined: false, category, count, threshold, entry: null };
+    }
+
+    getLiveStrike(accountId) {
+        if (!accountId) return null;
+        const state = this._readState();
+        return state.liveStrikes[accountId] || null;
+    }
+
+    _readActivityJournalForChannel(channelId) {
+        if (!this.db?.prepare || !channelId) return [];
+        try {
+            const row = this.db.prepare('SELECT value FROM app_meta WHERE key = ?').get(`activity_recovery_v1:${channelId}`);
+            if (!row?.value) return [];
+            const parsed = JSON.parse(row.value);
+            return Array.isArray(parsed) ? parsed : [];
+        } catch {
+            return [];
+        }
+    }
+
+    /**
      * Adopt pre-existing disabled 401/risk accounts into the weekly unban-probe ledger
      * while strictly skipping proxy-deleted (Fail-Closed), manual-stop, or local-engine disabled accounts.
+     * Inspects lastError, checkinState.lastMessage (e.g. HTML 401 Authorization Required), and activity_recovery_v1!
      */
     adoptExistingDisabledAccounts(now = Date.now()) {
         if (!this.accountRepo?.listByChannel) return { adopted: 0, pruned: 0 };
@@ -402,6 +483,7 @@ export class AccountQuarantineManager {
 
         for (const cid of CHANNEL_IDS) {
             const list = this.accountRepo.listByChannel(cid) || [];
+            const journalEntries = this._readActivityJournalForChannel(cid);
             for (const acc of list) {
                 if (acc.enabled) {
                     if (state.entries[acc.id]) {
@@ -425,11 +507,15 @@ export class AccountQuarantineManager {
                     }
                     continue;
                 }
-                const errText = String(acc.lastError || '').trim();
-                if (!errText || NON_QUARANTINE_DISABLED_RE.test(errText)) continue;
-                const cat = RISK_OR_BAN_RE.test(errText) ? 'risk_blocked' : (AUTH_401_RE.test(errText) ? 'auth_401' : null);
+                const ev = extractAccountFailureEvidence(acc, { journalEntries, now });
+                const rawErrText = String(ev?.rawMessage || '').trim();
+                if (!rawErrText || NON_QUARANTINE_DISABLED_RE.test(rawErrText)) continue;
+                const cat = RISK_OR_BAN_RE.test(rawErrText)
+                    ? 'risk_blocked'
+                    : (ev?.category === 'auth_401' || AUTH_401_RE.test(rawErrText) ? 'auth_401' : null);
                 if (!cat) continue;
-                const quarantinedAt = Number(acc.updatedAt || now);
+                const cleanReason = sanitizeDiagnosticMessage(rawErrText, 180);
+                const quarantinedAt = Number(ev?.detectedAt || acc.updatedAt || now);
                 // If already disabled > intervalMs ago, schedule shortly after boot instead of waiting another full week
                 const nextProbeAt = Math.max(now + (isTestEnv() ? 0 : 60_000), quarantinedAt + intervalMs);
                 state.entries[acc.id] = {
@@ -437,16 +523,25 @@ export class AccountQuarantineManager {
                     channelId: cid,
                     accountName: acc.name || acc.id,
                     category: cat,
-                    reason: errText.slice(0, 180),
+                    reason: cleanReason,
                     credHash: this._credHash(acc),
                     quarantinedAt,
                     nextProbeAt,
                     lastProbedAt: null,
                     probeCount: 0,
                     lastProbeResult: 'adopted',
-                    lastProbeMessage: errText.slice(0, 180),
-                    source: 'adopted_disabled',
+                    lastProbeMessage: cleanReason,
+                    source: ev?.source === 'last_error' ? 'adopted_disabled' : `adopted_${ev?.source || 'disabled'}`,
                 };
+                // Backfill missing lastError on disabled 401/risk accounts so every view displays the reason clearly
+                if (!String(acc.lastError || '').trim()) {
+                    const catLabel = cat === 'risk_blocked' ? '风控隔断' : '401 隔断';
+                    try {
+                        this.accountRepo.update(cid, acc.id, {
+                            lastError: `[${catLabel}·${cfg.probeIntervalDays}天自动试探] ${cleanReason}（凭据已保留，下次试探：${fmtBjShort(nextProbeAt)}）`,
+                        });
+                    } catch {}
+                }
                 adopted++;
             }
         }
@@ -649,8 +744,13 @@ export class AccountQuarantineManager {
 
         this._probingAccountIds.add(accountId);
         try {
+            const ev = extractAccountFailureEvidence(acc, {
+                quarantineEntry: existing,
+                journalEntries: this._readActivityJournalForChannel(channelId),
+                now,
+            });
             const category = existing?.category
-                || (RISK_OR_BAN_RE.test(String(acc.lastError || '')) ? 'risk_blocked' : 'auth_401');
+                || (RISK_OR_BAN_RE.test(String(ev?.rawMessage || acc.lastError || '')) ? 'risk_blocked' : 'auth_401');
             let probeAcc = { ...acc, credentials: { ...(acc.credentials || {}) } };
             let updatedCredentials = null;
             let quotaUpdate = null;
@@ -842,7 +942,7 @@ export class AccountQuarantineManager {
                 ? cfg.transientRetryHours * 3600_000
                 : cfg.probeIntervalDays * 86400_000;
             const nextProbeAt = now + nextDelayMs;
-            const cleanFail = String(failReason || '上游仍拒绝请求').trim().slice(0, 160);
+            const cleanFail = sanitizeDiagnosticMessage(failReason || '上游仍拒绝请求', 160);
             const catLabel = category === 'risk_blocked' ? '风控隔断' : '401 隔断';
 
             freshState.entries[accountId] = {

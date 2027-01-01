@@ -1,6 +1,7 @@
 import { classifyActivity, isSkippedActivity } from '../core/scheduler/activity-catalog.js';
 import { beforeActivitySend, isNonFatalActivityMessage, isActivityAuthFailure } from '../core/scheduler/channel-scheduler.js';
 import { redactProxyUrl } from '../core/egress/proxy-agent-factory.js';
+import { sanitizeDiagnosticMessage } from '../core/scheduler/account-diagnosis.js';
 
 export function registerAdminChannelActivityRoutes(app, deps, helpers) {
     const { assertChannelId, mergeQuotaDetail, refreshAccountLocked } = helpers;
@@ -284,6 +285,19 @@ export function registerAdminChannelActivityRoutes(app, deps, helpers) {
             else if (res.success && account.lastError) {
                 deps.accountRepo.update(channelId, account.id, { lastError: null });
             }
+            else if (!res.success && res.message && !isNonFatalActivityMessage(res.message)) {
+                const cleanErr = sanitizeDiagnosticMessage(res.message, 240);
+                deps.accountRepo.update(channelId, account.id, { lastError: cleanErr });
+                if (!res.data?.captchaRequired) {
+                    deps.quarantineManager?.recordActivityFailure?.(channelId, account, {
+                        message: cleanErr,
+                        activityId,
+                    });
+                }
+            }
+            if (res.success && !res.data?.skipped) {
+                deps.quarantineManager?.recordLiveGatewaySuccess?.(account.id);
+            }
             if (actSpec?.category === 'checkin' || activityId.includes('checkin')) {
                 deps.accountRepo.update(channelId, account.id, {
                     checkinState: {
@@ -360,9 +374,14 @@ export function registerAdminChannelActivityRoutes(app, deps, helpers) {
             return { channelId, activityId, accountId, result: res, quotaRefreshed: Boolean(refreshedQuota || res.quotaUpdate) };
         }
         catch (err) {
-            const message = err?.message || String(err);
+            const message = sanitizeDiagnosticMessage(err?.message || String(err), 240);
             if (!isNonFatalActivityMessage(message)) {
                 deps.accountRepo.update(channelId, account.id, { lastError: message });
+                deps.quarantineManager?.recordActivityFailure?.(channelId, account, {
+                    statusCode: Number(err?.statusCode || err?.status || 0),
+                    message,
+                    activityId,
+                });
             }
             if (actSpec?.category === 'checkin' || activityId.includes('checkin')) {
                 deps.accountRepo.update(channelId, account.id, {

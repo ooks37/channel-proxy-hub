@@ -11749,3 +11749,92 @@ test("120. v1.36.0: Built-in Client Lightweight Mode (No Installer Download/Dele
         assert.ok(proViews.includes(marker), `cph-pro-views.js missing v1.36.0 UI marker: ${marker}`);
     }
 });
+
+test("Test 121: v1.37.0 unified 401/risk/proxy account diagnosis, HTML 401 quarantine adoption, auto-proxy PATCH fix & UI markers", async () => {
+    const fsMod = await import("node:fs");
+    const { sanitizeDiagnosticMessage, diagnoseAccountStatus } = await import("../dist/core/scheduler/account-diagnosis.js");
+
+    // 1. HTML 401 sanitization & diagnosis accuracy
+    const cleanHtml = sanitizeDiagnosticMessage("签到失败 (HTTP 401): <html><head><title>401 Authorization Required</title></head><body><center>openresty</center></body></html>");
+    assert.ok(cleanHtml.includes("401 Authorization Required") && !cleanHtml.includes("<html"));
+    const d401 = diagnoseAccountStatus({
+        id: "wb-1",
+        enabled: false,
+        lastError: null,
+        checkinState: { lastSuccess: false, lastMessage: "签到失败 (HTTP 401): <html><title>401 Authorization Required</title><center>openresty</center></html>" },
+    });
+    assert.equal(d401.code, "auth_401");
+    assert.equal(d401.label, "401 鉴权失效");
+
+    // 2. End-to-end API diagnosis, auto-proxy PATCH fix, clear-cooldown preservation & quarantine adoption
+    const { default: Database } = await import("better-sqlite3");
+    const tmpDir = fsMod.mkdtempSync(path.join(os.tmpdir(), "cph-smoke-diag-"));
+    const dbPath = path.join(tmpDir, "hub.db");
+    const app = await buildApp({ dbPath, disableScheduler: true });
+    const rawDb = new Database(dbPath);
+    try {
+        const pxRes = await app.inject({
+            method: "POST",
+            url: "/api/proxies",
+            payload: { label: "Smoke-HK-1", url: "http://8.8.8.8:8080", groupTag: "intl" },
+        });
+        assert.equal(pxRes.statusCode, 200);
+        const px = pxRes.json().proxy;
+
+        const accRes = await app.inject({
+            method: "POST",
+            url: "/api/channels/workbuddy-intl/accounts",
+            payload: { name: "Smoke-AutoProxy", proxyMode: "direct", credentials: { accessToken: "t-ok" } },
+        });
+        assert.equal(accRes.statusCode, 200);
+        const acc = accRes.json().account;
+
+        const patchAuto = await app.inject({
+            method: "PATCH",
+            url: `/api/channels/workbuddy-intl/accounts/${acc.id}`,
+            payload: { proxyMode: "auto" },
+        });
+        assert.equal(patchAuto.statusCode, 200);
+        assert.equal(patchAuto.json().account.proxyMode, "bound");
+        assert.equal(patchAuto.json().account.proxyId, px.id);
+
+        const dAccRes = await app.inject({
+            method: "POST",
+            url: "/api/channels/workbuddy-cn/accounts",
+            payload: { name: "Smoke-401", credentials: { accessToken: "t-dead" } },
+        });
+        assert.equal(dAccRes.statusCode, 200);
+        const dAcc = dAccRes.json().account;
+        await app.inject({ method: "PATCH", url: `/api/channels/workbuddy-cn/accounts/${dAcc.id}`, payload: { enabled: false } });
+        rawDb.prepare("UPDATE channel_accounts SET checkin_state_json = ? WHERE id = ?").run(
+            JSON.stringify({ lastSuccess: false, lastMessage: "签到失败 (HTTP 401): <html><title>401 Authorization Required</title><center>openresty</center></html>" }),
+            dAcc.id,
+        );
+
+        const qRes = await app.inject({ method: "GET", url: "/api/global/quarantine" });
+        assert.equal(qRes.statusCode, 200);
+        const qJson = qRes.json();
+        assert.ok(qJson.items.some((i) => i.accountId === dAcc.id && i.category === "auth_401"), "disabled HTML-401 account must be adopted into quarantine");
+        assert.ok(qJson.allFlaggedAccounts.some((a) => a.accountId === dAcc.id && a.diagnosis?.code === "auth_401"));
+
+        // Clear cooldown must preserve disabled account lastError
+        const ccRes = await app.inject({ method: "POST", url: `/api/channels/workbuddy-cn/accounts/${dAcc.id}/clear-cooldown`, payload: {} });
+        assert.equal(ccRes.statusCode, 200);
+        const accList = await app.inject({ method: "GET", url: "/api/channels/workbuddy-cn/accounts" });
+        const row = accList.json().accounts.find((a) => a.id === dAcc.id);
+        assert.equal(row.diagnosis?.code, "auth_401");
+        assert.ok(row.lastError && row.lastError.includes("401 隔断"));
+        assert.ok(accList.json().issueCounts?.auth401 >= 1);
+    } finally {
+        rawDb.close();
+        await app.close();
+        fsMod.rmSync(tmpDir, { recursive: true, force: true });
+    }
+
+    // 3. Frontend UI parity markers
+    const proViews = fsMod.readFileSync(new URL("../dist/web/assets/cph-pro-views.js", import.meta.url), "utf8");
+    const mainBundle = fsMod.readFileSync(new URL("../dist/web/assets/index-BFEKiyvp.js", import.meta.url), "utf8");
+    assert.ok(proViews.includes("风控 / 401 隔断池与异常账号监控"), "cph-pro-views.js missing v1.37.0 monitor banner");
+    assert.ok(proViews.includes("401 / 风控"), "cph-pro-views.js missing 401/风控 filter chip");
+    assert.ok(mainBundle.includes("401/风控"), "index-BFEKiyvp.js missing 401/风控 badge/filter");
+});

@@ -1,4 +1,5 @@
 import { buildGlobalActivityCatalog, getPrimaryCheckinActivity, isSkippedActivity } from '../core/scheduler/activity-catalog.js';
+import { diagnoseAccountStatus, summarizeDiagnoses } from '../core/scheduler/account-diagnosis.js';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -548,12 +549,16 @@ export function registerAdminGlobalResourceRoutes(app, deps) {
             offset: Number(q.offset || 0),
         });
         const allProxiesList = deps.proxyRepo.listAll();
+        const proxyById = new Map(allProxiesList.map((p) => [p.id, p]));
         const totalProxies = allProxiesList.length;
         const accountLookup = new Map();
+        const diagnosisByAccId = new Map();
         const modelCooldownMap = deps.cooldownRepo?.listAllActive?.(now) ?? {};
         const cooldownCountByChannel = {};
         const allAccTemp = [];
+        const allDiagnoses = [];
         for (const cid of CHANNEL_IDS) {
+            const journalEntries = deps.scheduler?.journal?.entries?.(cid, now) || [];
             for (const a of deps.accountRepo.listByChannel(cid)) {
                 accountLookup.set(a.id, a);
                 allAccTemp.push(a);
@@ -562,8 +567,22 @@ export function registerAdminGlobalResourceRoutes(app, deps) {
                 if (ac > 0) {
                     cooldownCountByChannel[cid] = (cooldownCountByChannel[cid] || 0) + ac;
                 }
+                const px = a.proxyMode === 'bound' && a.proxyId ? (proxyById.get(a.proxyId) || null) : null;
+                const diag = diagnoseAccountStatus(a, {
+                    quarantineEntry: deps.quarantineManager?.getEntry?.(a.id) ?? null,
+                    liveStrike: deps.quarantineManager?.getLiveStrike?.(a.id) ?? null,
+                    proxy: px,
+                    proxyMissing: a.proxyMode === 'bound' && (!a.proxyId || !px),
+                    modelCooldowns: modelCooldownMap[a.id] ?? [],
+                    limitStatus: deps.accountLimiter?.evaluate?.(a, false, now) ?? null,
+                    journalEntries,
+                    now,
+                });
+                diagnosisByAccId.set(a.id, diag);
+                allDiagnoses.push(diag);
             }
         }
+        const globalIssueCounts = summarizeDiagnoses(allDiagnoses);
         const channels = CHANNEL_IDS.map((cid) => {
             const pod = deps.registry[cid];
             const accounts = deps.accountRepo.listByChannel(cid);
@@ -637,6 +656,7 @@ export function registerAdminGlobalResourceRoutes(app, deps) {
                 maxRetries: config.maxRetries,
                 accountCount: accounts.length,
                 enabledAccountCount: accounts.filter((a) => a.enabled).length,
+                issueCounts: summarizeDiagnoses(accounts.map((a) => diagnosisByAccId.get(a.id))),
                 boundProxyCount: accounts.filter((a) => a.proxyMode === 'bound').length,
                 enabledModelCount: models.filter((m) => m.enabled).length,
                 probedAccountCount: probed.length,
@@ -752,6 +772,7 @@ export function registerAdminGlobalResourceRoutes(app, deps) {
             totalAccounts: channels.reduce((s, c) => s + Number(c.accountCount || 0), 0),
             enabledAccounts: channels.reduce((s, c) => s + Number(c.enabledAccountCount || 0), 0),
             renewableAccounts: channels.reduce((s, c) => s + Number(c.renewableAccountCount || 0), 0),
+            issueCounts: globalIssueCounts,
             requireApiKey: Boolean(gSettings?.requireApiKey),
             effectiveRequireApiKey: Boolean((process.env.GLOBAL_GATEWAY_KEY || '').trim() ||
                 gSettings?.requireApiKey ||
@@ -778,6 +799,8 @@ export function registerAdminGlobalResourceRoutes(app, deps) {
                 return {
                     ...row,
                     renewal: rawAcc ? evaluateAccountRenewal(rawAcc) : evaluateAccountRenewal({ channelId: row.channelId, credentials: {} }),
+                    diagnosis: diagnosisByAccId.get(row.accountId) || null,
+                    quarantine: deps.quarantineManager?.getEntry?.(row.accountId) ?? null,
                 };
             }),
             failoverSummary: report.failoverSummary,
@@ -1112,8 +1135,11 @@ export function registerAdminGlobalResourceRoutes(app, deps) {
                     clearCustomApiKeyCooldowns(acc.id);
                 }
                 if (!targetModel || targetModel === '*') {
-                    if (acc.cooldownUntil || acc.lastError) {
-                        deps.accountRepo.update(cid, acc.id, { cooldownUntil: null, lastError: null });
+                    if (acc.cooldownUntil || (acc.lastError && (acc.enabled || body.clearDisabledErrors === true))) {
+                        deps.accountRepo.update(cid, acc.id, {
+                            cooldownUntil: null,
+                            ...(acc.enabled || body.clearDisabledErrors === true ? { lastError: null } : {}),
+                        });
                         if (acc.cooldownUntil)
                             cleared++;
                     }
@@ -1129,8 +1155,11 @@ export function registerAdminGlobalResourceRoutes(app, deps) {
                 if (cid === 'custom-api') {
                     clearCustomApiKeyCooldowns(acc.id);
                 }
-                if (acc.cooldownUntil || acc.lastError) {
-                    deps.accountRepo.update(cid, acc.id, { cooldownUntil: null, lastError: null });
+                if (acc.cooldownUntil || (acc.lastError && (acc.enabled || body.clearDisabledErrors === true))) {
+                    deps.accountRepo.update(cid, acc.id, {
+                        cooldownUntil: null,
+                        ...(acc.enabled || body.clearDisabledErrors === true ? { lastError: null } : {}),
+                    });
                     if (acc.cooldownUntil)
                         cleared++;
                 }
@@ -2304,16 +2333,52 @@ export function registerAdminGlobalResourceRoutes(app, deps) {
     });
     // ── Account Risk-Control & 401 Circuit-Breaker Quarantine + Weekly Unban Probe ──
     app.get('/api/global/quarantine', async () => {
-        if (!deps.quarantineManager) {
-            return {
+        const now = Date.now();
+        const status = deps.quarantineManager
+            ? deps.quarantineManager.getStatus(now)
+            : {
                 config: { enabled: true, probeIntervalDays: 7, authFailureThreshold: 3, riskFailureThreshold: 1, transientRetryHours: 6 },
                 running: false,
                 summary: { total: 0, dueNow: 0, riskBlocked: 0, auth401: 0, recoveredCount: 0 },
                 items: [],
                 recentRecoveries: [],
             };
+        const pxMap = new Map((deps.proxyRepo?.listAll?.() || []).map((p) => [p.id, p]));
+        const cdMap = deps.cooldownRepo?.listAllActive?.(now) ?? {};
+        const allFlaggedAccounts = [];
+        const allDiagnoses = [];
+        for (const cid of CHANNEL_IDS) {
+            const journalEntries = deps.scheduler?.journal?.entries?.(cid, now) || [];
+            for (const acc of deps.accountRepo.listByChannel(cid)) {
+                const px = acc.proxyMode === 'bound' && acc.proxyId ? (pxMap.get(acc.proxyId) || null) : null;
+                const diag = diagnoseAccountStatus(acc, {
+                    quarantineEntry: deps.quarantineManager?.getEntry?.(acc.id) ?? null,
+                    liveStrike: deps.quarantineManager?.getLiveStrike?.(acc.id) ?? null,
+                    proxy: px,
+                    proxyMissing: acc.proxyMode === 'bound' && (!acc.proxyId || !px),
+                    modelCooldowns: cdMap[acc.id] ?? [],
+                    limitStatus: deps.accountLimiter?.evaluate?.(acc, false, now) ?? null,
+                    journalEntries,
+                    now,
+                });
+                allDiagnoses.push(diag);
+                if (diag.code !== 'healthy' && diag.code !== 'manual_disabled') {
+                    allFlaggedAccounts.push({
+                        accountId: acc.id,
+                        channelId: cid,
+                        channelName: deps.registry[cid]?.meta?.name || cid,
+                        accountName: acc.name,
+                        enabled: acc.enabled,
+                        diagnosis: diag,
+                    });
+                }
+            }
         }
-        return deps.quarantineManager.getStatus();
+        return {
+            ...status,
+            issueSummary: summarizeDiagnoses(allDiagnoses),
+            allFlaggedAccounts,
+        };
     });
     app.put('/api/global/quarantine/config', async (req, reply) => {
         if (!deps.quarantineManager) {

@@ -704,10 +704,11 @@ export function createMuseChannel(transport) {
 
         async executeActivity(arg1, arg2) {
             const isStandard = typeof arg1 === 'string';
-            const activityId = isStandard ? arg1 : arg2;
+            const activityId = isStandard ? arg1 : (typeof arg2 === 'string' ? arg2 : '');
             const account = isStandard ? arg2 : arg1;
             if (activityId !== 'get_balance') {
-                return { success: false, ok: false, message: `未知活动: ${activityId}` };
+                const label = typeof activityId === 'string' && activityId ? activityId : JSON.stringify(arg1 && typeof arg1 === 'object' ? Object.keys(arg1) : arg1);
+                return { success: false, ok: false, message: `未知活动: ${label}` };
             }
             const creds = account?.credentials || {};
             const baseUrl = normalizeMuseBaseUrl(creds.baseUrl || creds.endpoint);
