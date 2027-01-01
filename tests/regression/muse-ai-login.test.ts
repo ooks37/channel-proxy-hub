@@ -1,5 +1,6 @@
 import { describe, it, expect, vi } from 'vitest';
 import { RemoteLoginManager } from '../../src/core/auth/remote-login-manager.js';
+import { RemoteBrowserSession, resolveAsciiKeyDescriptor } from '../../src/core/auth/remote-browser-session.js';
 import { parseMuseAiAuthInput } from '../../src/core/protocol/muse-ai-hatch.js';
 
 function createFakeRepos() {
@@ -299,5 +300,48 @@ describe('Muse.ai login & credential parsing regressions (v1.39.9)', () => {
     expect(accounts[0].credentials.hatchSess).toBe('sess_fresh_tok');
     expect(accounts[0].credentials.hasOneTap).toBe(true);
     expect('sessionJson' in accounts[0].credentials).toBe(false);
+  });
+
+  it('cloud browser maps every printable ASCII symbol (including ., -, @, _, +) to accurate Windows VK codes without triggering VK_DELETE/arrows', async () => {
+    // Regression: '.' charCode 46 was previously sent as windowsVirtualKeyCode=46 (VK_DELETE)
+    expect(resolveAsciiKeyDescriptor('.')).toEqual({ key: '.', code: 'Period', keyCode: 190, modifiers: 0, unmodified: '.' });
+    expect(resolveAsciiKeyDescriptor('@')).toEqual({ key: '@', code: 'Digit2', keyCode: 50, modifiers: 8, unmodified: '2' });
+    expect(resolveAsciiKeyDescriptor('-')).toEqual({ key: '-', code: 'Minus', keyCode: 189, modifiers: 0, unmodified: '-' });
+    expect(resolveAsciiKeyDescriptor('_')).toEqual({ key: '_', code: 'Minus', keyCode: 189, modifiers: 8, unmodified: '-' });
+    expect(resolveAsciiKeyDescriptor('+')).toEqual({ key: '+', code: 'Equal', keyCode: 187, modifiers: 8, unmodified: '=' });
+
+    const forbiddenControlVks = new Set([33, 34, 35, 36, 37, 38, 39, 40, 45, 46]);
+    for (let code = 0x20; code <= 0x7e; code++) {
+      const ch = String.fromCharCode(code);
+      const desc = resolveAsciiKeyDescriptor(ch);
+      expect(desc, `missing descriptor for ${JSON.stringify(ch)}`).toBeTruthy();
+      expect(forbiddenControlVks.has(desc!.keyCode), `${JSON.stringify(ch)} mapped to navigation/delete VK ${desc!.keyCode}`).toBe(false);
+    }
+
+    const cdpCalls: Array<{ method: string; params: any }> = [];
+    const sess: any = new RemoteBrowserSession({
+      loginId: 'kb-test',
+      channelId: 'muse-ai',
+      url: 'https://muse.ai/',
+      proxy: null,
+    });
+    sess.cdp = {
+      isOpen: true,
+      send: vi.fn(async (method: string, params: any) => {
+        cdpCalls.push({ method, params });
+        return {};
+      }),
+    };
+
+    await sess.dispatchInput({ type: 'text', text: 'a.b@c.com' });
+    const dotDown = cdpCalls.find((c) => c.method === 'Input.dispatchKeyEvent' && c.params?.type === 'rawKeyDown' && c.params?.key === '.');
+    const dotChar = cdpCalls.find((c) => c.method === 'Input.dispatchKeyEvent' && c.params?.type === 'char' && c.params?.text === '.');
+    const atDown = cdpCalls.find((c) => c.method === 'Input.dispatchKeyEvent' && c.params?.type === 'rawKeyDown' && c.params?.key === '@');
+    expect(dotDown?.params?.code).toBe('Period');
+    expect(dotDown?.params?.windowsVirtualKeyCode).toBe(190);
+    expect(dotChar?.params?.windowsVirtualKeyCode).toBe(190);
+    expect(atDown?.params?.code).toBe('Digit2');
+    expect(atDown?.params?.windowsVirtualKeyCode).toBe(50);
+    expect(atDown?.params?.modifiers).toBe(8);
   });
 });

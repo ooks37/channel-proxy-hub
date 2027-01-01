@@ -68,6 +68,70 @@ const SPECIAL_KEYS = {
     Home: { code: 'Home', keyCode: 36 },
     End: { code: 'End', keyCode: 35 },
 };
+// Exact US-QWERTY Windows Virtual Key codes (prevents '.' charCode 46 being dispatched as VK_DELETE,
+// '-' 45 as VK_INSERT, '%&\'(' 37-40 as Arrow keys, '!#$' 33-36 as PgUp/End/Home, etc.)
+const ASCII_SYMBOL_KEYS = {
+    '!': { code: 'Digit1', keyCode: 49, shift: true, unmodified: '1' },
+    '@': { code: 'Digit2', keyCode: 50, shift: true, unmodified: '2' },
+    '#': { code: 'Digit3', keyCode: 51, shift: true, unmodified: '3' },
+    '$': { code: 'Digit4', keyCode: 52, shift: true, unmodified: '4' },
+    '%': { code: 'Digit5', keyCode: 53, shift: true, unmodified: '5' },
+    '^': { code: 'Digit6', keyCode: 54, shift: true, unmodified: '6' },
+    '&': { code: 'Digit7', keyCode: 55, shift: true, unmodified: '7' },
+    '*': { code: 'Digit8', keyCode: 56, shift: true, unmodified: '8' },
+    '(': { code: 'Digit9', keyCode: 57, shift: true, unmodified: '9' },
+    ')': { code: 'Digit0', keyCode: 48, shift: true, unmodified: '0' },
+    ';': { code: 'Semicolon', keyCode: 186, shift: false, unmodified: ';' },
+    ':': { code: 'Semicolon', keyCode: 186, shift: true, unmodified: ';' },
+    '=': { code: 'Equal', keyCode: 187, shift: false, unmodified: '=' },
+    '+': { code: 'Equal', keyCode: 187, shift: true, unmodified: '=' },
+    ',': { code: 'Comma', keyCode: 188, shift: false, unmodified: ',' },
+    '<': { code: 'Comma', keyCode: 188, shift: true, unmodified: ',' },
+    '-': { code: 'Minus', keyCode: 189, shift: false, unmodified: '-' },
+    '_': { code: 'Minus', keyCode: 189, shift: true, unmodified: '-' },
+    '.': { code: 'Period', keyCode: 190, shift: false, unmodified: '.' },
+    '>': { code: 'Period', keyCode: 190, shift: true, unmodified: '.' },
+    '/': { code: 'Slash', keyCode: 191, shift: false, unmodified: '/' },
+    '?': { code: 'Slash', keyCode: 191, shift: true, unmodified: '/' },
+    '`': { code: 'Backquote', keyCode: 192, shift: false, unmodified: '`' },
+    '~': { code: 'Backquote', keyCode: 192, shift: true, unmodified: '`' },
+    '[': { code: 'BracketLeft', keyCode: 219, shift: false, unmodified: '[' },
+    '{': { code: 'BracketLeft', keyCode: 219, shift: true, unmodified: '[' },
+    '\\': { code: 'Backslash', keyCode: 220, shift: false, unmodified: '\\' },
+    '|': { code: 'Backslash', keyCode: 220, shift: true, unmodified: '\\' },
+    ']': { code: 'BracketRight', keyCode: 221, shift: false, unmodified: ']' },
+    '}': { code: 'BracketRight', keyCode: 221, shift: true, unmodified: ']' },
+    '\'': { code: 'Quote', keyCode: 222, shift: false, unmodified: '\'' },
+    '"': { code: 'Quote', keyCode: 222, shift: true, unmodified: '\'' },
+};
+export function resolveAsciiKeyDescriptor(ch) {
+    if (typeof ch !== 'string' || ch.length !== 1)
+        return null;
+    if (ch === ' ') {
+        return { key: ' ', code: 'Space', keyCode: 32, modifiers: 0, unmodified: ' ' };
+    }
+    if (ch >= 'a' && ch <= 'z') {
+        const upper = ch.toUpperCase();
+        return { key: ch, code: `Key${upper}`, keyCode: upper.charCodeAt(0), modifiers: 0, unmodified: ch };
+    }
+    if (ch >= 'A' && ch <= 'Z') {
+        return { key: ch, code: `Key${ch}`, keyCode: ch.charCodeAt(0), modifiers: 8, unmodified: ch.toLowerCase() };
+    }
+    if (ch >= '0' && ch <= '9') {
+        return { key: ch, code: `Digit${ch}`, keyCode: ch.charCodeAt(0), modifiers: 0, unmodified: ch };
+    }
+    const sym = ASCII_SYMBOL_KEYS[ch];
+    if (sym) {
+        return {
+            key: ch,
+            code: sym.code,
+            keyCode: sym.keyCode,
+            modifiers: sym.shift ? 8 : 0,
+            unmodified: sym.unmodified,
+        };
+    }
+    return null;
+}
 export function findChromiumExecutable() {
     const candidates = [
         process.env.CHROMIUM_PATH,
@@ -1099,30 +1163,35 @@ export class RemoteBrowserSession {
             await this.ensureEditableIframeFocus();
             if (cmd.text.length <= 24 && /^[\x20-\x7e]+$/.test(cmd.text)) {
                 for (const ch of cmd.text) {
-                    const upper = ch.toUpperCase();
-                    const vk = ch === ' ' ? 32 : upper.charCodeAt(0);
-                    const code = /^[A-Z]$/.test(upper) ? `Key${upper}` : /^[0-9]$/.test(ch) ? `Digit${ch}` : ch === ' ' ? 'Space' : undefined;
+                    const desc = resolveAsciiKeyDescriptor(ch);
+                    if (!desc) {
+                        await this.cdp.send('Input.insertText', { text: ch });
+                        continue;
+                    }
                     await this.cdp.send('Input.dispatchKeyEvent', {
                         type: 'rawKeyDown',
-                        key: ch,
-                        ...(code ? { code } : {}),
-                        windowsVirtualKeyCode: vk,
-                        nativeVirtualKeyCode: vk,
+                        key: desc.key,
+                        code: desc.code,
+                        modifiers: desc.modifiers,
+                        windowsVirtualKeyCode: desc.keyCode,
+                        nativeVirtualKeyCode: desc.keyCode,
                     });
                     await this.cdp.send('Input.dispatchKeyEvent', {
                         type: 'char',
                         text: ch,
-                        unmodifiedText: ch,
-                        key: ch,
-                        ...(code ? { code } : {}),
-                        windowsVirtualKeyCode: vk,
+                        unmodifiedText: desc.unmodified,
+                        key: desc.key,
+                        code: desc.code,
+                        modifiers: desc.modifiers,
+                        windowsVirtualKeyCode: desc.keyCode,
                     });
                     await this.cdp.send('Input.dispatchKeyEvent', {
                         type: 'keyUp',
-                        key: ch,
-                        ...(code ? { code } : {}),
-                        windowsVirtualKeyCode: vk,
-                        nativeVirtualKeyCode: vk,
+                        key: desc.key,
+                        code: desc.code,
+                        modifiers: desc.modifiers,
+                        windowsVirtualKeyCode: desc.keyCode,
+                        nativeVirtualKeyCode: desc.keyCode,
                     });
                 }
             }
@@ -1166,8 +1235,9 @@ export class RemoteBrowserSession {
             }
             else if (modifiers && cmd.key.length === 1) {
                 const upper = cmd.key.toUpperCase();
-                const vk = upper.charCodeAt(0);
-                const code = /^[A-Z]$/.test(upper) ? `Key${upper}` : /^[0-9]$/.test(upper) ? `Digit${upper}` : undefined;
+                const desc = resolveAsciiKeyDescriptor(cmd.key);
+                const vk = desc ? desc.keyCode : upper.charCodeAt(0);
+                const code = desc ? desc.code : (/^[A-Z]$/.test(upper) ? `Key${upper}` : /^[0-9]$/.test(upper) ? `Digit${upper}` : undefined);
                 const commands = [];
                 if ((modifiers & 2) || (modifiers & 4)) {
                     if (upper === 'A') commands.push('selectAll');

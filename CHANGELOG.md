@@ -7,6 +7,16 @@ All notable releases of **Channel Proxy Hub** follow [Semantic Versioning](https
 
 ---
 
+## [v1.39.10] — 2027-01-01
+
+### 修复云端隔离浏览器无法输入 `.` 等 ASCII 标点符号
+
+- **修复云端浏览器键盘虚拟键码映射错误 (`src/core/auth/remote-browser-session.js`)**：
+  - 修复 `cmd.type === 'text'`（以及带修饰键的 `cmd.type === 'key'`）直接把 `ch.toUpperCase().charCodeAt(0)` 当作 `windowsVirtualKeyCode` 下发导致的严重 Bug：`.` 的 ASCII 码 `46` 恰好对应 `VK_DELETE`（删除键），导致在邮箱/密码输入框输入 `.` 时被 Chromium 当作删除键吞掉；同时修复 `-`（`45=VK_INSERT`）、`%&'(`（`37-40=方向键`）、`!"#$`（`33-36=PgUp/PgDn/End/Home`）、`@`/`_`/`+` 等全部 32 个 ASCII 标点符号的 US-QWERTY 虚拟键码、DOM `code` 与 `Shift` 修饰位映射（新增 `resolveAsciiKeyDescriptor`）。
+  - 在 `tests/regression/muse-ai-login.test.ts` 新增全量 ASCII 可打印字符（`0x20..0x7e`）与 `a.b@c.com` 输入事件回归测试。
+
+---
+
 ## [v1.39.9] — 2027-01-01
 
 ### 修复 Muse.ai 云端浏览器登录崩溃与 Cookie/cURL 入库校验
