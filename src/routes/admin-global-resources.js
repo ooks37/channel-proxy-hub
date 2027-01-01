@@ -1843,6 +1843,8 @@ export function registerAdminGlobalResourceRoutes(app, deps) {
                 pushAfterDeploy: Boolean(body.pushAfterDeploy),
                 modelKey: typeof body.modelKey === 'string' ? body.modelKey.trim() : '',
                 applyOverrides: body.applyOverrides !== false,
+                instructions: typeof body.instructions === 'string' ? body.instructions.trim() : '',
+                patchId: typeof body.patchId === 'string' ? body.patchId.trim() : '',
             });
             return res;
         }

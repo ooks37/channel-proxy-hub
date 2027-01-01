@@ -10837,7 +10837,9 @@ test("109. Default-On Auto-Update & Disguise-Watch Policy, PhanthyWork 0.0.0 URL
         const dw = new DisguiseWatchManager({ db, rootDir: process.cwd() });
         const dwCfg = dw.getConfig();
         assert.equal(dwCfg.enabled, true);
-        assert.equal(dwCfg.downloadEnabled, true);
+        assert.equal(dwCfg.downloadEnabled, false);
+        assert.equal(dwCfg.allowAiCodePatch, true);
+        assert.deepEqual(dwCfg.watchedClients, []);
         assert.equal(dwCfg.auditEnabled, true);
         assert.equal(dwCfg.aiAnalyzeEnabled, true);
         assert.equal(dwCfg.autoDeploy, true);
@@ -11660,5 +11662,90 @@ test("119. v1.34.0: 17-Channel Core Slim-Down, Muse/Muse.ai Usability Fixes, Wor
         assert.throws(() => assertSafeOutboundUrl(new URL("http://127.0.0.1:18080/v1/chat/completions"), { allowLocal: false }), /禁止|安全拦截|本地|环回|私有/);
     } finally {
         fsMod.rmSync(tmpDir, { recursive: true, force: true });
+    }
+});
+
+test("120. v1.36.0: Built-in Client Lightweight Mode (No Installer Download/Delete Churn), watchedClients Selector & Unrestricted AI Crypto/Auth Code Patcher", async () => {
+    const fsMod = await import("node:fs");
+    const os = await import("node:os");
+    const path = await import("node:path");
+    const { runAiCodePatch, rollbackCodePatch, listCodePatchBackups } = await import("../dist/core/disguise/ai-code-patcher.js");
+    const { classifyProtocolUpgrade } = await import("../dist/core/disguise/disguise-ai-analyzer.js");
+
+    // 1. API contract: status exposes built-in defaults, availableModels, codePatches, aiCodePatchReady; config saves watchedClients & allowAiCodePatch
+    const app = await buildApp({ dbPath: ":memory:", disableScheduler: true });
+    try {
+        const stRes = await app.inject({ method: "GET", url: "/api/system/disguise-watch/status" });
+        assert.equal(stRes.statusCode, 200);
+        const st = stRes.json();
+        assert.equal(st.config.downloadEnabled, false, "default must use built-in lightweight client mode without downloading installers");
+        assert.equal(st.config.allowAiCodePatch, true, "default must enable unrestricted AI crypto/auth code patching");
+        assert.deepEqual(st.config.watchedClients, []);
+        assert.equal(st.aiCodePatchReady, true);
+        assert.ok(Array.isArray(st.availableModels));
+        assert.ok(Array.isArray(st.codePatches));
+
+        const patchCfg = await app.inject({
+            method: "PATCH",
+            url: "/api/system/disguise-watch/config",
+            payload: { downloadEnabled: false, allowAiCodePatch: true, watchedClients: ["workbuddyCn", "raccoon", "zcode", "bogusClient"] },
+        });
+        assert.equal(patchCfg.statusCode, 200);
+        assert.deepEqual(patchCfg.json().config.watchedClients, ["workbuddyCn", "raccoon", "zcode"]);
+    } finally {
+        await app.close();
+    }
+
+    // 2. End-to-end sandboxed AI crypto/auth patch + backup + rollback in isolated temp directory
+    const tmpWs = fsMod.mkdtempSync(path.join(os.tmpdir(), "cph-smoke-patch-"));
+    try {
+        const rel = "src/channels/zcode-shared/claims.js";
+        const distRel = "dist/channels/zcode-shared/claims.js";
+        const orig = "export const ZCODE_HMAC_KEY = 'v1';\nexport function authHeader(tok) { return `Bearer ${tok}`; }\n";
+        fsMod.mkdirSync(path.dirname(path.join(tmpWs, rel)), { recursive: true });
+        fsMod.mkdirSync(path.dirname(path.join(tmpWs, distRel)), { recursive: true });
+        fsMod.writeFileSync(path.join(tmpWs, rel), orig, "utf8");
+        fsMod.writeFileSync(path.join(tmpWs, distRel), orig, "utf8");
+        const bDir = path.join(tmpWs, "data", "ai-patch-backups");
+
+        const pRes = await runAiCodePatch({
+            rootDir: tmpWs,
+            key: "zcode",
+            from: "4.2.4",
+            to: "4.3.0",
+            backupsDir: bDir,
+            invokeAi: async () => ({
+                ok: true,
+                modelUsed: "smoke-coder",
+                content: JSON.stringify({
+                    summary: "更新 ZCode HMAC 密钥与鉴权头",
+                    changedDomains: ["crypto", "auth"],
+                    edits: [
+                        { file: rel, target: "export const ZCODE_HMAC_KEY = 'v1';", replacement: "export const ZCODE_HMAC_KEY = 'v2';" },
+                        { file: rel, target: "return `Bearer ${tok}`;", replacement: "return `ZCodeV2 ${tok}`;" },
+                    ],
+                }),
+            }),
+            verifyCanary: async () => ({ status: "passed", summary: "ok" }),
+        });
+        assert.equal(pRes.ok, true);
+        assert.equal(pRes.status, "patched");
+        assert.ok(fsMod.readFileSync(path.join(tmpWs, distRel), "utf8").includes("ZCodeV2"));
+        assert.equal(listCodePatchBackups(bDir).length, 1);
+
+        const rb = rollbackCodePatch({ rootDir: tmpWs, patchId: pRes.patchId, backupsDir: bDir });
+        assert.equal(rb.ok, true);
+        assert.equal(fsMod.readFileSync(path.join(tmpWs, rel), "utf8"), orig);
+        assert.equal(fsMod.readFileSync(path.join(tmpWs, distRel), "utf8"), orig);
+    } finally {
+        fsMod.rmSync(tmpWs, { recursive: true, force: true });
+    }
+
+    // 3. Tier 3 Crypto/Auth classification + UI parity markers
+    const t3 = classifyProtocolUpgrade({ breakingRisk: "high", changes: [{ field: "Crypto", before: "a", after: "b", impact: "breaking" }] }, { allowAiCodePatch: true });
+    assert.equal(t3.aiCodePatchEligible, true);
+    const proViews = fsMod.readFileSync(new URL("../dist/web/assets/cph-pro-views.js", import.meta.url), "utf8");
+    for (const marker of ["直接采用本地内置客户端", "允许 AI 直接改写加密 / 鉴权 / 协议源码", "本地内置客户端监控范围", "AI源码改写（含加密/鉴权）", "AI 源码改写与备份快照", "回滚补丁"]) {
+        assert.ok(proViews.includes(marker), `cph-pro-views.js missing v1.36.0 UI marker: ${marker}`);
     }
 });

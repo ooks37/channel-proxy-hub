@@ -34,6 +34,7 @@ import { PromptSanitizer } from './core/disguise/prompt-sanitizer.js';
 import { DisguiseWatchManager } from './core/disguise/disguise-watch-manager.js';
 import { ProtocolWatchManager } from './core/disguise/protocol-watch-manager.js';
 import { analyzeAndPlanDisguiseUpgrade } from './core/disguise/disguise-ai-analyzer.js';
+import { runAiCodePatch } from './core/disguise/ai-code-patcher.js';
 import { verifyDeployedClient } from './core/disguise/canary-verifier.js';
 import { UpgradeExperienceStore } from './core/disguise/upgrade-experience.js';
 import { CLIENT_VERSION_DEFAULTS } from './core/disguise/version-sync.js';
@@ -951,60 +952,72 @@ export async function buildApp(options = {}) {
         draining = true;
         await disguiseAiRunner.close();
     });
-    disguiseWatchManager.aiAnalyzer = async (pendingItem, { modelKey = '', experienceContext = null, previousAttemptError = null } = {}) => {
-        const invokeAi = async ({ messages, modelKey: requestedKey }) => {
-            const allModels = listAssistantModels({ registry, accountRepo, modelRepo, routerRepo });
-            const candidates = [];
-            const pushUnique = (m) => { if (m && !candidates.includes(m)) candidates.push(m); };
-            if (requestedKey) {
-                pushUnique(allModels.find((m) => m.key === requestedKey || m.model === requestedKey));
-            }
-            // Prefer 'smart' global router first, then other global routes, then 1 model per distinct channel
-            pushUnique(allModels.find((m) => m.source === 'global' && m.model === 'smart'));
-            for (const m of allModels.filter((x) => x.source === 'global')) pushUnique(m);
-            const seenChannels = new Set();
-            for (const m of allModels.filter((x) => x.source !== 'global')) {
-                const ch = m.channelId || '';
-                if (!ch || seenChannels.has(ch)) continue;
-                seenChannels.add(ch);
-                pushUnique(m);
-            }
-            if (candidates.length === 0) {
-                return { ok: false, error: '当前没有可用的全局路由或专区对话模型' };
-            }
-            let lastErr = '模型调用失败';
-            for (const choice of candidates.slice(0, 8)) {
-                try {
-                    const res = await disguiseAiRunner.inject({
-                        method: 'POST',
-                        url: '/api/test-model',
-                        payload: {
-                            model: choice.model,
-                            ...(choice.channelId ? { channelId: choice.channelId } : {}),
-                            protocol: 'openai',
-                            stream: false,
-                            temperature: 0.1,
-                            max_tokens: 1800,
-                            messages,
-                        },
-                    });
-                    if (res.statusCode === 200) {
-                        const data = res.json();
-                        const content = data?.choices?.[0]?.message?.content;
-                        if (typeof content === 'string' && content.includes('{') && content.includes('}')) {
-                            return { ok: true, content, modelUsed: choice.key || choice.model };
-                        }
-                        lastErr = `模型 ${choice.model} 未返回 JSON 内容`;
-                        continue;
+    const invokeDisguiseAi = async ({ messages, modelKey: requestedKey, maxTokens = 1800 }) => {
+        const allModels = listAssistantModels({ registry, accountRepo, modelRepo, routerRepo });
+        const candidates = [];
+        const pushUnique = (m) => { if (m && !candidates.includes(m)) candidates.push(m); };
+        if (requestedKey) {
+            pushUnique(allModels.find((m) => m.key === requestedKey || m.model === requestedKey));
+        }
+        // Prefer 'smart' global router first, then other global routes, then 1 model per distinct channel
+        pushUnique(allModels.find((m) => m.source === 'global' && m.model === 'smart'));
+        for (const m of allModels.filter((x) => x.source === 'global')) pushUnique(m);
+        const seenChannels = new Set();
+        for (const m of allModels.filter((x) => x.source !== 'global')) {
+            const ch = m.channelId || '';
+            if (!ch || seenChannels.has(ch)) continue;
+            seenChannels.add(ch);
+            pushUnique(m);
+        }
+        if (candidates.length === 0) {
+            return { ok: false, error: '当前没有可用的全局路由或专区对话模型' };
+        }
+        let lastErr = '模型调用失败';
+        for (const choice of candidates.slice(0, 8)) {
+            try {
+                const res = await disguiseAiRunner.inject({
+                    method: 'POST',
+                    url: '/api/test-model',
+                    payload: {
+                        model: choice.model,
+                        ...(choice.channelId ? { channelId: choice.channelId } : {}),
+                        protocol: 'openai',
+                        stream: false,
+                        temperature: 0.1,
+                        max_tokens: maxTokens,
+                        messages,
+                    },
+                });
+                if (res.statusCode === 200) {
+                    const data = res.json();
+                    const content = data?.choices?.[0]?.message?.content;
+                    if (typeof content === 'string' && content.includes('{') && content.includes('}')) {
+                        return { ok: true, content, modelUsed: choice.key || choice.model };
                     }
-                    lastErr = `模型 ${choice.model} 返回 HTTP ${res.statusCode}`;
+                    lastErr = `模型 ${choice.model} 未返回 JSON 内容`;
+                    continue;
                 }
-                catch (err) {
-                    lastErr = `模型 ${choice.model} 异常: ${err?.message || err}`;
-                }
+                lastErr = `模型 ${choice.model} 返回 HTTP ${res.statusCode}`;
             }
-            return { ok: false, error: lastErr };
-        };
+            catch (err) {
+                lastErr = `模型 ${choice.model} 异常: ${err?.message || err}`;
+            }
+        }
+        return { ok: false, error: lastErr };
+    };
+    const patchBackupsDir = dbPath === ':memory:'
+        ? path.join(path.resolve(__dirname, '..'), 'data', 'ai-patch-backups')
+        : path.join(path.dirname(path.resolve(dbPath)), 'ai-patch-backups');
+    disguiseWatchManager.patchBackupsDir = patchBackupsDir;
+    disguiseWatchManager.listAvailableModels = () => listAssistantModels({ registry, accountRepo, modelRepo, routerRepo }).map((m) => ({
+        key: m.key,
+        label: m.label || m.model,
+        model: m.model,
+        source: m.source,
+        channelId: m.channelId || null,
+    }));
+    disguiseWatchManager.aiAnalyzer = async (pendingItem, { modelKey = '', experienceContext = null, previousAttemptError = null } = {}) => {
+        const allowAiCodePatch = Boolean(disguiseWatchManager.getConfig()?.allowAiCodePatch);
         return analyzeAndPlanDisguiseUpgrade({
             key: pendingItem.key,
             from: pendingItem.from,
@@ -1012,10 +1025,26 @@ export async function buildApp(options = {}) {
             artifactFile: pendingItem.download?.file || null,
             rootDir: path.resolve(__dirname, '..'),
             protocolSyncManager,
-            invokeAi,
+            invokeAi: invokeDisguiseAi,
             modelKey,
             experienceContext,
             previousAttemptError,
+            allowAiCodePatch,
+        });
+    };
+    disguiseWatchManager.aiCodePatcher = async ({ key, from = '', to = '', instructions = '', diff = null, evidence = null, modelKey = '' } = {}) => {
+        return runAiCodePatch({
+            rootDir: path.resolve(__dirname, '..'),
+            key,
+            from,
+            to,
+            instructions,
+            diff,
+            evidence,
+            invokeAi: invokeDisguiseAi,
+            modelKey,
+            backupsDir: patchBackupsDir,
+            verifyCanary: async ({ key: ck, version }) => verifyDeployedClient({ key: ck, version, registry, accountRepo }),
         });
     };
     // Serve built Vue 3 console if present

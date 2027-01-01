@@ -166,7 +166,8 @@ export function isMaterialSchemaChange(change) {
 }
 
 // Recompute from evidence even for cached reports; never trust a model-supplied tier.
-export function classifyProtocolUpgrade(diff = {}) {
+export function classifyProtocolUpgrade(diff = {}, opts = {}) {
+    const allowAiCodePatch = Boolean(opts?.allowAiCodePatch);
     const changes = Array.isArray(diff.changes) ? diff.changes : [];
     const endpointChanges = changes.filter(isMaterialEndpointChange);
     const schemaChanges = changes.filter(isMaterialSchemaChange);
@@ -176,11 +177,18 @@ export function classifyProtocolUpgrade(diff = {}) {
     const migration = endpointChanges.length || rules.length || (!changes.length && diff.hasEndpointChanges);
     const covered = clean.length > 0 && clean.length === rules.length && clean.length === endpointChanges.length &&
         clean.every(({ from, to }) => endpointChanges.some(c => c.before === from && c.after === to) &&
-            [from, to].every(path => /^\/[a-z0-9_./~-]+$/i.test(path) && !/(?:^|\/)(?:auth|oauth2?|login|token|session|refresh|sign(?:ature)?)(?:[./_-]|$)/i.test(path)));
+            [from, to].every(path => /^\/[a-z0-9_./~-]+$/i.test(path) &&
+                (allowAiCodePatch || !/(?:^|\/)(?:auth|oauth2?|login|token|session|refresh|sign(?:ature)?)(?:[./_-]|$)/i.test(path))));
     const manual = diff.invalidPathRewrites || core || schemaChanges.length || (!changes.length && diff.hasSchemaChanges) ||
         !['low', 'medium'].includes(diff.breakingRisk) || (migration && !covered);
     const tier = manual ? 3 : migration ? 2 : 1;
-    return { tier, endpointChanges, schemaChanges, tierLabel: ['','声明式配置升级','轻量端点迁移','协议内核、加密、鉴权或兼容性审核'][tier] };
+    const tierLabel = [
+        '',
+        '声明式配置升级',
+        '轻量端点迁移',
+        allowAiCodePatch ? '协议/加密/鉴权大改（已授权 AI 源码改写）' : '协议内核、加密、鉴权或兼容性审核',
+    ][tier];
+    return { tier, endpointChanges, schemaChanges, tierLabel, aiCodePatchEligible: Boolean(allowAiCodePatch && tier === 3) };
 }
 
 function scanRuntimeTokens(text, out) {
@@ -1063,6 +1071,7 @@ export async function analyzeAndPlanDisguiseUpgrade({
     modelKey = '',
     experienceContext = null,
     previousAttemptError = null,
+    allowAiCodePatch = false,
 } = {}) {
     const started = Date.now();
     const extracted = await extractArtifactSignals(artifactFile, { key, version: to });
@@ -1079,7 +1088,9 @@ export async function analyzeAndPlanDisguiseUpgrade({
         '4. If the existing adapter already dynamically injects the version and the header/runtime schema is unchanged, leave recommendedOverride.userAgent as "" and headers as {} (version bump only). If the new release changed the User-Agent template, Chrome/Electron/Bun/CLI/VSCode runtime version, added/updated/removed a non-auth client header, renamed a same-origin API path, or added a required non-secret query param / scalar JSON body default, populate recommendedOverride.userAgent / headers / removeHeaders / runtimeVersions (keys: chrome, electron, bun, cli, vscode, version_code) / pathRewrites ([{"from":"/old","to":"/new"}]) / queryParams / bodyDefaults.',
         '5. ONLY put fields that ACTUALLY CHANGED into `changes`. Do NOT include unchanged checklist rows (if User-Agent, Header, Runtime, Endpoint, or Schema did not change, OMIT them from `changes`!).',
         '6. Installer/updater CDN download domains (e.g. cdn-*.releases, latest.yml) and third-party multi-provider lists are NOT breaking API endpoint changes. Only emit `field: "Endpoint"` with `"impact": "breaking"` when the channel\'s own inference, auth, billing/quota, or activity/marketing/gift-claim API host, path, or required header (e.g. X-Platform, /api/v1/marketing/*, /v2/billing/meter/*) actually changed or broke compatibility. When a same-origin API path changed cleanly, provide exact `pathRewrites` in `recommendedOverride` so it can be canary-verified and auto-rolled-back if needed.',
-        'Report protocol kernel/framing, encryption/signature and authentication changes as Protocol, Crypto and Auth respectively, never as path-only migrations. Do not include credentials, keys or signing details. For path-only changes use literal paths in before and after.',
+        allowAiCodePatch
+            ? 'Report protocol kernel/framing, encryption/signature and authentication changes accurately as Protocol, Crypto and Auth (admin enabled unrestricted AI code patching for crypto & auth; include concrete migration details without leaking live user secrets). For path-only changes use literal paths in before and after.'
+            : 'Report protocol kernel/framing, encryption/signature and authentication changes as Protocol, Crypto and Auth respectively, never as path-only migrations. Do not include credentials, keys or signing details. For path-only changes use literal paths in before and after.',
         '7. Pay attention to `historicalExperience` if provided: avoid repeating overrides that previously caused rollbacks.',
         '8. Output ONLY one valid JSON object (no markdown prose outside JSON), with Simplified Chinese text in summary/reason/notes:',
         '{"summary":"简明中文对比结论","changed":true,"breakingRisk":"low|medium|high","changes":[{"field":"Version|User-Agent|Header|Endpoint|Runtime|Schema|Protocol|Crypto|Auth","before":"...","after":"...","reason":"...","impact":"none|compatible|breaking"}],"recommendedOverride":{"version":"<newVersion>","userAgent":"","headers":{},"removeHeaders":[],"runtimeVersions":{},"pathRewrites":[],"queryParams":{},"bodyDefaults":{}},"notes":"简短中文升级备注(<=120字)"}',
@@ -1207,8 +1218,8 @@ export async function analyzeAndPlanDisguiseUpgrade({
     const hasSchemaChanges = changes.some((c) => isMaterialSchemaChange(c));
     const rawPaths = parsed.recommendedOverride?.pathRewrites;
     const invalidPathRewrites = rawPaths != null && (!Array.isArray(rawPaths) || rawPaths.length !== (recommendedOverride.pathRewrites?.length || 0));
-    const { tier, tierLabel } = classifyProtocolUpgrade({ changes, recommendedOverride, breakingRisk, invalidPathRewrites });
-    const aiReview = aiUsed && tier === 3 ? await reviewTier3(invokeAi, modelKey, userPayload, changes) : null;
+    const { tier, tierLabel, aiCodePatchEligible } = classifyProtocolUpgrade({ changes, recommendedOverride, breakingRisk, invalidPathRewrites }, { allowAiCodePatch });
+    const aiReview = aiUsed && tier === 3 && !allowAiCodePatch ? await reviewTier3(invokeAi, modelKey, userPayload, changes) : null;
     const requiresManualReview = !aiUsed;
 
     return {
@@ -1218,14 +1229,16 @@ export async function analyzeAndPlanDisguiseUpgrade({
         durationMs: Date.now() - started,
         ...(aiReview ? { aiReview } : {}),
         reviewTasks: aiReview ? [] : !aiUsed ? ['补充官方发行说明或安装包证据，重新分析并核对兼容性'] :
-            [...new Set(changes.map(c => ({
-                Endpoint: '核对官方 API 路径、支持的方法与弃用日期，使用离线响应样例验证兼容性',
-                Protocol: '核对官方协议版本、消息帧与流式终止规则，使用离线样例回归',
-                Crypto: '按官方测试向量核验标准库互操作性，禁止热补丁修改加密实现',
-                Auth: '核对官方授权流程、权限范围、过期和撤销处理，禁止热补丁修改凭据',
-                Schema: '对照官方 SDK 契约，回归必填字段、错误响应和流式结束事件',
-                Runtime: '核对官方 SDK 支持的运行时范围并执行冒烟测试',
-            })[c.field] || '检查官方发布说明，回归基础请求、错误处理与取消请求'))],
+            allowAiCodePatch && tier === 3
+                ? ['已授权 AI 直接改写加密 / 鉴权 / 协议源码，可自动生成沙盒校验补丁并经实网探活生效']
+                : [...new Set(changes.map(c => ({
+                    Endpoint: '核对官方 API 路径、支持的方法与弃用日期，使用离线响应样例验证兼容性',
+                    Protocol: '核对官方协议版本、消息帧与流式终止规则，使用离线样例回归',
+                    Crypto: '按官方测试向量核验标准库互操作性，或开启 AI 源码改写自动适配',
+                    Auth: '核对官方授权流程、权限范围、过期和撤销处理，或开启 AI 源码改写自动适配',
+                    Schema: '对照官方 SDK 契约，回归必填字段、错误响应和流式结束事件',
+                    Runtime: '核对官方 SDK 支持的运行时范围并执行冒烟测试',
+                })[c.field] || '检查官方发布说明，回归基础请求、错误处理与取消请求'))],
         at: new Date().toISOString(),
         aiUsed,
         ...(skippedReason ? { skippedReason } : {}),
@@ -1257,7 +1270,7 @@ export async function analyzeAndPlanDisguiseUpgrade({
             summary: String(parsed.summary || '').trim().slice(0, 800),
             changed: Boolean(parsed.changed !== false),
             breakingRisk: aiUsed ? breakingRisk : 'unknown',
-            tier, tierLabel, invalidPathRewrites,
+            tier, tierLabel, aiCodePatchEligible: Boolean(aiCodePatchEligible), invalidPathRewrites,
             hasEndpointChanges,
             hasSchemaChanges,
             requiresManualReview,

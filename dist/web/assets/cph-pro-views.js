@@ -1,10 +1,10 @@
-import { quotaLines, quotaWindow } from './cph-quota-windows.js?v=1.35.0';
-import { AddRoute } from './cph-add-route.js?v=1.35.0';
-import { healthPanel } from './cph-update-health.js?v=1.35.0';
-import { createVisibility } from './cph-visibility.js?v=1.35.0';
+import { quotaLines, quotaWindow } from './cph-quota-windows.js?v=1.36.0';
+import { AddRoute } from './cph-add-route.js?v=1.36.0';
+import { healthPanel } from './cph-update-health.js?v=1.36.0';
+import { createVisibility } from './cph-visibility.js?v=1.36.0';
 /* Auto-compiled via @vue/compiler-sfc 3.5.46 */
-import { create_CreditTokenRatioTab } from './cph-ratio-calc.js?v=1.35.0';
-export { create_GlobalRouterView } from './cph-router-pro.js?v=1.35.0';
+import { create_CreditTokenRatioTab } from './cph-ratio-calc.js?v=1.36.0';
+export { create_GlobalRouterView } from './cph-router-pro.js?v=1.36.0';
 // ── Shared UX helpers (single source for version / units / danger confirms / skeleton / pager) ──
 function checkinOutcome(res) {
   return `本次成功 ${res.totalSucceeded || 0} · 今日已完成 ${res.skippedAlreadyDone || 0} · 无活动或不适用 ${res.totalSkipped || 0} · 暂缓 ${res.totalDeferred || 0} · 失败 ${res.totalFailed || 0}`;
@@ -12197,7 +12197,7 @@ export function create_SettingsDisguiseWatchPanel() {
       const auditing = ref(false);
       const actionBusy = ref('');
       const showReceiverAdvanced = ref(false);
-      const form = ref({ enabled: true, intervalMin: 60, downloadEnabled: true, auditEnabled: true, notifyWebhook: true, autoDeploy: true, autoPush: true, aiAnalyzeEnabled: true, aiModelKey: '' });
+      const form = ref({ enabled: true, intervalMin: 60, downloadEnabled: false, auditEnabled: true, notifyWebhook: true, autoDeploy: true, autoPush: true, aiAnalyzeEnabled: true, allowAiCodePatch: true, aiModelKey: '', watchedClients: [] });
 
       // Protocol Sync Hub (external-key push/pull + extensible all-client protocol catalog)
       const psStatus = ref(null);
@@ -12256,16 +12256,17 @@ export function create_SettingsDisguiseWatchPanel() {
       // Keep local changes per field. A partial PATCH must not reset other draft fields.
       function draft(model) {
         const baseline = ref(null);
-        const changes = () => Object.fromEntries(Object.entries(model.value).filter(([k, v]) => baseline.value && v !== baseline.value[k]));
+        const eq = (a, b) => (Array.isArray(a) || Array.isArray(b)) ? JSON.stringify(a || []) === JSON.stringify(b || []) : a === b;
+        const changes = () => Object.fromEntries(Object.entries(model.value).filter(([k, v]) => baseline.value && !eq(v, baseline.value[k])));
         return {
           dirty: computed(() => Object.keys(changes()).length > 0),
-          discard() { if (baseline.value) model.value = { ...baseline.value }; },
+          discard() { if (baseline.value) model.value = JSON.parse(JSON.stringify(baseline.value)); },
           changes,
           merge(next, saved = {}) {
             const local = changes();
             for (const k of Object.keys(saved)) delete local[k];
-            baseline.value = next;
-            model.value = { ...next, ...local };
+            baseline.value = JSON.parse(JSON.stringify(next));
+            model.value = { ...JSON.parse(JSON.stringify(next)), ...local };
           },
         };
       }
@@ -12709,8 +12710,8 @@ export function create_SettingsDisguiseWatchPanel() {
         return clientRows.value.filter(c => (!q || [c.label, c.key, c.active, c.baked, c.live?.version].join(' ').toLowerCase().includes(q)) &&
           (filter.value === 'all' || (filter.value === 'pending' ? c.pending : c.stateLabel === filter.value)));
       });
-      const eventLabels = { 'ai-review-hold': 'AI 复审后保留当前版', 'traffic-verified': '正式流量验收通过', rollback_failed: '回滚未确认', verification_pending: '等待验收', push_failed: '下游未确认', 'analysis-unverified': '分析未通过', 'update-blocked-manual': '待人工审核', 'update-action-failed': '操作未完成', 'update-ai-upgraded': 'AI 分析后部署', 'update-analyzed': '分析完成', 'update-detected': '发现更新', 'update-resolved': '已同步', 'update-superseded': '新版取代旧待审', 'update-dismissed': '已忽略', 'update-deployed': '已部署', 'update-pushed': '已推送', 'canary-rollback-retry': '金丝雀回滚降级重试', 'rollback-recovery-queued': '流量回滚后待审核', 'version-quarantined': '异常版本已隔离', 'check-error': '巡检失败' };
-      const strategyLabels = { 'full-ai-override': 'AI 完整适配', 'version-only-safe': '纯版本安全降级', 'version-only-canary': '纯版本金丝雀验证' };
+      const eventLabels = { 'ai-code-patched': 'AI 源码改写', 'ai-code-patch-rolled-back': '补丁已回滚', 'ai-review-hold': 'AI 复审后保留当前版', 'traffic-verified': '正式流量验收通过', rollback_failed: '回滚未确认', verification_pending: '等待验收', push_failed: '下游未确认', 'analysis-unverified': '分析未通过', 'update-blocked-manual': '待人工审核', 'update-action-failed': '操作未完成', 'update-ai-upgraded': 'AI 分析后部署', 'update-analyzed': '分析完成', 'update-detected': '发现更新', 'update-resolved': '已同步', 'update-superseded': '新版取代旧待审', 'update-dismissed': '已忽略', 'update-deployed': '已部署', 'update-pushed': '已推送', 'canary-rollback-retry': '金丝雀回滚降级重试', 'rollback-recovery-queued': '流量回滚后待审核', 'version-quarantined': '异常版本已隔离', 'check-error': '巡检失败' };
+      const strategyLabels = { 'builtin-lightweight-canary': '本地内置轻量探活', 'full-ai-override': 'AI 完整适配', 'version-only-safe': '纯版本安全降级', 'version-only-canary': '纯版本金丝雀验证' };
       const canaryLabels = { passed: '实网金丝雀通过', offline_verified: '离线配置校验通过', inconclusive: '探活待实时观察', failed: '金丝雀未通过' };
       const auditSummary = computed(() => status.value?.state?.lastAuditSummary || null);
       const auditFindings = computed(() => status.value?.state?.latestAudit?.findings || []);
@@ -12724,11 +12725,13 @@ export function create_SettingsDisguiseWatchPanel() {
         watchDraft.merge({
           enabled: c.enabled !== false,
           intervalMin: Number.isFinite(Number(c.intervalMin)) ? Number(c.intervalMin) : 60,
-          downloadEnabled: c.downloadEnabled !== false,
+          downloadEnabled: Boolean(c.downloadEnabled),
           auditEnabled: c.auditEnabled !== false,
           notifyWebhook: c.notifyWebhook !== false,
           aiAnalyzeEnabled: c.aiAnalyzeEnabled !== false,
+          allowAiCodePatch: c.allowAiCodePatch !== false,
           aiModelKey: c.aiModelKey || '',
+          watchedClients: Array.isArray(c.watchedClients) ? [...c.watchedClients] : [],
           autoDeploy: c.autoDeploy !== false,
           autoPush: c.autoPush !== false,
         }, saved);
@@ -12833,7 +12836,15 @@ export function create_SettingsDisguiseWatchPanel() {
           const r = (res?.results || [])[0];
           const label = r ? `${r.key}${r.to ? ' v' + r.to : ''}` : key;
           if (r && r.ok === false) {
-            emit('notify', `${action === 'deploy' ? '热部署' : action === 'ai-upgrade' ? 'AI 分析升级' : action === 'analyze' ? 'AI 分析' : action === 'download' ? '下载' : action === 'push' ? '推送' : '操作'} ${label} 失败：${r.error || r.result?.error || r.result?.reason || '未知错误'}`, 'error');
+            emit('notify', `${action === 'deploy' ? '热部署' : action === 'ai-upgrade' ? 'AI 分析升级' : action === 'ai-code-patch' ? 'AI 源码改写' : action === 'rollback-patch' ? '补丁回滚' : action === 'analyze' ? 'AI 分析' : action === 'download' ? '下载' : action === 'push' ? '推送' : '操作'} ${label} 失败：${r.error || r.result?.error || r.result?.reason || '未知错误'}`, 'error');
+          } else if (action === 'ai-code-patch') {
+            const pr = r?.result || res?.result || {};
+            emit('notify', pr.status === 'no_changes_needed'
+              ? `${label} AI 核对源码已兼容，无需改动（${pr.summary || 'ok'}）`
+              : `${label} AI 源码改写完成：已更新 ${(pr.files || []).length} 个文件（备份 ${pr.patchId || '已保存'}）`);
+          } else if (action === 'rollback-patch') {
+            const rb = r?.result || res?.result || {};
+            emit('notify', `已回滚补丁 ${rb.patchId || extra.patchId || ''}，恢复 ${(rb.restored || []).length} 个文件`);
           } else if (action === 'download') {
             const st = r?.result?.status;
             emit('notify', `安装包 ${label}：${st === 'downloaded' ? '下载完成' : st === 'exists' ? '已存在' : st === 'skipped' ? '跳过（' + (r?.result?.reason || '') + '）' : '已处理'}`);
@@ -12939,19 +12950,25 @@ export function create_SettingsDisguiseWatchPanel() {
                   INTERVALS.map((it) => h('option', { key: it.v, value: String(it.v) }, it.label))),
               ]),
               h('div', { class: 'field', style: { 'margin-bottom': '0' } }, [
-                h('label', null, '发现新版本时'),
-                h('div', { style: { display: 'flex', 'flex-direction': 'column', gap: '4px', padding: '4px 0' } }, [
+                h('label', null, '发现新版本与 AI 改写策略'),
+                h('div', { style: { display: 'flex', 'flex-direction': 'column', gap: '5px', padding: '4px 0' } }, [
                   h('label', { class: 'row', style: { gap: '6px', cursor: 'pointer', 'font-size': '12px' } }, [
-                    h('input', { type: 'checkbox', checked: !!form.value.downloadEnabled, onChange: (ev) => { form.value.downloadEnabled = ev.target.checked; } }),
-                    h('span', null, '自动下载官方安装包'),
+                    h('input', { type: 'checkbox', checked: !form.value.downloadEnabled, onChange: (ev) => { form.value.downloadEnabled = !ev.target.checked; } }),
+                    h('span', null, '直接采用本地内置客户端（轻量模式：仅版本热更 + 实网探活，不反复下载/删除安装包）'),
                   ]),
-                  h('label', { class: 'row', style: { gap: '6px' } }, [
+                  h('label', { class: 'row', style: { gap: '6px', cursor: 'pointer', 'font-size': '12px' } }, [
+                    h('input', { type: 'checkbox', checked: !!form.value.allowAiCodePatch, onChange: (ev) => { form.value.allowAiCodePatch = ev.target.checked; } }),
+                    h('span', null, '允许 AI 直接改写加密 / 鉴权 / 协议源码（不限制 Tier 3，沙盒语法校验 + 自动备份 + 失败回滚）'),
+                  ]),
+                  h('label', { class: 'row', style: { gap: '6px', cursor: 'pointer', 'font-size': '12px' } }, [
                     h('input', { type: 'checkbox', checked: form.value.aiAnalyzeEnabled, onChange: ev => { form.value.aiAnalyzeEnabled = ev.target.checked; } }),
-                    h('span', null, '自动部署前要求有效 AI 报告（可能产生模型费用；无报告暂停）'),
+                    h('span', null, '启用 AI 升级分析与异常自愈（结合下方模型）'),
                   ]),
-                  h('label', null, [
-                    h('span', null, '首选分析模型（留空自动选择）'),
-                    h('input', { value: form.value.aiModelKey, maxlength: 120, onInput: ev => { form.value.aiModelKey = ev.target.value; } }),
+                  h('label', { style: { display: 'flex', 'flex-direction': 'column', gap: '3px', 'font-size': '12px' } }, [
+                    h('span', { class: 'text-muted' }, '首选分析 / 改写模型（留空自动选择本机可用路由）'),
+                    h('input', { class: 'input mono', list: 'cph-dw-model-list', value: form.value.aiModelKey, maxlength: 120, placeholder: '留空自动选择，或从下拉框选模型', onInput: ev => { form.value.aiModelKey = ev.target.value; } }),
+                    h('datalist', { id: 'cph-dw-model-list' },
+                      (status.value?.availableModels || []).map((m) => h('option', { key: m.key, value: m.key }, m.label || m.model))),
                   ]),
                   h('label', { class: 'row', style: { gap: '6px', cursor: 'pointer', 'font-size': '12px' } }, [
                     h('input', { type: 'checkbox', checked: !!form.value.autoDeploy, onChange: (ev) => { form.value.autoDeploy = ev.target.checked; } }),
@@ -12982,6 +12999,38 @@ export function create_SettingsDisguiseWatchPanel() {
                   h('span', { class: 'text-muted', style: { 'font-size': '11.5px' } }, status.value?.nextRunAt ? '下次：' + fmtTimeBj(status.value.nextRunAt) : '未安排下次巡检'),
                 ]),
               ]),
+            ]),
+            h('div', { style: { padding: '10px', border: '1px solid var(--border)', 'border-radius': '8px', background: 'var(--surface-subtle)', display: 'flex', 'flex-direction': 'column', gap: '8px' } }, [
+              h('div', { class: 'row', style: { 'justify-content': 'space-between', gap: '6px', 'flex-wrap': 'wrap' } }, [
+                h('div', null, [
+                  h('strong', { style: { 'font-size': '12.5px' } }, `本地内置客户端监控范围（${form.value.watchedClients.length === 0 ? '全部 ' + clientRows.value.length + ' 个内置客户端' : '已选 ' + form.value.watchedClients.length + ' / ' + clientRows.value.length}）`),
+                  h('div', { class: 'text-muted', style: { 'font-size': '11px', 'margin-top': '2px' } }, '留空即监控全部内置客户端；也可只勾选关心的内置客户端，未勾选的不探测、不下载、不更新。'),
+                ]),
+                h('div', { class: 'row', style: { gap: '6px' } }, [
+                  h('button', { type: 'button', class: 'btn sm', onClick: () => { form.value.watchedClients = []; } }, '全部内置客户端'),
+                  h('button', { type: 'button', class: 'btn sm', onClick: () => { form.value.watchedClients = ['workbuddyCn', 'workbuddyIntl', 'raccoon', 'zcode', 'muse'].filter((k) => clientRows.value.some((c) => c.key === k)); } }, '仅选主力'),
+                ]),
+              ]),
+              h('div', { style: { display: 'flex', 'flex-wrap': 'wrap', gap: '6px' } },
+                clientRows.value.map((c) => {
+                  const active = form.value.watchedClients.length === 0 || form.value.watchedClients.includes(c.key);
+                  return h('label', {
+                    key: c.key,
+                    style: { display: 'inline-flex', 'align-items': 'center', gap: '5px', padding: '4px 8px', border: '1px solid var(--border)', 'border-radius': '6px', background: active ? 'var(--surface)' : 'transparent', cursor: 'pointer', 'font-size': '11.5px', opacity: active ? '1' : '0.6' },
+                  }, [
+                    h('input', {
+                      type: 'checkbox',
+                      checked: active,
+                      onChange: (ev) => {
+                        const allKeys = clientRows.value.map((x) => x.key);
+                        const cur = form.value.watchedClients.length === 0 ? [...allKeys] : [...form.value.watchedClients];
+                        const next = ev.target.checked ? [...new Set([...cur, c.key])] : cur.filter((x) => x !== c.key);
+                        form.value.watchedClients = next.length >= allKeys.length ? [] : next;
+                      },
+                    }),
+                    h('span', null, c.label),
+                  ]);
+                })),
             ]),
             h('div', { class: 'row', style: { 'justify-content': 'flex-end', gap: '6px' } }, [
               h('button', { type: 'button', class: 'btn primary sm', disabled: saving.value || !watchDraft.dirty.value, onClick: saveConfig }, saving.value ? '保存中...' : '保存监控配置'),
@@ -13096,6 +13145,20 @@ export function create_SettingsDisguiseWatchPanel() {
                           h('button', { type: 'button', class: 'btn sm', disabled: !!actionBusy.value, onClick: () => runUpdateAction('dismiss', c.key, c.pending.to) }, '忽略'),
                         ])
                       : null,
+                    status.value?.config?.allowAiCodePatch && status.value?.aiCodePatchReady
+                      ? h('div', { class: 'row', style: { gap: '4px', 'margin-top': '6px', 'flex-wrap': 'wrap' } }, [
+                          h('button', {
+                            type: 'button',
+                            class: 'btn sm',
+                            disabled: !!actionBusy.value,
+                            onClick: () => {
+                              const note = window.prompt(`为 ${c.label} 触发 AI 自主源码改写（可修改加密/鉴权/协议/活动代码；留空按默认最新状态自检）：`, '');
+                              if (note === null) return;
+                              runUpdateAction('ai-code-patch', c.key, c.pending?.to || c.active, { instructions: note });
+                            },
+                          }, actionBusy.value === `ai-code-patch:${c.key}` ? 'AI改写中...' : 'AI源码改写（含加密/鉴权）'),
+                        ])
+                      : null,
                   ]))
                 ),
           ]),
@@ -13169,6 +13232,34 @@ export function create_SettingsDisguiseWatchPanel() {
                       h('span', { class: 'mono text-muted', style: { 'font-size': '11px' } }, fmtTimeBj(ev.at)),
                     ])),
               ]),
+            ])
+          : null,
+        (status.value?.codePatches || []).length > 0
+          ? h('section', { class: 'cph-cfg-card' }, [
+              h('div', { class: 'cph-cfg-head' }, [
+                h('div', null, [
+                  h('div', { class: 'cph-cfg-title' }, `AI 源码改写与备份快照（${status.value.codePatches.length} 条）`),
+                  h('div', { class: 'cph-cfg-sub' }, '每次 AI 修改加密 / 鉴权 / 协议源码前均已保存完整原文件备份，支持一键无损回滚。'),
+                ]),
+              ]),
+              h('div', { class: 'cph-cfg-body', style: { display: 'flex', 'flex-direction': 'column', gap: '6px' } },
+                status.value.codePatches.slice(0, 12).map((cp) => h('div', {
+                  key: cp.patchId,
+                  class: 'row',
+                  style: { 'justify-content': 'space-between', gap: '8px', padding: '6px 10px', border: '1px solid var(--border)', 'border-radius': '6px', 'font-size': '12px', 'flex-wrap': 'wrap' },
+                }, [
+                  h('div', { style: { display: 'flex', 'flex-direction': 'column', gap: '2px' } }, [
+                    h('div', { class: 'row', style: { gap: '6px', 'flex-wrap': 'wrap' } }, [
+                      h('span', { class: wt(['pill', cp.rolledBackAt ? 'slate' : 'green']), style: { 'font-size': '10.5px' } }, cp.rolledBackAt ? '已回滚' : '已生效'),
+                      h('strong', null, `${cp.key}${cp.to ? ' v' + cp.to : ''}`),
+                      h('span', { class: 'mono text-muted', style: { 'font-size': '11px' } }, `${(cp.files || []).join(', ')}`),
+                    ]),
+                    h('div', { class: 'text-muted', style: { 'font-size': '11px' } }, `${cp.summary || 'AI 源码补丁'}${cp.modelUsed ? ' · ' + cp.modelUsed : ''} · ${fmtTimeBj(cp.at)}`),
+                  ]),
+                  !cp.rolledBackAt
+                    ? h('button', { type: 'button', class: 'btn sm danger', disabled: !!actionBusy.value, onClick: () => cphConfirmDanger(`确认回滚补丁 ${cp.patchId} 并恢复原始源码？`) && runUpdateAction('rollback-patch', cp.key, cp.to, { patchId: cp.patchId }) }, '回滚补丁')
+                    : null,
+                ]))),
             ])
           : null,
         historyRows.value.length > 0
@@ -13608,7 +13699,7 @@ export function create_SettingsDisguiseWatchPanel() {
         const publisherOnly = publisher && !receiver;
         return h('div', { class: 'watch-entries' }, [
           entry('schedule', '自动更新', summary(w, watchError.value, w?.enabled ? `每 ${w?.intervalMin} 分钟巡检` : '定时巡检未开启'),
-            `自动下载 · 热部署 · 告警${w?.autoDeploy ? '（已设自动部署）' : ''}`, 'settings'),
+            `${w?.downloadEnabled ? '下载安装包' : '本地内置客户端轻量模式'} · ${w?.allowAiCodePatch ? 'AI 源码改写(含加密/鉴权)' : '仅配置热部署'}`, 'settings'),
           !publisherOnly
             ? entry('up', '上游对接', summary(p, syncError.value, `${receiver ? '接收中' : '接收端关闭'} · ${psStatus.value?.upstreams?.length ?? 0} 个上游`),
                 receiver ? `${p.pullIntervalMin ? '每 ' + p.pullIntervalMin + ' 分钟拉取' : '仅推送或手动'} · ${p.autoApplyIncoming ? '自动生效' : '人工确认'}` : '接入上游 · 定时拉取 · 自动生效', 'sync', 'up')

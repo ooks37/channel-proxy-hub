@@ -10,8 +10,9 @@ import { CLIENT_VERSION_DEFAULTS, getClientVersionSnapshot, refreshAllClientVers
 import { runDisguiseAudit, downloadArtifact, resolveArtifactUrl, CONSTANT_SPECS, pruneArtifactDownloads, VERSION_ONLY_CLIENT_KEYS } from './disguise-audit.js';
 import { classifyProtocolUpgrade } from './disguise-ai-analyzer.js';
 import { UpgradeExperienceStore } from './upgrade-experience.js';
+import { listCodePatchBackups, rollbackCodePatch } from './ai-code-patcher.js';
 
-const WATCH_FLAGS = ['enabled', 'downloadEnabled', 'auditEnabled', 'notifyWebhook', 'autoDeploy', 'autoPush', 'aiAnalyzeEnabled'];
+const WATCH_FLAGS = ['enabled', 'downloadEnabled', 'auditEnabled', 'notifyWebhook', 'autoDeploy', 'autoPush', 'aiAnalyzeEnabled', 'allowAiCodePatch'];
 const MAX_AUTONOMOUS_ATTEMPTS = 4;
 const RETRY_BACKOFF_MS = (process.env.NODE_ENV === 'test' || process.env.VITEST)
     ? [20, 40, 80, 160]
@@ -106,6 +107,7 @@ export class DisguiseWatchManager {
         this.db = deps.db || null;
         this.rootDir = path.resolve(deps.rootDir || process.cwd());
         this.downloadsRoot = deps.downloadsRoot || path.join(this.rootDir, 'data', 'disguise-downloads');
+        this.patchBackupsDir = deps.patchBackupsDir || path.join(this.rootDir, 'data', 'ai-patch-backups');
         this.notifier = deps.notifier || null;
         this.experienceStore = deps.experienceStore || new UpgradeExperienceStore({ db: this.db });
         this.onDeployUpdate = typeof deps.onDeployUpdate === 'function' ? deps.onDeployUpdate : null;
@@ -115,6 +117,8 @@ export class DisguiseWatchManager {
         this.onRecordCanary = typeof deps.onRecordCanary === 'function' ? deps.onRecordCanary : null;
         this.onPushUpdate = typeof deps.onPushUpdate === 'function' ? deps.onPushUpdate : null;
         this.aiAnalyzer = typeof deps.aiAnalyzer === 'function' ? deps.aiAnalyzer : null;
+        this.aiCodePatcher = typeof deps.aiCodePatcher === 'function' ? deps.aiCodePatcher : null;
+        this.listAvailableModels = typeof deps.listAvailableModels === 'function' ? deps.listAvailableModels : null;
         this.reviewFor = deps.reviewFor || (() => null);
         this.isAlertOnly = typeof deps.isAlertOnly === 'function' ? deps.isAlertOnly : null;
         this.onBreakingChangeDetected = typeof deps.onBreakingChangeDetected === 'function' ? deps.onBreakingChangeDetected : null;
@@ -139,17 +143,30 @@ export class DisguiseWatchManager {
         return prev.then(fn).finally(() => release());
     }
 
+    _normalizeWatchedClients(raw) {
+        if (!Array.isArray(raw)) return [];
+        const valid = new Set(Object.keys(CLIENT_VERSION_DEFAULTS));
+        const out = [];
+        for (const item of raw) {
+            const k = String(item || '').trim();
+            if (k && valid.has(k) && !out.includes(k)) out.push(k);
+        }
+        return out;
+    }
+
     _readConfig() {
         const defaults = {
             enabled: true,
             intervalMin: 60,
-            downloadEnabled: true,
+            downloadEnabled: false,
             auditEnabled: true,
             notifyWebhook: true,
             autoDeploy: true,
             autoPush: true,
             aiAnalyzeEnabled: true,
+            allowAiCodePatch: true,
             aiModelKey: '',
+            watchedClients: [],
         };
         try {
             const row = this.db.prepare('SELECT value FROM app_meta WHERE key = ?').get(CONFIG_META_KEY);
@@ -161,6 +178,7 @@ export class DisguiseWatchManager {
             for (const key of WATCH_FLAGS) config[key] = parsed[key] ?? defaults[key];
             if (VALID_INTERVALS.has(Number(parsed.intervalMin))) config.intervalMin = Number(parsed.intervalMin);
             if (typeof parsed.aiModelKey === 'string') config.aiModelKey = parsed.aiModelKey.trim().slice(0, 120);
+            if (Array.isArray(parsed.watchedClients)) config.watchedClients = this._normalizeWatchedClients(parsed.watchedClients);
             return config;
         }
         catch {
@@ -256,6 +274,9 @@ export class DisguiseWatchManager {
             state,
             dismissedCount: Array.isArray(state.dismissed) ? state.dismissed.length : 0,
             downloadsDir: this.downloadsRoot,
+            availableModels: (() => { try { return this.listAvailableModels?.() || []; } catch { return []; } })(),
+            codePatches: listCodePatchBackups(this.patchBackupsDir),
+            aiCodePatchReady: typeof this.aiCodePatcher === 'function',
         };
     }
 
@@ -273,6 +294,10 @@ export class DisguiseWatchManager {
             next.intervalMin = n;
         }
         if (patch.aiModelKey !== undefined) next.aiModelKey = String(patch.aiModelKey || '').trim().slice(0, 120);
+        if (patch.watchedClients !== undefined) {
+            if (!Array.isArray(patch.watchedClients)) throw new Error('watchedClients 必须为客户端标识数组');
+            next.watchedClients = this._normalizeWatchedClients(patch.watchedClients);
+        }
         this.db?.prepare?.('INSERT OR REPLACE INTO app_meta (key, value) VALUES (?, ?)')?.run(CONFIG_META_KEY, JSON.stringify(next));
         // Restart timer to apply new enabled/interval immediately
         this.startSchedule();
@@ -458,40 +483,41 @@ export class DisguiseWatchManager {
             pushed: p.push?.status === 'pushed', verification: 'pending' };
     }
 
-    _isVersionOnlyCanaryEligible(p) {
-        if (!p || !VERSION_ONLY_SET.has(p.key)) return false;
-        if (typeof this.onVerifyDeploy !== 'function') return false;
-        if (p.analysis?.skippedReason !== 'no_artifact') return false;
-        if (p.download?.status !== 'skipped') return false;
+    _isVersionOnlyCanaryEligible(p, opts = {}) {
+        if (!p || typeof this.onVerifyDeploy !== 'function') return false;
+        const builtinLightweight = opts.downloadEnabled === false;
+        if (!builtinLightweight && !VERSION_ONLY_SET.has(p.key)) return false;
+        if (p.analysis && p.analysis.skippedReason !== 'no_artifact') return false;
+        if (!builtinLightweight && p.download?.status !== 'skipped') return false;
         const active = getDynamicClientVersion(p.key, CLIENT_VERSION_DEFAULTS[p.key]?.version || p.from);
-        return sameMajorSemver(active, p.to);
+        return opts.allowAiCodePatch ? true : sameMajorSemver(active, p.to);
     }
 
-    _autoBlock(p, requireAnalysis) {
+    _autoBlock(p, requireAnalysis, opts = {}) {
         const review = this.reviewFor(p.key);
         if (review && review.version !== p.to) return { inherited: true, reason: `v${review.version} 的兼容性审核尚未关闭`, endpointChanges: [], breakingRisk: 'unknown' };
         const quarantined = this.experienceStore?.isQuarantined?.(p.key, p.to);
         if (quarantined) return { quarantined: true, reason: `v${p.to} 已隔离：${quarantined.reason}`, endpointChanges: [], breakingRisk: 'high' };
         if (requireAnalysis && (!p.analysis?.aiUsed || p.analysis.status !== 'analyzed' || !p.analysis.diff)) {
-            if (this._isVersionOnlyCanaryEligible(p)) {
+            if (this._isVersionOnlyCanaryEligible(p, opts)) {
                 return null;
             }
             return { unverified: true, reason: 'AI 分析未通过，未自动部署。请重新分析或人工核对官方版本。', endpointChanges: [], breakingRisk: 'unknown' };
         }
-        return this._evaluateAutoDeployBlock(p) || (review ? { inherited: true, reason: '该版本仍需人工审核', endpointChanges: [], breakingRisk: 'unknown' } : null);
+        return this._evaluateAutoDeployBlock(p, opts) || (review ? { inherited: true, reason: '该版本仍需人工审核', endpointChanges: [], breakingRisk: 'unknown' } : null);
     }
 
-    _evaluateAutoDeployBlock(p) {
+    _evaluateAutoDeployBlock(p, opts = {}) {
         const diff = p?.analysis?.diff;
         if (!diff) return null;
-        if (p.analysis.aiReview) {
+        if (p.analysis.aiReview && !(opts.allowAiCodePatch && typeof this.aiCodePatcher === 'function')) {
             const { verdict, summary } = p.analysis.aiReview;
             const label = { incompatible: '确认不兼容', disputed: '初复审意见不一致', insufficient: '证据不足', unavailable: '暂不可用' }[verdict];
             return { tier: 3, aiHeld: true, breakingRisk: diff.breakingRisk, endpointChanges: [],
                 reason: `Tier 3 AI 复审${label || '未通过'}，保留当前版本，等待新版。${summary}` };
         }
         const risk = String(diff.breakingRisk || '').toLowerCase();
-        const { tier, tierLabel, endpointChanges, schemaChanges } = classifyProtocolUpgrade(diff);
+        const { tier, tierLabel, endpointChanges, schemaChanges } = classifyProtocolUpgrade(diff, { allowAiCodePatch: Boolean(opts.allowAiCodePatch) });
         const canCanary = tier === 2 && p.analysis.aiUsed && p.analysis.status === 'analyzed' &&
             typeof this.onVerifyDeploy === 'function' && typeof this.onRollbackDeploy === 'function';
         // Legacy v2 marked every endpoint change manual, even exact path-only migrations.
@@ -728,6 +754,9 @@ export class DisguiseWatchManager {
             }
         }
 
+        const liveCfg = this._readConfig();
+        const allowAiCodePatch = Boolean(opts.allowAiCodePatch ?? liveCfg.allowAiCodePatch);
+
         // 2. AI analysis (skip re-analyzing only if already v2-analyzed with valid AI report and not forced)
         if (opts.aiAnalyzeEnabled && this.aiAnalyzer) {
             const needAnalyze = opts.forceReanalyze
@@ -742,10 +771,35 @@ export class DisguiseWatchManager {
             }
         }
 
-        // 3. Gate evaluation
-        const block = this._autoBlock(p, opts.aiAnalyzeEnabled);
+        // 3. Gate evaluation (with unrestricted Tier 3 AI source-code patching when allowAiCodePatch is on)
+        let block = this._autoBlock(p, opts.aiAnalyzeEnabled, { downloadEnabled: Boolean(opts.downloadEnabled), allowAiCodePatch });
+        if (block && !block.quarantined && !block.inherited && !block.unverified && allowAiCodePatch && typeof this.aiCodePatcher === 'function') {
+            it.phase = 'ai_code_patching';
+            try {
+                const patchRes = await this.aiCodePatcher({
+                    key: p.key,
+                    from: p.from,
+                    to: p.to,
+                    diff: p.analysis?.diff || null,
+                    evidence: p.analysis?.extracted || null,
+                    modelKey: liveCfg.aiModelKey || '',
+                });
+                p.codePatch = patchRes;
+                if (patchRes?.ok) {
+                    this._recordIterationAttempt(p, { phase: 'ai_code_patching', outcome: patchRes.status, patchId: patchRes.patchId || null, files: patchRes.files || [] });
+                    block = null;
+                }
+                else {
+                    block = { ...block, reason: `AI 源码改写未通过（${patchRes?.error || '校验失败'}）：${block.reason}` };
+                }
+            }
+            catch (err) {
+                p.codePatch = { ok: false, status: 'error', error: err?.message || String(err), at: new Date().toISOString() };
+                block = { ...block, reason: `AI 源码改写异常（${err?.message || err}）：${block.reason}` };
+            }
+        }
         if (block) {
-            const isVersionOnly = VERSION_ONLY_SET.has(p.key) && p.analysis?.skippedReason === 'no_artifact';
+            const isVersionOnly = this._isVersionOnlyCanaryEligible(p, { downloadEnabled: Boolean(opts.downloadEnabled), allowAiCodePatch });
             const retryableUnverified = Boolean(block.unverified && !(isVersionOnly && typeof this.onVerifyDeploy !== 'function'));
             it.phase = block.aiHeld ? 'ai_review_hold' : block.quarantined ? 'quarantined' : retryableUnverified ? (attemptNo < it.maxAttempts ? 'retrying' : 'exhausted') : 'needs_review';
             it.lastFailureCategory = block.quarantined ? 'quarantined'
@@ -776,10 +830,10 @@ export class DisguiseWatchManager {
 
         // 5-6. Serialize deploy -> canary -> rollback-if-failed so concurrent background tasks
         // never interleave ProtocolWatch pre-deploy/post-deploy rollback snapshots.
-        const migration = classifyProtocolUpgrade(p.analysis?.diff || {}).tier === 2;
+        const migration = classifyProtocolUpgrade(p.analysis?.diff || {}, { allowAiCodePatch }).tier === 2;
         if (migration && !current.aiAnalyzeEnabled && !opts.manualOverride) return { outcome: 'aborted' };
-        const effectiveStrategy = migration ? 'full-ai-override' : this._isVersionOnlyCanaryEligible(p)
-            ? 'version-only-canary'
+        const effectiveStrategy = migration ? 'full-ai-override' : this._isVersionOnlyCanaryEligible(p, { downloadEnabled: Boolean(opts.downloadEnabled), allowAiCodePatch })
+            ? (opts.downloadEnabled === false ? 'builtin-lightweight-canary' : 'version-only-canary')
             : it.strategy === 'version-only-safe'
                 ? 'version-only-safe'
                 : 'full-ai-override';
@@ -867,7 +921,8 @@ export class DisguiseWatchManager {
                 overrideApplied: hadOverrides,
             });
             // Failure is the start of Iteration N+1: if AI overrides were applied, immediately adapt to
-            // `version-only-safe` and schedule retry; otherwise quarantine this incompatible version.
+            // `version-only-safe` and schedule retry; if built-in lightweight canary failed and AI code-patching
+            // is enabled, escalate to unrestricted AI crypto/auth/protocol code patching before quarantining.
             if (!migration && hadOverrides && attemptNo < it.maxAttempts) {
                 it.strategy = 'version-only-safe';
                 it.phase = 'rolled_back_retrying';
@@ -882,6 +937,38 @@ export class DisguiseWatchManager {
                     at: new Date().toISOString(),
                 };
                 return { outcome: 'rolled_back_retrying', canary };
+            }
+            if (allowAiCodePatch && typeof this.aiCodePatcher === 'function' && !p.codePatch?.ok && attemptNo < it.maxAttempts) {
+                it.phase = 'ai_code_patching';
+                try {
+                    const patchRes = await this.aiCodePatcher({
+                        key: p.key,
+                        from: p.deploy?.previousVersion || p.from,
+                        to: p.to,
+                        diff: p.analysis?.diff || null,
+                        evidence: { canaryFailure: canary, extracted: p.analysis?.extracted || null },
+                        modelKey: liveCfg.aiModelKey || '',
+                    });
+                    p.codePatch = patchRes;
+                    if (patchRes?.ok) {
+                        it.phase = 'rolled_back_retrying';
+                        it.lastFailureCategory = 'canary_failed';
+                        it.lastError = canary.summary || '金丝雀验证失败';
+                        it.nextRetryAt = new Date(Date.now() + nextRetryDelayMs(attemptNo)).toISOString();
+                        this._recordIterationAttempt(p, { phase: 'ai_code_patching', outcome: patchRes.status, patchId: patchRes.patchId || null, files: patchRes.files || [] });
+                        p.deploy = {
+                            status: 'rolled_back_retrying',
+                            rolledBack: rbOk,
+                            canary,
+                            reason: `金丝雀探活失败，已触发 AI 源码自愈补丁（${(patchRes.files || []).length} 个文件），等待下轮验证`,
+                            at: new Date().toISOString(),
+                        };
+                        return { outcome: 'rolled_back_retrying', canary };
+                    }
+                }
+                catch (err) {
+                    p.codePatch = { ok: false, status: 'error', error: err?.message || String(err), at: new Date().toISOString() };
+                }
             }
             // Safe version-only also failed canary (or attempts exhausted): quarantine version & open review
             it.phase = 'quarantined';
@@ -1227,16 +1314,66 @@ export class DisguiseWatchManager {
      * action: 'download' | 'analyze' | 'deploy' | 'ai-upgrade' | 'push' | 'dismiss'
      * target: { key, to? } or keys: [{key, to}] / string[]
      */
-    async performUpdateAction({ action, key, to, keys, pushAfterDeploy = false, modelKey = '', applyOverrides = true } = {}) {
+    async performUpdateAction({ action, key, to, keys, pushAfterDeploy = false, modelKey = '', applyOverrides = true, instructions = '', patchId = '' } = {}) {
         const act = String(action || '').trim().toLowerCase();
-        if (!['download', 'analyze', 'deploy', 'ai-upgrade', 'push', 'dismiss', 'retry', 'clear-quarantine'].includes(act)) {
-            throw new Error('仅支持 download / analyze / deploy / ai-upgrade / push / dismiss / retry / clear-quarantine 操作');
+        if (!['download', 'analyze', 'deploy', 'ai-upgrade', 'ai-code-patch', 'rollback-patch', 'push', 'dismiss', 'retry', 'clear-quarantine'].includes(act)) {
+            throw new Error('仅支持 download / analyze / deploy / ai-upgrade / ai-code-patch / rollback-patch / push / dismiss / retry / clear-quarantine 操作');
         }
         if (act === 'clear-quarantine') {
             const cleanKey = String(key || '').trim();
             if (!cleanKey) throw new Error('缺少客户端 key');
             const removed = this.experienceStore?.clearQuarantine?.(cleanKey, to || null) || 0;
             return { ok: true, action: act, key: cleanKey, to: to || null, removed };
+        }
+        if (act === 'rollback-patch') {
+            const rb = rollbackCodePatch({ rootDir: this.rootDir, patchId, backupsDir: this.patchBackupsDir });
+            const st = this._readState();
+            this._pushHistory(st, { type: 'ai-code-patch-rolled-back', key: rb.key, patchId: rb.patchId, files: rb.restored });
+            this._saveState(st);
+            return { ok: true, action: act, results: [{ key: rb.key, action: act, ok: true, result: rb }], result: rb };
+        }
+        if (act === 'ai-code-patch') {
+            const cfg = this._readConfig();
+            if (!cfg.allowAiCodePatch) {
+                throw new Error('当前未开启「允许 AI 直接改写加密/鉴权/协议源码」开关，请先在巡检设置中启用');
+            }
+            if (typeof this.aiCodePatcher !== 'function') {
+                throw new Error('AI 源码改写引擎未挂载');
+            }
+            const cleanKey = String(key || '').trim();
+            if (!cleanKey) throw new Error('缺少客户端 key');
+            const st = this._readState();
+            const pending = this._findPending(st, cleanKey, to);
+            const curVer = getDynamicClientVersion(cleanKey, CLIENT_VERSION_DEFAULTS[cleanKey]?.version || '');
+            const targetVer = String(to || pending?.to || curVer || '').trim();
+            const patchRes = await this.aiCodePatcher({
+                key: cleanKey,
+                from: pending?.from || curVer,
+                to: targetVer,
+                instructions: String(instructions || '').trim(),
+                diff: pending?.analysis?.diff || null,
+                evidence: pending?.analysis?.extracted || null,
+                modelKey: modelKey || cfg.aiModelKey || '',
+            });
+            const fresh = this._readState();
+            this._pushHistory(fresh, {
+                type: patchRes?.ok ? 'ai-code-patched' : 'update-action-failed',
+                action: act,
+                key: cleanKey,
+                from: pending?.from || curVer,
+                to: targetVer,
+                patchId: patchRes?.patchId || null,
+                files: patchRes?.files || [],
+                model: patchRes?.modelUsed || null,
+                note: patchRes?.summary || patchRes?.error || '',
+            });
+            this._saveState(fresh);
+            return {
+                ok: Boolean(patchRes?.ok),
+                action: act,
+                results: [{ key: cleanKey, to: targetVer, action: act, ok: Boolean(patchRes?.ok), error: patchRes?.ok ? undefined : patchRes?.error, result: patchRes }],
+                result: patchRes,
+            };
         }
         const state = this._readState();
         const targets = [];
@@ -1518,9 +1655,26 @@ export class DisguiseWatchManager {
             const latest = {};
             const newUpdates = [];
             const dismissedMap = normalizeDismissed(state.dismissed);
+            const watchedSet = Array.isArray(cfg.watchedClients) && cfg.watchedClients.length > 0 ? new Set(cfg.watchedClients) : null;
             for (const [key, def] of Object.entries(CLIENT_VERSION_DEFAULTS)) {
                 const r = results[key] || {};
                 const previous = state.latest[key];
+                const runtimeVer = getDynamicClientVersion(key, def.version);
+                if (watchedSet && !watchedSet.has(key)) {
+                    latest[key] = {
+                        version: previous?.version || runtimeVer,
+                        lastSuccessAt: previous?.lastSuccessAt ?? null,
+                        consecutiveFailures: 0,
+                        ok: true,
+                        skipped: 'unselected_builtin_client',
+                        error: null,
+                        checkedAt: nowIso,
+                        updated: false,
+                        runtimeVersion: runtimeVer,
+                        dismissed: false,
+                    };
+                    continue;
+                }
                 // No sample (e.g. a concurrent partial refresh) is not a failed probe.
                 if (!results[key]) {
                     if (previous) latest[key] = previous;
@@ -1529,7 +1683,6 @@ export class DisguiseWatchManager {
                 const discovered = r.discovered || null;
                 const skipped = Boolean(r.skipped);
                 const ok = skipped ? true : Boolean(r.ok);
-                const runtimeVer = getDynamicClientVersion(key, def.version);
                 // "Update" = newer than the baked baseline AND not already active at runtime.
                 const updated = Boolean(discovered && compareSemver(discovered, def.version) > 0 && compareSemver(discovered, runtimeVer) > 0);
                 latest[key] = {

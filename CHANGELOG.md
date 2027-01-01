@@ -7,6 +7,19 @@ All notable releases of **Channel Proxy Hub** follow [Semantic Versioning](https
 
 ---
 
+## [v1.36.0] — 2027-01-01
+
+### 本地内置客户端轻量模式（免反复下载/删除安装包）与解除 AI 加密/鉴权源码改写限制
+
+- **默认启用「本地内置客户端轻量模式」并支持按客户端勾选监控 (`disguise-watch-manager.js`, `cph-pro-views.js`)**：
+  - 伪装监控默认 `downloadEnabled: false`：探测到官方新版本时直接基于本地内置客户端热更新并执行实网只读金丝雀探活（配额 + `previewActivities`），不再反复下载和删除几百 MB 官方安装包；如某次金丝雀探活失败，自动回滚并交由 AI 源码改写自愈。
+  - 新增 `watchedClients` 配置与前端「本地内置客户端监控范围」勾选区（含「全部内置客户端」「仅选主力」快捷按钮），未勾选的客户端不探测、不下载、不生成待办；`首选分析 / 改写模型` 升级为下拉候选框直接列出本机可用模型。
+- **新增无限制 AI 渠道源码改写引擎 (`src/core/disguise/ai-code-patcher.js`, `disguise-ai-analyzer.js`, `app.js`, `admin-global-resources.js`)**：
+  - 新增 `allowAiCodePatch`（默认开启）：解除 Tier 3 对修改渠道**加密/签名、鉴权/刷新令牌、协议内核与端点路径**的硬性限制（支持 Tier 3 自动触发、金丝雀失败自愈触发，或在版本卡片上点击「AI源码改写（含加密/鉴权）」随时按需触发）。
+  - 每次改写严格限定在目标渠道/协议源码范围内（绝不越界修改管理鉴权/SSRF/数据库），先在临时沙盒执行 `node --check` 语法校验（含 1 轮自动纠错），落盘前自动保存 `0600` 完整原文件备份快照（`data/ai-patch-backups/`），同步更新 `src/` 与 `dist/`，实网探活失败自动回滚，并在「审计与历史」中提供一键「回滚补丁」入口。
+
+---
+
 ## [v1.35.0] — 2027-01-01
 
 ### 二期深度精简、修复 Qoder 15 分钟循环刷新、清零退役库表残留与 SSRF 收紧
