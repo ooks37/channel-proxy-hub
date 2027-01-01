@@ -84,14 +84,12 @@ export const BUILTIN_CLIENT_CATALOG = Object.freeze([
     { key: 'awsQuick', label: 'Amazon Quick Suite', channelId: 'aws-quick', version: '1.2.4660', autoProbe: false },
     { key: 'openaiJs', label: 'OpenAI JS SDK (ModelScope)', channelId: 'modelscope-cn', version: CLIENT_VERSION_DEFAULTS.openaiJs.version, autoProbe: true },
     { key: 'codex', label: 'OpenAI Codex CLI', channelId: 'codex', version: CLIENT_VERSION_DEFAULTS.codex.version, autoProbe: true },
-    { key: 'qoderIntl', label: 'Qoder 国际版', channelId: 'qoder-intl', version: CLIENT_VERSION_DEFAULTS.qoder.version, autoProbe: false },
-    { key: 'zcodeIntl', label: 'ZCode 国际版', channelId: 'zcode-intl', version: CLIENT_VERSION_DEFAULTS.zcode.version, autoProbe: false },
     { key: 'muse', label: 'Meta Muse Code', channelId: 'muse', version: CLIENT_VERSION_DEFAULTS.muse.version, autoProbe: true },
     { key: 'museAi', label: 'Muse.ai (生图/生视频/对话)', channelId: 'muse-ai', version: '2.0.0', autoProbe: false },
 ]);
 
 const RETIRED_CLIENT_KEYS = new Set([
-    'doubaoWork', 'doubao-work',
+    'doubaoWork', 'doubao-work', 'qoderIntl', 'zcodeIntl',
     'autoclawCn', 'autoclawIntl', 'codearts', 'opencode', 'loomy', 'officeace', 'stepcode',
     'kimiWork', 'kimiCodeCli', 'kiro', 'bohrium', 'aiSdkUtils', 'gemini', 'geminiCli',
     'antigravity', 'modelscopeIntl', 'githubCopilot', 'minimaxCodeCn', 'minimaxCodeIntl',

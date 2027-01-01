@@ -1,4 +1,4 @@
-import { AddRoute } from './cph-add-route.js?v=1.34.1';
+import { AddRoute } from './cph-add-route.js?v=1.35.0';
 /* ZYAPI Bespoke Pod Studio Views (ModelScope Studio) */
 /* Breaks out of the legacy ChannelPodView template with domain-native architectures */
 
@@ -256,7 +256,6 @@ export function create_ModelScopePodView() {
     setup(props, { emit }) {
       const comps = R.components || {};
       const cid = computed(() => props.channelMeta?.id || 'modelscope-cn');
-      const isIntl = computed(() => cid.value === 'modelscope-intl');
       const activeTab = ref(VALID_TABS.includes(props.initialTab) ? props.initialTab : 'accounts');
       if (props.initialTab && !VALID_TABS.includes(props.initialTab)) {
         emit('tab-change', 'accounts');
@@ -579,8 +578,8 @@ export function create_ModelScopePodView() {
                   h('div', { class: 'cph-st-emblem cph-st-emblem-ms' }, 'MS'),
                   h('div', { style: { 'min-width': '0', flex: '1' } }, [
                     h('div', { class: 'cph-st-title-row' }, [
-                      h('h1', { class: 'cph-st-title' }, isIntl.value ? 'ModelScope 国际魔搭 Studio' : 'ModelScope 国内魔搭 Studio'),
-                      h('span', { class: 'cph-st-chip mono' }, isIntl.value ? 'modelscope.ai' : 'modelscope.cn'),
+                      h('h1', { class: 'cph-st-title' }, 'ModelScope 国内魔搭 Studio'),
+                      h('span', { class: 'cph-st-chip mono' }, 'modelscope.cn'),
                       totalQuota.value != null ? h('span', { class: 'cph-st-chip emerald tabular' }, `总余量 ${fmtNum(totalQuota.value)}`) : null,
                       h('button', { type: 'button', class: wt(['cph-st-chip clickable', linkedCount > 0 ? 'emerald' : 'amber']), onClick: () => emit('open-router') }, `/v1 路由 ${linkedCount} 条 →`),
                     ]),
@@ -686,7 +685,7 @@ export function create_ModelScopePodView() {
 
                     accounts.value.length === 0
                       ? h('div', { class: 'panel cph-st-empty-card' }, [
-                          h('div', { class: 'empty-title' }, `尚未接入 ${isIntl.value ? 'modelscope.ai' : 'modelscope.cn'} 令牌`),
+                          h('div', { class: 'empty-title' }, '尚未接入 modelscope.cn 令牌'),
                           h('div', { class: 'empty-desc' }, '支持粘贴单条或多行 ms- SDK 推理令牌 / m_session_id Cookie，自动轮询分配代理探活入库。'),
                           h('button', { type: 'button', class: 'btn primary sm', style: { 'margin-top': '10px' }, onClick: openImportModal }, '立即导入令牌'),
                         ])
@@ -835,7 +834,7 @@ export function create_ModelScopePodView() {
                 h('div', { class: 'modal-box cph-st-modal-lg' }, [
                   h('div', { class: 'cph-st-modal-head' }, [
                     h('div', null, [
-                      h('h3', { class: 'cph-st-modal-title' }, `批量导入 ModelScope 令牌 (${isIntl.value ? '国际版' : '国内版'})`),
+                      h('h3', { class: 'cph-st-modal-title' }, '批量导入 ModelScope 令牌 (国内版)'),
                       h('p', { class: 'cph-st-modal-sub' }, '每行一条 ms- SDK 推理令牌或 m_session_id Cookie，提交后自动走所选出口探活入库'),
                     ]),
                     h('button', { type: 'button', class: 'btn ghost icon-only', onClick: () => { importOpen.value = false; } }, [h(Icon, { name: 'close', size: 16 })]),

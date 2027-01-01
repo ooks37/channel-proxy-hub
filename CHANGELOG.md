@@ -7,6 +7,21 @@ All notable releases of **Channel Proxy Hub** follow [Semantic Versioning](https
 
 ---
 
+## [v1.35.0] — 2027-01-01
+
+### 二期深度精简、修复 Qoder 15 分钟循环刷新、清零退役库表残留与 SSRF 收紧
+
+- **根治 Qoder 非 JWT 令牌每 15 分钟循环刷新问题 (`single-flight-refresh.js`, `qoder-shared/core.js`, `codex/auth.js`)**：
+  - 在通用单飞刷新落盘层 `refreshCurrentAccount()` 自动补写 `refreshedAt: Date.now()`（同时在 Qoder 与 Codex 刷新器显式写入），彻底消除非 JWT 不透明令牌刷新后因缺少 `refreshedAt` 回退 `createdAt` 导致每 15 分钟重复刷新的风控隐患。
+- **彻底清除退役专区库表残留与全局视图泄漏 (`app.js`, `stats-repo.js`, `credit-token-ratios.js`, `admin-global-resources.js`)**：
+  - 启动清理器扩展清理已下线 24 渠道的冗余 `channel_configs`、`channel_models` 元数据，并将仍为启用态的退役账号（如 `meoo`）安全置为停用（保留历史凭据行）。
+  - 在总览统计、积分/Token 换算与全局代理绑定统计中按活跃 `CHANNEL_IDS` 严格过滤，杜绝退役渠道残余数据污染看板与代理占用计数。
+- **二期死代码清除与 SSRF 安全收紧**：
+  - 移除 [ssrf-guard.js](src/core/egress/ssrf-guard.js) 中为已删除 `opencode2api` 留存的 `127.0.0.1:18080` 环回豁免。
+  - 清除 [remote-login-manager.js](src/core/auth/remote-login-manager.js) 中残留的 `autoclaw-intl`/`loomy`/`codearts`/`antigravity`/`kiro`/`modelscope-intl` 分支（含失效的 `isAutoClawCallbackUrl` 引用）并重命名 `listenLoopbackCallback`；清理 `modelscope-intl` 站点配置与前端 Studio 残余分支；移除 `protocol-sync-manager.js` 冗余 `qoderIntl`/`zcodeIntl` 虚项与 `workbuddy-cn` 硬编码旧版本号文案。
+
+---
+
 ## [v1.34.1] — 2027-01-01
 
 ### 协议巡检退役渠道日志过滤与 ZCode 4.2.4 残留版本号提示清零

@@ -2,7 +2,9 @@ import fs from 'node:fs';
 import { isSkippedActivity } from '../../core/scheduler/activity-catalog.js';
 import path from 'node:path';
 import { computeCreditTokenRatios, deleteRatioOverride, getBillingProfile, saveRatioOverride } from './credit-token-ratios.js';
+import { CHANNEL_IDS } from '../../types/channel.js';
 import { assertBackupHeadroom, runOnlineSqliteBackup } from '../../core/system/sqlite-backup.js';
+const ACTIVE_CHANNEL_SET = new Set(CHANNEL_IDS);
 export function computeOutputTps(outputTokens, latencyMs, ttftMs) {
     const out = Number(outputTokens || 0);
     const lat = Number(latencyMs || 0);
@@ -1483,7 +1485,8 @@ export class StatsRepo {
 
         const modelMetaRows = this.db
             .prepare('SELECT channel_id, model_id, upstream_id, display_name, capabilities_json FROM channel_models')
-            .all();
+            .all()
+            .filter((mr) => ACTIVE_CHANNEL_SET.has(String(mr.channel_id)));
         const modelMetaMap = new Map();
         for (const mr of modelMetaRows) {
             const caps = safeJsonParse(mr.capabilities_json, {});
@@ -1652,7 +1655,7 @@ export class StatsRepo {
                 .all(filterChannel)
             : this.db
                 .prepare('SELECT id, channel_id, name, enabled, remain_credits, nearest_expiry_at, quota_detail_json, last_error FROM channel_accounts ORDER BY channel_id ASC, priority ASC, created_at ASC')
-                .all());
+                .all()).filter((a) => ACTIVE_CHANNEL_SET.has(String(a.channel_id)));
         let totalRemainCredits = 0;
         let totalUsedCredits = 0;
         let expiringCredits24h = 0;

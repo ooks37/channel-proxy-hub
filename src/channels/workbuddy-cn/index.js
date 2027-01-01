@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import { buildWorkBuddyBillingHeaders, buildWorkBuddyChatHeaders, classifyWorkBuddyError, getWorkBuddyCooldownMs, getWorkBuddyEndpoint, getWorkBuddyToken, getWorkBuddyUid, WB_CN_BILLING_ORIGIN, WB_CN_CHAT_ORIGIN, WB_CN_WEB_ORIGIN, getWorkBuddyGrowthCliUa, getWorkBuddyWebUa, WB_MP_UA, } from '../workbuddy-shared/disguise.js';
+import { buildWorkBuddyBillingHeaders, buildWorkBuddyChatHeaders, classifyWorkBuddyError, getWorkBuddyChatUa, getWorkBuddyCooldownMs, getWorkBuddyEndpoint, getWorkBuddyToken, getWorkBuddyUid, WB_CN_BILLING_ORIGIN, WB_CN_CHAT_ORIGIN, WB_CN_WEB_ORIGIN, getWorkBuddyGrowthCliUa, getWorkBuddyWebUa, WB_MP_UA, } from '../workbuddy-shared/disguise.js';
 import { buildWorkBuddyChatReportEvent, fetchWorkBuddyQuota, refreshWorkBuddyCredentials, syncWorkBuddyModels, } from '../workbuddy-shared/billing.js';
 import { normalizeWorkBuddyOutbound } from '../workbuddy-shared/normalize.js';
 export const GROWTH_WRITE_GAP_MS = 1200;
@@ -122,7 +122,7 @@ export function createWorkBuddyCnChannel(transport) {
                 method: 'POST',
                 headers,
                 body,
-                disguiseReport: report || 'WorkBuddy/5.13.1 CN 原生伪装 (CLI/2.185.0)',
+                disguiseReport: report || `${getWorkBuddyChatUa('cn')} CN 原生伪装`,
                 upstreamProtocol: 'openai-chat',
                 forceUpstreamStream: true,
             };

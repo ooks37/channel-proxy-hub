@@ -256,9 +256,13 @@ export async function buildApp(options = {}) {
         responseCache,
     });
     quarantineManager.adoptExistingDisabledAccounts();
-    // Prune orphaned targets from global_model_routes & quarantine entries referencing retired channels (v1.34.0 slim-down)
+    // Prune orphaned targets from global_model_routes, retired configs/models & quarantine entries (v1.34.0/v1.35.0 slim-down)
     try {
         const activeChannelSet = new Set(CHANNEL_IDS);
+        const placeholders = CHANNEL_IDS.map(() => '?').join(',');
+        db.prepare(`DELETE FROM channel_configs WHERE channel_id NOT IN (${placeholders})`).run(...CHANNEL_IDS);
+        db.prepare(`DELETE FROM channel_models WHERE channel_id NOT IN (${placeholders})`).run(...CHANNEL_IDS);
+        db.prepare(`UPDATE channel_accounts SET enabled = 0 WHERE enabled = 1 AND channel_id NOT IN (${placeholders})`).run(...CHANNEL_IDS);
         for (const r of routerRepo.listAll()) {
             const orig = Array.isArray(r.targets) ? r.targets : [];
             const kept = orig.filter((t) => activeChannelSet.has(t.channelId));

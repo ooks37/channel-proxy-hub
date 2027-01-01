@@ -1,4 +1,6 @@
 import { parseCreditMultiplier } from './stats-repo.js';
+import { CHANNEL_IDS } from '../../types/channel.js';
+const ACTIVE_CHANNEL_SET = new Set(CHANNEL_IDS);
 
 export const CHANNEL_BILLING_PROFILES = {
     'workbuddy-cn': {
@@ -263,7 +265,8 @@ function roundTo(val, digits) {
 export function computeCreditTokenRatios(db) {
     const accountRows = db
         .prepare('SELECT id, channel_id, name, enabled, remain_credits, quota_detail_json FROM channel_accounts')
-        .all();
+        .all()
+        .filter((a) => ACTIVE_CHANNEL_SET.has(String(a.channel_id)));
     const snapRows = db
         .prepare('SELECT channel_id, account_id, remain_credits, used_credits, created_at FROM account_credit_snapshots ORDER BY account_id, created_at ASC')
         .all();
@@ -458,7 +461,8 @@ export function computeCreditTokenRatios(db) {
 
     const modelMetaRows = db
         .prepare('SELECT channel_id, model_id, upstream_id, display_name, enabled, capabilities_json FROM channel_models ORDER BY channel_id, model_id')
-        .all();
+        .all()
+        .filter((mr) => ACTIVE_CHANNEL_SET.has(String(mr.channel_id)));
     const modelsByCh = new Map();
     for (const mr of modelMetaRows) {
         const cid = String(mr.channel_id);

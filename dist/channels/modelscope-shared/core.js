@@ -56,19 +56,6 @@ export const MODELSCOPE_SITES = {
             ...MODELSCOPE_AIGC_MEDIA_MODELS,
         ],
     },
-    intl: {
-        id: 'modelscope-intl',
-        name: 'ModelScope 国际版',
-        shortName: '魔搭国际',
-        badge: 'modelscope.ai',
-        webOrigin: 'https://www.modelscope.ai',
-        inferenceBase: 'https://api-inference.modelscope.ai/v1',
-        defaultModels: [
-            { modelId: 'deepseek-ai/DeepSeek-V3.2', upstreamId: 'deepseek-ai/DeepSeek-V3.2', displayName: 'DeepSeek V3.2 (ModelScope Intl)', aliases: ['deepseek-v3.2-intl'] },
-            { modelId: 'Qwen/Qwen3-Coder-480B-A35B-Instruct', upstreamId: 'Qwen/Qwen3-Coder-480B-A35B-Instruct', displayName: 'Qwen3 Coder 480B (ModelScope Intl)', aliases: [] },
-            ...MODELSCOPE_AIGC_MEDIA_MODELS.map((m) => ({ ...m, aliases: [] })),
-        ],
-    },
 };
 export function isModelScopeEnvelopeFailed(data) {
     if (!data || typeof data !== 'object')

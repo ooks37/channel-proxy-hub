@@ -8327,7 +8327,7 @@ test("82. v1.9.0: Optional Built-in Protocol Update & External-Key Push/Sync Hub
     } = await import("../dist/core/disguise/protocol-sync-manager.js");
 
     // 1. Built-in extensible catalog covers all active channels
-    assert.ok(BUILTIN_CLIENT_CATALOG.length >= 17, "BUILTIN_CLIENT_CATALOG should cover all channels");
+    assert.ok(BUILTIN_CLIENT_CATALOG.length >= 16, "BUILTIN_CLIENT_CATALOG should cover all active clients");
     for (const reqKey of ["workbuddyCn", "workbuddyIntl", "raccoon", "zcode", "phanthyWork", "trae", "qoder", "doubao", "codex", "awsQuick", "muse", "museAi"]) {
         assert.ok(BUILTIN_CLIENT_CATALOG.some((c) => c.key === reqKey), `missing built-in client ${reqKey}`);
     }
@@ -11623,6 +11623,10 @@ test("119. v1.34.0: 17-Channel Core Slim-Down, Muse/Muse.ai Usability Fixes, Wor
         const pwStatus = pwFiltered.getStatus();
         assert.equal(pwStatus.layers.usable.summary.openIncidents, 0, "ProtocolWatch must ignore historical activity logs of retired channels");
         assert.equal(pwStatus.layers.needsHuman.length, 0, "ProtocolWatch must have 0 needsHuman items for retired channels");
+        // Seed retired channel_configs / channel_models / enabled retired account to verify v1.35.0 boot sanitizer + zero-leak overview
+        db.prepare(`INSERT OR REPLACE INTO channel_configs (channel_id, api_key, auto_checkin_enabled, updated_at) VALUES ('meoo', 'sk-dead', 1, ?)`).run(nowMs);
+        db.prepare(`INSERT OR REPLACE INTO channel_models (channel_id, model_id, upstream_id, display_name, enabled) VALUES ('meoo', 'meoo-dead', 'meoo-dead', 'Dead', 1)`).run();
+        db.prepare(`INSERT OR REPLACE INTO channel_accounts (id, channel_id, name, enabled, credentials_json, created_at, updated_at) VALUES ('meoo-dead-1', 'meoo', 'RetiredMeoo', 1, '{}', ?, ?)`).run(nowMs, nowMs);
         db.close();
         const app = await buildApp({ dbPath: dbFile, disableScheduler: true });
         try {
@@ -11630,9 +11634,30 @@ test("119. v1.34.0: 17-Channel Core Slim-Down, Muse/Muse.ai Usability Fixes, Wor
             const pruned = routes.find((r) => r.unifiedModel === "test-prune-model");
             assert.equal(pruned.targets.length, 1);
             assert.equal(pruned.targets[0].channelId, "workbuddy-cn");
+            const checkDb = createDatabase(dbFile);
+            assert.equal(checkDb.prepare("SELECT COUNT(*) as c FROM channel_configs WHERE channel_id = 'meoo'").get().c, 0, "retired channel_configs must be pruned");
+            assert.equal(checkDb.prepare("SELECT COUNT(*) as c FROM channel_models WHERE channel_id = 'meoo'").get().c, 0, "retired channel_models must be pruned");
+            assert.equal(checkDb.prepare("SELECT enabled FROM channel_accounts WHERE id = 'meoo-dead-1'").get().enabled, 0, "retired enabled account must be disabled while preserving row");
+            checkDb.close();
         } finally {
             await app.close();
         }
+        // 7. v1.35.0: refreshCurrentAccount stamps refreshedAt universally (prevents Qoder opaque-token 15m infinite refresh loop) & SSRF blocks 127.0.0.1:18080
+        const { refreshCurrentAccount } = await import("../dist/core/router/single-flight-refresh.js");
+        const { assertSafeOutboundUrl } = await import("../dist/core/egress/ssrf-guard.js");
+        let savedCreds = null;
+        const fakeAcc = { id: "q-opaque-1", channelId: "qoder-cn", enabled: true, createdAt: nowMs - 30 * 86400_000, credentials: { accessToken: "opaque_old", refreshToken: "rt_1", expiresAt: nowMs + 30 * 86400_000 } };
+        const refRes = await refreshCurrentAccount({
+            accountRepo: {
+                getById: () => fakeAcc,
+                update: (_c, _id, patch) => { savedCreds = patch.credentials; return { ...fakeAcc, credentials: savedCreds }; },
+            },
+        }, "qoder-cn", fakeAcc, async () => ({
+            credentials: { accessToken: "opaque_new", refreshToken: "rt_2", expiresAt: nowMs + 30 * 86400_000 },
+        }));
+        assert.ok(refRes?.credentials?.refreshedAt > nowMs - 5000, "refreshCurrentAccount must stamp refreshedAt automatically");
+        assert.equal(shouldProactivelyRefreshAccount("qoder-cn", { ...fakeAcc, credentials: savedCreds }, nowMs + 60_000), false, "Qoder opaque token must NOT re-trigger proactive refresh right after refresh");
+        assert.throws(() => assertSafeOutboundUrl(new URL("http://127.0.0.1:18080/v1/chat/completions"), { allowLocal: false }), /禁止|安全拦截|本地|环回|私有/);
     } finally {
         fsMod.rmSync(tmpDir, { recursive: true, force: true });
     }

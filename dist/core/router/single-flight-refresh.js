@@ -47,8 +47,14 @@ export async function refreshCurrentAccount(deps, channelId, account, refresh, r
     if (snapshot !== JSON.stringify(current.credentials)) return rotated(current);
     if (failure) throw failure;
     if (!result?.credentials) return null;
+    const nowMs = Date.now();
+    const rawRef = Number(result.credentials.refreshedAt ?? 0);
+    const stampedCreds = {
+        ...result.credentials,
+        refreshedAt: Number.isFinite(rawRef) && rawRef > 0 ? rawRef : nowMs,
+    };
     const updated = deps.accountRepo.update(channelId, account.id, {
-        credentials: result.credentials, cooldownUntil: null, lastError: null,
+        credentials: stampedCreds, cooldownUntil: null, lastError: null,
     });
     if (!updated) return { skippedDisabled: true };
     const cooldowns = deps.cooldownRepo;

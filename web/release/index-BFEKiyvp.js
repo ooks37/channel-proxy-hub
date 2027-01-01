@@ -1470,7 +1470,7 @@ export OPENAI_API_KEY="<你的网关 API Key>"`;
     $==="overview"&&(P[1]==="credits"||P[1]==="ratio")?(n.value="credits",a.value=null,_creditsTab.value=P[1]==="ratio"?"ratio":"quota",window.history.replaceState(null,"",P[1]==="ratio"?"#credits/ratio":"#credits")):
     $==="overview"?(a.value=null,_ovTab.value=["summary","live"].includes(P[1])?P[1]:"summary"):
     $==="credits"?(a.value=null,_creditsTab.value=["quota","ratio"].includes(P[1])?P[1]:"quota"):
-    $==="pods"?P[1]?(a.value=P[1],i.value=(P[1]==="opencode"&&!["accounts","models","reports","logs"].includes(P[2]))?(P[2]&&window.history.replaceState(null,"","#pods/opencode/accounts"),"accounts"):(P[2]||"accounts")):a.value=null:
+    $==="pods"?P[1]?(a.value=P[1],i.value=P[2]||"accounts"):a.value=null:
     $==="custom-api"?(a.value=null,_capiTab.value=["accounts","models","reports","logs"].includes(P[1])?P[1]:"accounts"):
     $==="router"?(a.value=null,_routerTab.value=["routes","runtime","simulate","playground"].includes(P[1])?P[1]:"routes"):
     $==="settings"?(a.value=null,_setImportFocus.value=P[1]==="import",_setTab.value=P[1]==="import"?"system":["keys","defaults","retry","guardrails","system","oss","update","disguise"].includes(P[1])?P[1]:"keys"):
@@ -1524,7 +1524,7 @@ export OPENAI_API_KEY="<你的网关 API Key>"`;
     if(N==="custom-api"){
       n.value="custom-api",a.value=null,_capiTab.value=["accounts","models","reports","logs"].includes(P)?P:"accounts",o.value=!1,h();return;
     }
-    n.value="pods",a.value=N,i.value=(N==="opencode"&&!["accounts","models","reports","logs"].includes(P))?"accounts":P,o.value=!1,h();
+    n.value="pods",a.value=N,i.value=P,o.value=!1,h();
   }
   function S(N){i.value=N,o.value=!1,h()}
   function C(){a.value=null,o.value=!1,h()}

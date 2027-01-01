@@ -185,7 +185,7 @@ export function classifyProtocolUpgrade(diff = {}) {
 
 function scanRuntimeTokens(text, out) {
     if (!text) return;
-    const runtimeRe = /(?:Chrome\/[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+|Electron\/[0-9]+\.[0-9]+\.[0-9]+|Bun\/[0-9]+\.[0-9]+\.[0-9]+|runtime\/bun\/[0-9]+\.[0-9]+\.[0-9]+|ai-sdk\/provider-utils\/[0-9]+\.[0-9]+\.[0-9]+|CLI\/[0-9]+\.[0-9]+\.[0-9]+|OpenAI\/JS\s+[0-9]+\.[0-9]+\.[0-9]+|KiroIDE-[0-9]+\.[0-9]+\.[0-9]+|Trae\/[0-9]+\.[0-9]+\.[0-9]+|Loomy\/[0-9]+\.[0-9]+\.[0-9]+|kimi-code-cli\/[0-9]+\.[0-9]+\.[0-9]+|GitHubCopilotChat\/[0-9]+\.[0-9]+\.[0-9]+|Cline\/[0-9]+\.[0-9]+\.[0-9]+|factory-cli\/[0-9]+\.[0-9]+\.[0-9]+|vscode\/[0-9]+\.[0-9]+\.[0-9]+)/g;
+    const runtimeRe = /(?:Chrome\/[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+|Electron\/[0-9]+\.[0-9]+\.[0-9]+|Bun\/[0-9]+\.[0-9]+\.[0-9]+|runtime\/bun\/[0-9]+\.[0-9]+\.[0-9]+|CLI\/[0-9]+\.[0-9]+\.[0-9]+|OpenAI\/JS\s+[0-9]+\.[0-9]+\.[0-9]+|Trae\/[0-9]+\.[0-9]+\.[0-9]+|vscode\/[0-9]+\.[0-9]+\.[0-9]+)/g;
     let m;
     while ((m = runtimeRe.exec(text)) !== null) {
         addUnique(out.runtimeVersions, m[0], 30);
@@ -1075,7 +1075,7 @@ export async function analyzeAndPlanDisguiseUpgrade({
         'Rules:',
         '1. Base all findings strictly on the provided extracted package signals and existing adapter snippets. Never invent headers or endpoints.',
         '2. Never include authentication or transport headers (Authorization, Cookie, Host, Origin, Referer, X-Api-Key) in recommendedOverride.headers.',
-        '3. Use `{{version}}` placeholder in User-Agent or header values where the version string is interpolated (e.g. `codex_cli_rs/{{version}}` or `opencode/{{version}}`).',
+        '3. Use `{{version}}` placeholder in User-Agent or header values where the version string is interpolated (e.g. `codex_cli_rs/{{version}}` or `WorkBuddy/{{version}}`).',
         '4. If the existing adapter already dynamically injects the version and the header/runtime schema is unchanged, leave recommendedOverride.userAgent as "" and headers as {} (version bump only). If the new release changed the User-Agent template, Chrome/Electron/Bun/CLI/VSCode runtime version, added/updated/removed a non-auth client header, renamed a same-origin API path, or added a required non-secret query param / scalar JSON body default, populate recommendedOverride.userAgent / headers / removeHeaders / runtimeVersions (keys: chrome, electron, bun, cli, vscode, version_code) / pathRewrites ([{"from":"/old","to":"/new"}]) / queryParams / bodyDefaults.',
         '5. ONLY put fields that ACTUALLY CHANGED into `changes`. Do NOT include unchanged checklist rows (if User-Agent, Header, Runtime, Endpoint, or Schema did not change, OMIT them from `changes`!).',
         '6. Installer/updater CDN download domains (e.g. cdn-*.releases, latest.yml) and third-party multi-provider lists are NOT breaking API endpoint changes. Only emit `field: "Endpoint"` with `"impact": "breaking"` when the channel\'s own inference, auth, billing/quota, or activity/marketing/gift-claim API host, path, or required header (e.g. X-Platform, /api/v1/marketing/*, /v2/billing/meter/*) actually changed or broke compatibility. When a same-origin API path changed cleanly, provide exact `pathRewrites` in `recommendedOverride` so it can be canary-verified and auto-rolled-back if needed.',

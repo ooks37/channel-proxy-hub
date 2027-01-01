@@ -532,14 +532,11 @@ export class RemoteLoginManager {
         const proxy = this.resolveProxyStrict(channelId, session.proxyMode, session.proxyId);
         const region = channelId === 'workbuddy-intl' ||
             channelId === 'zcode-intl' ||
-            channelId === 'autoclaw-intl' ||
-            channelId === 'modelscope-intl' ||
             channelId === 'qoder-intl' ||
-            channelId === 'gemini' ||
             channelId === 'codex' ||
-            channelId === 'antigravity' ||
             channelId === 'aws-quick' ||
-            channelId === 'kiro'
+            channelId === 'muse' ||
+            channelId === 'muse-ai'
             ? 'intl'
             : 'cn';
         let callbackMatcher;
@@ -573,42 +570,6 @@ export class RemoteLoginManager {
                         session.status = 'failed';
                         session.error = err?.message || '自动拦截小浣熊回调换证失败';
                     }
-                    void this.browserManager.close(loginId, '回调换证失败');
-                });
-            };
-        }
-        else if (channelId === 'autoclaw-intl') {
-            callbackMatcher = isAutoClawCallbackUrl;
-            onCallbackUrl = (caughtUrl) => {
-                if (session.status !== 'pending' || session._internal?.submitting)
-                    return;
-                session.hint = '已自动拦截 AutoClaw 国际版 OAuth 回调，正在通过同出口代理完成换证…';
-                void this.submitCallback('autoclaw-intl', loginId, caughtUrl).catch((err) => {
-                    const msg = String(err?.message || '');
-                    if (session._internal?.submitting || session.status !== 'pending' || /正在处理授权回调|已结束|无法重复提交/.test(msg))
-                        return;
-                    session.status = 'failed';
-                    session.error = msg || '自动拦截 AutoClaw 国际版回调换证失败';
-                    this.stopTimer(session);
-                    session._internal = undefined;
-                    void this.browserManager.close(loginId, '回调换证失败');
-                });
-            };
-        }
-        else if (channelId === 'loomy') {
-            callbackMatcher = (u) => /^(loomy-desktop|loomy):\/\/auth\/callback\b/i.test(u) && /[?&]code=/i.test(u);
-            onCallbackUrl = (caughtUrl) => {
-                if (session.status !== 'pending' || session._internal?.submitting)
-                    return;
-                session.hint = '已自动拦截讯飞 Loomy 授权回调，正在通过同出口代理完成 PKCE 换证…';
-                void this.submitCallback('loomy', loginId, caughtUrl).catch((err) => {
-                    const msg = String(err?.message || '');
-                    if (session._internal?.submitting || session.status !== 'pending' || /正在处理|已结束|无法重复提交/.test(msg))
-                        return;
-                    session.status = 'failed';
-                    session.error = msg || '自动拦截 Loomy 回调换证失败';
-                    this.stopTimer(session);
-                    session._internal = undefined;
                     void this.browserManager.close(loginId, '回调换证失败');
                 });
             };
@@ -649,25 +610,6 @@ export class RemoteLoginManager {
                 });
             };
         }
-        else if (channelId === 'codearts') {
-            // Only trigger on the final ?code= hop so the first ?secret=&redirect= hop flows naturally through our loopback server
-            callbackMatcher = (u) => /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?\/oauth\/callback\b/i.test(u) && /[?&]code=/i.test(u);
-            onCallbackUrl = (caughtUrl) => {
-                if (session.status !== 'pending' || session._internal?.submitting)
-                    return;
-                session.hint = '已自动拦截华为云码道 OAuth 授权码，正在通过同出口代理完成 STS + DPoP 换证…';
-                void this.submitCallback('codearts', loginId, caughtUrl).catch((err) => {
-                    const msg = String(err?.message || '');
-                    if (session._internal?.submitting || session.status !== 'pending' || /正在处理授权回调|已结束|无法重复提交/.test(msg))
-                        return;
-                    session.status = 'failed';
-                    session.error = msg || '自动拦截华为云码道回调换证失败';
-                    this.stopTimer(session);
-                    session._internal = undefined;
-                    void this.browserManager.close(loginId, '回调换证失败');
-                });
-            };
-        }
         else if (channelId === 'codex') {
             callbackMatcher = (u) => /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?\/auth\/callback\b/i.test(u) && /[?&](code|error)=/i.test(u);
             onCallbackUrl = (caughtUrl) => {
@@ -686,31 +628,10 @@ export class RemoteLoginManager {
                 });
             };
         }
-        else if (channelId === 'antigravity') {
-            callbackMatcher = (u) => /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?\/oauth2callback\b/i.test(u) && /[?&](code|error)=/i.test(u);
-            onCallbackUrl = (caughtUrl) => {
-                if (session.status !== 'pending' || session._internal?.submitting)
-                    return;
-                session.hint = '已自动拦截 Google OAuth 回调，正在通过同出口代理换取 Refresh Token…';
-                void this.submitCallback('antigravity', loginId, caughtUrl).catch((err) => {
-                    const msg = String(err?.message || '');
-                    if (session._internal?.submitting || session.status !== 'pending' || /正在处理|已结束|无法重复提交/.test(msg))
-                        return;
-                    session.status = 'failed';
-                    session.error = msg || '自动拦截 Antigravity 回调换证失败';
-                    this.stopTimer(session);
-                    session._internal = undefined;
-                    void this.browserManager.close(loginId, '回调换证失败');
-                });
-            };
-        }
         const wantGoogleOAuth = Boolean(
             opts?.allowGoogleOAuth ||
             session.allowGoogleOAuth ||
             session._internal?.allowGoogleOAuth ||
-            channelId === 'gemini' ||
-            channelId === 'antigravity' ||
-            (channelId === 'autoclaw-intl' && session._internal?.oauthVendor === 'google') ||
             (proxy && proxy.protocol === 'https')
         );
         const browser = await this.browserManager.launch({
@@ -725,12 +646,9 @@ export class RemoteLoginManager {
         });
         session.cloudBrowserActive = true;
         session.allowGoogleOAuth = browser.getSnapshot().allowGoogleOAuth;
-        const acGoogleTip = channelId === 'autoclaw-intl' && (!proxy || proxy.protocol !== 'https')
-            ? '（如需使用 Google 登录，国内机房明文 SOCKS5/直连无法访问 accounts.google.com，请改点右上角「外部链接兜底 → 外部打开」在本地浏览器授权后，把跳转到的 localhost 回调网址复制粘贴提交即可）'
-            : '';
         session.hint =
             session.mode === 'paste_callback'
-                ? `云端隔离浏览器已通过 ${session.exitLabel || '所选出口'} 打开授权页，请在下方画面内完成登录（完成后将自动拦截回调并换证，无需手动复制）${acGoogleTip}`
+                ? `云端隔离浏览器已通过 ${session.exitLabel || '所选出口'} 打开授权页，请在下方画面内完成登录（完成后将自动拦截回调并换证，无需手动复制）`
                 : `云端隔离浏览器已通过 ${session.exitLabel || '所选出口'} 打开授权页（100% 同 IP + 独立环境），请在下方画面内完成登录，成功后将自动入库…`;
         browser.onClose(() => {
             session.cloudBrowserActive = false;
@@ -757,8 +675,7 @@ export class RemoteLoginManager {
     async maybeLaunchCloudBrowser(input, session) {
         const isGoogleSelected = Boolean(
             input?.allowGoogleOAuth ||
-            session.allowGoogleOAuth ||
-            (session.channelId === 'autoclaw-intl' && session._internal?.oauthVendor === 'google')
+            session.allowGoogleOAuth
         );
         if (isGoogleSelected) {
             session.allowGoogleOAuth = true;
@@ -1203,7 +1120,7 @@ export class RemoteLoginManager {
             let callbackServer = null;
             let virtualPort = 32000 + crypto.randomInt(0, 28000);
             try {
-                const bound = await this.listenCodeArtsLoopback((req, res) => {
+                const bound = await this.listenLoopbackCallback((req, res) => {
                     const reqUrl = new URL(req.url || '/', `http://127.0.0.1:${virtualPort}`);
                     const cors = {
                         'Access-Control-Allow-Origin': '*',
@@ -2242,7 +2159,7 @@ export class RemoteLoginManager {
         }
         return Array.from(existingJar.entries()).map(([k, v]) => `${k}=${v}`).join('; ');
     }
-    listenCodeArtsLoopback(onRequest) {
+    listenLoopbackCallback(onRequest) {
         return new Promise((resolve, reject) => {
             const server = http.createServer(onRequest);
             server.unref();
@@ -2282,7 +2199,7 @@ export class RemoteLoginManager {
         const reqFn = (req) => this.transport.requestWithExplicitProxy(input.proxyMode, proxy, req);
 
         try {
-            const bound = await this.listenCodeArtsLoopback(async (req, res) => {
+            const bound = await this.listenLoopbackCallback(async (req, res) => {
                 const reqUrl = new URL(req.url || '/', `http://127.0.0.1:${port}`);
                 const cors = {
                     'Access-Control-Allow-Origin': '*',

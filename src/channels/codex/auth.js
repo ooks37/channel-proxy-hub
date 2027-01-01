@@ -274,6 +274,7 @@ export async function refreshCodexCredentials(transport, account, reason = 'sche
             ...(identity.email ? { email: identity.email } : {}),
             ...(identity.expiresAt ? { expiresAt: identity.expiresAt } : {}),
             lastRefresh: Date.now(),
+            refreshedAt: Date.now(),
         },
     };
 }

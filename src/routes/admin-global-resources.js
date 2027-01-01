@@ -245,7 +245,8 @@ export function registerAdminGlobalResourceRoutes(app, deps) {
                 .all();
             for (const row of rows) {
                 const cid = String(row.channel_id);
-                const chName = deps.registry[cid]?.meta?.name || cid;
+                if (!deps.registry[cid]) continue;
+                const chName = deps.registry[cid].meta?.name || cid;
                 const pid = String(row.proxy_id);
                 const arr = boundByProxy.get(pid) ?? [];
                 arr.push({ id: String(row.id), channelId: cid, channelName: chName, name: String(row.name) });

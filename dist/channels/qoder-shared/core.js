@@ -1335,6 +1335,7 @@ export function createQoderChannel(transport, region) {
                     ...(refreshed.personalToken ? { personalToken: refreshed.personalToken } : {}),
                     ...(claims.userId && !account.credentials?.userId ? { userId: claims.userId } : {}),
                     expiresAt: refreshed.expiresAt,
+                    refreshedAt: Date.now(),
                     ...(refreshed.refreshTokenExpiresAt !== undefined
                         ? { refreshTokenExpiresAt: refreshed.refreshTokenExpiresAt }
                         : {}),
