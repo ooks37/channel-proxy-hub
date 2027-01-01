@@ -251,6 +251,7 @@ export function create_ActivitiesTabProV2() {
       const cardAccPick = ref({});
       const expandedOneTime = ref({});
       const isZCode = computed(() => props.channelMeta?.id === 'zcode-cn' || props.channelMeta?.id === 'zcode-intl');
+      const isRaccoon = computed(() => props.channelMeta?.id === 'raccoon');
       const zcodeRegion = computed(() => (props.channelMeta?.region === 'intl' ? 'intl' : 'cn'));
       const captchaStats = ref(null);
       const solvingCaptcha = ref(false);
@@ -678,16 +679,35 @@ export function create_ActivitiesTabProV2() {
           }
           if (!res.batch && res.result?.data?.captchaRequired && res.result?.data?.captchaConfig?.prefix && !isZCode.value && !opts._isCaptchaRetry && typeof R.openAliyunCaptcha === 'function') {
             emit('notify', `[${act.name}] 需要完成官方阿里云滑块核验，请在弹出窗口滑动验证…`, 'warn');
-            const solved = await R.openAliyunCaptcha({ ...res.result.data.captchaConfig, tryTraceless: false });
-            return await runActivity(act, {
-              ...opts,
-              _isCaptchaRetry: true,
-              params: {
-                ...(opts.params || {}),
-                captchaVerifyParam: solved.param,
-                captchaRegion: solved.region,
+            const capOutcome = await R.openAliyunCaptcha({
+              ...res.result.data.captchaConfig,
+              tryTraceless: false,
+              verify: async (param) => {
+                const retryRes = await api(`/api/channels/${props.channelMeta.id}/activities/${act.id}/run`, {
+                  method: 'POST',
+                  body: JSON.stringify({
+                    accountId: opts.accountId,
+                    params: {
+                      ...(opts.params || {}),
+                      captchaVerifyParam: param,
+                      captchaRegion: res.result.data.captchaConfig?.region || 'cn',
+                    },
+                  }),
+                  timeoutMs: 120000,
+                });
+                const rr = retryRes?.result || {};
+                if (rr.success) return { ok: true, result: rr };
+                if (rr.data?.captchaRequired || Number(rr.data?.code) === 1000201) {
+                  return { ok: false, captchaFailed: true, error: rr.message || '滑块验证未通过，请重试' };
+                }
+                return { ok: false, error: rr.message || '领取失败' };
               },
             });
+            const rr = capOutcome?.result || {};
+            emit('notify', `[${act.name}] ${rr.message || '滑块核验领取成功'}`, rr.success !== false ? 'success' : 'error');
+            await loadActivities();
+            emit('refresh');
+            return;
           }
           if (res.batch) {
             const list = Array.isArray(res.results) ? res.results : [];
@@ -715,18 +735,33 @@ export function create_ActivitiesTabProV2() {
               let capOk = 0;
               for (let idx = 0; idx < genericCapRows.length; idx++) {
                 const row = genericCapRows[idx];
-                emit('notify', `[${act.name}] 第 ${idx + 1}/${genericCapRows.length} 个账号（${row.accountName || row.accountId}）需要阿里云滑块核验…`, 'warn');
+                emit('notify', `[${act.name}] 第 ${idx + 1}/${genericCapRows.length} 个账号（${row.accountName || row.accountId}）请滑动官方阿里云验证码…`, 'warn');
                 try {
-                  const solved = await R.openAliyunCaptcha({ ...row.data.captchaConfig, tryTraceless: false });
-                  const singleRes = await api(`/api/channels/${props.channelMeta.id}/activities/${act.id}/run`, {
-                    method: 'POST',
-                    body: JSON.stringify({
-                      accountId: row.accountId,
-                      params: { ...(opts.params || {}), captchaVerifyParam: solved.param, captchaRegion: solved.region },
-                    }),
-                    timeoutMs: 120000,
+                  const capOutcome = await R.openAliyunCaptcha({
+                    ...row.data.captchaConfig,
+                    tryTraceless: false,
+                    verify: async (param) => {
+                      const singleRes = await api(`/api/channels/${props.channelMeta.id}/activities/${act.id}/run`, {
+                        method: 'POST',
+                        body: JSON.stringify({
+                          accountId: row.accountId,
+                          params: {
+                            ...(opts.params || {}),
+                            captchaVerifyParam: param,
+                            captchaRegion: row.data.captchaConfig?.region || 'cn',
+                          },
+                        }),
+                        timeoutMs: 120000,
+                      });
+                      const rr = singleRes?.result || {};
+                      if (rr.success) return { ok: true, result: rr };
+                      if (rr.data?.captchaRequired || Number(rr.data?.code) === 1000201) {
+                        return { ok: false, captchaFailed: true, error: rr.message || '滑块验证未通过，请重试' };
+                      }
+                      return { ok: false, error: rr.message || '领取失败' };
+                    },
                   });
-                  if (singleRes?.result?.success) capOk++;
+                  if (capOutcome?.result?.success) capOk++;
                 } catch (capErr) {
                   emit('notify', `滑块核验已中止 (${capOk}/${genericCapRows.length} 成功): ${capErr?.message || capErr}`, 'warn');
                   break;
@@ -1106,6 +1141,39 @@ export function create_ActivitiesTabProV2() {
                     : null,
                 ]);
               })()
+            : null,
+
+          /* Raccoon Daily Claim Human-in-the-Loop Slider Bar (official Aliyun Captcha v2) */
+          isRaccoon.value && pAct
+            ? h('div', {
+                class: 'panel',
+                style: {
+                  padding: '10px 14px',
+                  'margin-bottom': '10px',
+                  display: 'flex',
+                  'justify-content': 'space-between',
+                  'align-items': 'center',
+                  gap: '10px',
+                  'flex-wrap': 'wrap',
+                  ...(pSum.pending > 0 ? { 'border-color': 'rgba(217, 119, 6, 0.5)', background: 'rgba(254, 243, 199, 0.18)' } : {}),
+                },
+              }, [
+                h('div', { class: 'row', style: { gap: '8px', 'flex-wrap': 'wrap', 'align-items': 'center' } }, [
+                  h('strong', { style: { 'font-size': '12.5px', color: 'var(--ink)' } }, '小浣熊每日积分滑块直领'),
+                  pSum.pending > 0
+                    ? h('span', { class: 'pill amber', style: { 'font-size': '11px' } }, `今日待验证领取 ${pSum.pending} / ${pSum.total} 号`)
+                    : h('span', { class: 'pill green', style: { 'font-size': '11px' } }, `今日全部已领取 (${pSum.done}/${pSum.total})`),
+                  h('span', { class: 'text-muted', style: { 'font-size': '11.5px' } }, '商汤上游已将每日 +500/+300 积分升级为官方阿里云滑块核验，定时任务每日自动探活余额并标记待领，点击右侧按钮逐号弹出官方滑块即刻到账'),
+                ]),
+                pSum.pending > 0
+                  ? h('button', {
+                      type: 'button',
+                      class: 'btn primary sm',
+                      disabled: Boolean(runningKey.value) || pSum.total === 0,
+                      onClick: () => runActivity(pAct, { onlyPending: true }),
+                    }, runningKey.value.startsWith(`${pAct.id}:`) ? '滑块核验领取中...' : `弹出官方滑块逐号领取 (${pSum.pending}号)`)
+                  : null,
+              ])
             : null,
 
           /* Live Running / Retry Banner */

@@ -1369,7 +1369,9 @@ export class ChannelScheduler {
                 const zcodePoolReady = channelId.startsWith('zcode-')
                     ? Number(zcodeCaptchaPool.getStats(channelId === 'zcode-intl' ? 'intl' : 'cn')?.ready || 0) > 0
                     : false;
-                const allowCaptchaResume = Boolean(params?.captchaVerifyParam || params?.planId || opts?.includeCaptchaPending || zcodePoolReady);
+                // Manual user-triggered runs (!isScheduled) must include captcha_required accounts so the user can complete
+                // the official interactive slider directly in the visible UI; background scheduled runs keep skipping them.
+                const allowCaptchaResume = Boolean(!opts?.isScheduled || params?.captchaVerifyParam || params?.planId || opts?.includeCaptchaPending || zcodePoolReady);
                 if ((opts?.isScheduled || opts?.onlyPending) && prior && (['running','uncertain'].includes(prior.state) || (prior.state === 'captcha_required' && !allowCaptchaResume) || (prior.state === 'retry' && !opts.retryDueAt))) continue;
                 this.journal.set(channelId,activityId,[acc.id],{state:'running'});
                 const proxy = acc.proxyMode === 'bound' && acc.proxyId ? this.proxyRepo.getById(acc.proxyId) : null;

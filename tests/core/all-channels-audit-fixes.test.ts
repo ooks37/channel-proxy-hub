@@ -440,6 +440,30 @@ describe('v1.39.0 All-17-Channel Deep Audit & Fixes', () => {
         expect(zcCalls).toBe(1);
         expect(qCalls).toBe(1);
 
+        // Manual user run (isScheduled: false, onlyPending: true) MUST resume captcha_required accounts so user can complete official slider
+        let rcCalls = 0;
+        registry.raccoon = {
+            meta: {
+                id: 'raccoon',
+                name: 'Raccoon',
+                defaultCheckinCron: '15 9 * * *',
+                activities: [{ id: 'checkin', name: '每日签到', category: 'checkin', supportsBatch: true }],
+            },
+            async executeActivity() {
+                rcCalls++;
+                return { success: false, message: '需要滑块', data: { captchaRequired: true } };
+            },
+        };
+        accountRepo.create('raccoon', { name: 'RC1', proxyMode: 'direct', credentials: { accessToken: 't-rc' } });
+        // Scheduled run marks captcha_required; second scheduled run skips it
+        await scheduler.runBatchActivity('raccoon', 'checkin', {}, { isScheduled: true, onlyPending: true });
+        expect(rcCalls).toBe(1);
+        await scheduler.runBatchActivity('raccoon', 'checkin', {}, { isScheduled: true, onlyPending: true });
+        expect(rcCalls).toBe(1);
+        // Manual user click with onlyPending: true MUST NOT skip captcha_required
+        await scheduler.runBatchActivity('raccoon', 'checkin', {}, { isScheduled: false, onlyPending: true });
+        expect(rcCalls).toBe(2);
+
         scheduler.stopAll();
         db.close();
     });
