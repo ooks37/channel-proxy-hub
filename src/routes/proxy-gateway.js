@@ -13,6 +13,7 @@ import { readAllBuffer } from '../core/egress/account-transport.js';
 import { adaptGeminiImageResponseToOpenAi, adaptGeminiVeoOperationToOpenAi, extractGeminiVeoVideoAsset, extractMediaResourceId, parseBase64DataUrl } from '../core/protocol/multipart.js';
 import { computeOutputTps, parseCreditMultiplier } from '../db/repos/stats-repo.js';
 import { classifyQuarantineReason } from '../core/scheduler/account-quarantine.js';
+import { AUTH_REVOKED_CODE_PATTERN } from '../core/scheduler/account-diagnosis.js';
 const NON_CHAT_PROTOCOLS = new Set([
     'images',
     'images-edits',
@@ -1391,17 +1392,18 @@ export function registerProxyGatewayRoutes(app, deps) {
                 return { cancelled: true, breakSticky: true };
             }
             const isConc = errKind === 'concurrency_limited';
+            const isStrictAuth401 = !isProxyErr && (errKind === 'session_revoked' || (errKind === 'token_expired' && (statusCode === 401 || AUTH_REVOKED_CODE_PATTERN.test(errSnippet))));
             return {
                 failed: true,
                 is429: !isConc && (statusCode === 429 || errKind === 'quota_limited'),
                 rateLimited: !isConc && (statusCode === 429 ||
                     errKind === 'quota_limited' ||
-                    errKind === 'token_expired' ||
+                    isStrictAuth401 ||
                     isProxyErr),
                 transientConcurrency: isConc,
                 retryAfterMs: parseRetryAfterMs(headers),
-                accountWide: errKind === 'token_expired' || isProxyErr,
-                authFailure: !isProxyErr && errKind === 'token_expired',
+                accountWide: isStrictAuth401 || isProxyErr,
+                authFailure: isStrictAuth401,
                 statusCode,
                 errKind,
                 isProxyErr,
@@ -1873,6 +1875,7 @@ export function registerProxyGatewayRoutes(app, deps) {
                         statusCode: 401,
                         errKind: 'session_revoked',
                         message: 'WorkBuddy 会话已吊销 (session_revoked)',
+                        leaseAcquiredAt: lease.acquiredAt || 0,
                     });
                 }
                 reply.code(revoked ? 401 : 403).send(formatProtocolError(protocol, revoked
@@ -2973,7 +2976,7 @@ export function registerProxyGatewayRoutes(app, deps) {
                             const normLastErr = formatGatewayClientError(protocol, upstreamRes.status || 502, parsedErr, errSnippet, ctxEst.estInputTokens);
                             lastErrorStatus = normLastErr.status;
                             lastErrorBody = normLastErr.body;
-                            if (!isTest && errKind === 'token_expired') {
+                            if (!isTest && errKind === 'token_expired' && (upstreamRes.status === 401 || AUTH_REVOKED_CODE_PATTERN.test(errSnippet))) {
                                 try {
                                     deps.accountRepo.update(lease.channelId, lease.account.id, {
                                         lastError: `令牌失效/鉴权拒绝 (HTTP ${upstreamRes.status}): ${errSnippet.slice(0, 160)}`,
@@ -3583,7 +3586,7 @@ export function registerProxyGatewayRoutes(app, deps) {
                         const normLastErr = formatGatewayClientError(protocol, finalErrStatus, res.data ?? res.rawText, errSnippet, ctxEst.estInputTokens);
                         lastErrorStatus = normLastErr.status;
                         lastErrorBody = normLastErr.body;
-                        if (!isTest && errKind === 'token_expired') {
+                        if (!isTest && errKind === 'token_expired' && (finalErrStatus === 401 || AUTH_REVOKED_CODE_PATTERN.test(errSnippet))) {
                             try {
                                 deps.accountRepo.update(lease.channelId, lease.account.id, {
                                     lastError: `令牌失效/鉴权拒绝 (HTTP ${finalErrStatus}): ${errSnippet.slice(0, 160)}`,
@@ -4035,7 +4038,7 @@ export function registerProxyGatewayRoutes(app, deps) {
                 const normLastErr = formatGatewayClientError(protocol, statusCode, err?.rawPayload ?? msg, msg || '上游或代理连接失败', ctxEst.estInputTokens);
                 lastErrorStatus = normLastErr.status;
                 lastErrorBody = normLastErr.body;
-                if (!isTest && catchErrKind === 'token_expired') {
+                if (!isTest && catchErrKind === 'token_expired' && (statusCode === 401 || AUTH_REVOKED_CODE_PATTERN.test(msg))) {
                     try {
                         deps.accountRepo.update(lease.channelId, lease.account.id, {
                             lastError: `令牌失效/鉴权拒绝 (HTTP ${statusCode}): ${msg.slice(0, 160)}`,
@@ -4279,7 +4282,7 @@ export function registerProxyGatewayRoutes(app, deps) {
                     else {
                         const isConcStream = streamErrKind === 'concurrency_limited';
                         const isQuota = !isConcStream && (streamStatusCode === 429 || streamErrKind === 'quota_limited');
-                        const isAuth = streamErrKind === 'token_expired';
+                        const isAuth = streamErrKind === 'session_revoked' || (streamErrKind === 'token_expired' && (streamStatusCode === 401 || AUTH_REVOKED_CODE_PATTERN.test(streamErr)));
                         const effKind = streamErrKind || (isQuota ? 'quota_limited' : isAuth ? 'token_expired' : 'transient');
                         const cooldownMs = resolveUpstreamCooldownMs(streamPod, streamStatusCode, streamErr, undefined, effKind, deps.globalSettingsRepo?.get?.());
                         streamReleaseOutcome = {

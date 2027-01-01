@@ -1,10 +1,10 @@
-import { quotaLines, quotaWindow } from './cph-quota-windows.js?v=1.39.3';
-import { AddRoute } from './cph-add-route.js?v=1.39.3';
-import { healthPanel } from './cph-update-health.js?v=1.39.3';
-import { createVisibility } from './cph-visibility.js?v=1.39.3';
+import { quotaLines, quotaWindow } from './cph-quota-windows.js?v=1.39.4';
+import { AddRoute } from './cph-add-route.js?v=1.39.4';
+import { healthPanel } from './cph-update-health.js?v=1.39.4';
+import { createVisibility } from './cph-visibility.js?v=1.39.4';
 /* Auto-compiled via @vue/compiler-sfc 3.5.46 */
-import { create_CreditTokenRatioTab } from './cph-ratio-calc.js?v=1.39.3';
-export { create_GlobalRouterView } from './cph-router-pro.js?v=1.39.3';
+import { create_CreditTokenRatioTab } from './cph-ratio-calc.js?v=1.39.4';
+export { create_GlobalRouterView } from './cph-router-pro.js?v=1.39.4';
 // ── Shared UX helpers (single source for version / units / danger confirms / skeleton / pager) ──
 function checkinOutcome(res) {
   return `本次成功 ${res.totalSucceeded || 0} · 今日已完成 ${res.skippedAlreadyDone || 0} · 无活动或不适用 ${res.totalSkipped || 0} · 暂缓 ${res.totalDeferred || 0} · 失败 ${res.totalFailed || 0}`;
@@ -8845,6 +8845,9 @@ export function create_CreditsHubView() {
                               (quarantineData.value.summary?.total || 0) > 0
                                 ? h('span', { class: 'pill slate tabular' }, `隔断池 ${quarantineData.value.summary.total}`)
                                 : null,
+                              (quarantineData.value.summary?.pendingVerification || 0) > 0
+                                ? h('span', { class: 'pill amber tabular', title: '历史停用纳管账号，尚未经过实测 401/吊销二次确认' }, `待复核 ${quarantineData.value.summary.pendingVerification}`)
+                                : null,
                               (quarantineData.value.summary?.dueNow || 0) > 0
                                 ? h('span', { class: 'pill blue tabular' }, `待试探 ${quarantineData.value.summary.dueNow}`)
                                 : null,
@@ -8928,11 +8931,18 @@ export function create_CreditsHubView() {
                                             }, acc.diagnosis.label)
                                           : h('span', { class: wt(['pill', acc.enabled ? 'green' : 'slate']) }, acc.enabled ? '启用' : '手动停用'),
                                         !acc.enabled && (quarantineByAccId.value[acc.accountId] || acc.quarantine)
-                                          ? h('span', {
-                                              class: 'pill amber mono',
-                                              style: { 'font-size': '10.5px' },
-                                              title: `${(quarantineByAccId.value[acc.accountId] || acc.quarantine).category === 'risk_blocked' ? '风控隔断' : '401 隔断'} · 已试探 ${(quarantineByAccId.value[acc.accountId] || acc.quarantine).probeCount || 0} 次 · ${(quarantineByAccId.value[acc.accountId] || acc.quarantine).reason || ''}`,
-                                            }, `隔断 · 试探 ${fmtTime((quarantineByAccId.value[acc.accountId] || acc.quarantine).nextProbeAt)}`)
+                                          ? (() => {
+                                              const qe = quarantineByAccId.value[acc.accountId] || acc.quarantine;
+                                              const qCat = qe.category === 'risk_blocked'
+                                                ? '风控隔断'
+                                                : (qe.confirmed ? '已确认 401 隔断' : '待复核 401 隔断');
+                                              const qMethod = qe.confirmationMethod ? ` · 确认方式: ${qe.confirmationMethod}` : '';
+                                              return h('span', {
+                                                class: 'pill amber mono',
+                                                style: { 'font-size': '10.5px' },
+                                                title: `${qCat}${qMethod} · 已试探 ${qe.probeCount || 0} 次 · ${qe.reason || ''}`,
+                                              }, `${qe.confirmed === false && qe.category !== 'risk_blocked' ? '待复核' : '隔断'} · 试探 ${fmtTime(qe.nextProbeAt)}`);
+                                            })()
                                           : null,
                                         acc.planName ? h('span', { class: 'text-muted', style: { 'font-size': '11.5px' } }, acc.planName) : null,
                                         hasPkgs

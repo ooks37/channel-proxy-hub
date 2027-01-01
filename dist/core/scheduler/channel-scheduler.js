@@ -58,7 +58,7 @@ function sleep(ms) {
     return new Promise((r) => setTimeout(r, ms));
 }
 export function isActivityAuthFailure(msg) {
-    return /\b401\b|\b403\b|APIG\.030[13]|APIG\.0602|STS5\.180[46]|invalid_grant|token_expired|token.*expir|invalid.?token|token.?invalid|not.?login|unauthorized|jwt.*失效|凭证.*失效|凭据.*失效|登录.*过期|未登录|已失效|已过期|重新登录/i.test(String(msg || ''));
+    return /HTTP[\/\s:]*(?:1\.[01]\s+)?401\b|\(\s*401\s*\)|\b401\s+(?:Authorization\s+Required|Unauthorized|Unauthenticated)\b|APIG\.030[13]|APIG\.0602|STS5\.180[46]|invalid_grant|expiredrefreshtoken|token_expired|token[_\s-]?revoked|session_revoked|TOKEN_INVALID|auth_required|authorization verify failed|\bcode\b\s*[=:]\s*["']?(?:10112|12153|200003|710012001|1001|1006)["']?|token.{0,12}expir|invalid[_\s-]?token|token[_\s-]?invalid|not[_\s-]?login|unauthorized|jwt.{0,8}失效|凭证.{0,8}(?:失效|过期)|凭据.{0,8}(?:失效|过期)|令牌.{0,8}(?:失效|过期)|登录(?:态)?(?:已)?(?:过期|失效)|未登录|请重新登录/i.test(String(msg || ''));
 }
 const NON_FATAL_ACTIVITY_RE = /暂无可领取|未检测到可领取|暂无新的可领|未开放新的|暂未开放|无投放|UMID|暂不支持|暂不满足|FREE_REWARD_REJECTED|按防封策略|\b9074\b|仅限|Free ?套餐|免费套餐.*无|未开放.*活动|无需签到|Link the web queue record|今日已签|已签过|已全部领取|无可领|活动未开始|活动已结束|未开启签到|ineligible/i;
 export function isNonFatalActivityMessage(msg) {
@@ -779,11 +779,24 @@ export class ChannelScheduler {
             this._writeRevocationStrikes(map);
             this.proactiveRefreshBackoffUntil.delete(acc.id);
             if (this.quarantineManager) {
+                const reason = errMsg || (kind === 'revoked' ? '刷新令牌已吊销/失效' : '自动续期返回空令牌');
+                if (typeof this.quarantineManager.confirmAndQuarantine === 'function') {
+                    // Mandatory confirmation: verify access token / inference is actually dead before disabling!
+                    void this.quarantineManager.confirmAndQuarantine(channelId, acc.id, {
+                        category: 'auth_401',
+                        reason,
+                        source: 'proactive_refresh',
+                        expectedCredHash: credHash,
+                        skipRefresh: true,
+                    }).catch(() => {});
+                    return { quarantined: false, pendingConfirmation: true, count, threshold };
+                }
                 this.quarantineManager.quarantineAccount(channelId, acc, {
                     category: 'auth_401',
-                    reason: errMsg || (kind === 'revoked' ? '刷新令牌已吊销/失效' : '自动续期返回空令牌'),
+                    reason,
                     source: 'proactive_refresh',
                 });
+                return { quarantined: true, count, threshold };
             }
             else {
                 const reasonSuffix = errMsg ? `（${String(errMsg).slice(0, 120)}）` : '';
@@ -793,8 +806,8 @@ export class ChannelScheduler {
                     lastError: `刷新令牌已吊销/失效，已自动停用隔离（凭据已保留，重新登录后自动恢复）${reasonSuffix}`,
                 });
                 try { this.agentFactory?.evictAccount?.(acc.id); } catch {}
+                return { quarantined: true, count, threshold };
             }
-            return { quarantined: true, count, threshold };
         }
         map[acc.id] = { count, kind, credHash, updatedAt: now };
         this._writeRevocationStrikes(map);
@@ -1469,6 +1482,7 @@ export class ChannelScheduler {
                         if (!res.data?.captchaRequired) {
                             this.accountRepo.update(channelId, acc.id, { lastError: cleanErr });
                             this.quarantineManager?.recordActivityFailure?.(channelId, acc, {
+                                statusCode: Number(res.data?.statusCode || res.status || 0),
                                 message: cleanErr,
                                 activityId,
                             });

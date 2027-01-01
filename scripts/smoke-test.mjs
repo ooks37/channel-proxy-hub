@@ -11986,3 +11986,69 @@ test("Test 123: v1.39.0 all-17-channel deep fixes — Raccoon v2 daily-claim, Do
     const actV2 = fsMod.readFileSync(new URL("../dist/web/assets/cph-activities-v2.js", import.meta.url), "utf8");
     assert.ok(actV2.includes("官方阿里云滑块核验") && actV2.includes("待开窗") && actV2.includes("进行中"));
 });
+
+test("124. Mandatory 401 Quarantine Confirmation Gate & Strict Eligibility (v1.39.4)", async () => {
+    const { AccountQuarantineManager, classifyQuarantineReason } = await import("../dist/core/scheduler/account-quarantine.js");
+    const { isDefinitiveAuthRejection, diagnoseAccountStatus } = await import("../dist/core/scheduler/account-diagnosis.js");
+    const { isActivityAuthFailure } = await import("../dist/core/scheduler/channel-scheduler.js");
+    const { createDatabase } = await import("../dist/db/index.js");
+    const { AccountRepo } = await import("../dist/db/repos/account-repo.js");
+    const { ProxyRepo } = await import("../dist/db/repos/proxy-repo.js");
+    const { ModelRepo } = await import("../dist/db/repos/model-repo.js");
+    const { CooldownRepo } = await import("../dist/db/repos/cooldown-repo.js");
+
+    // Generic 403/WAF, bare digits, and Qoder UMID wind-control hint must NEVER trigger 401/risk quarantine
+    assert.equal(classifyQuarantineReason({ statusCode: 403, errKind: "token_expired", message: "Forbidden" }), null);
+    assert.equal(classifyQuarantineReason({ statusCode: 403, errKind: "token_expired", message: "Just a moment Cloudflare" }), null);
+    assert.equal(classifyQuarantineReason({ statusCode: 0, message: "缺少 UMID 设备风控组件", source: "activity_failure" }), null);
+    assert.equal(classifyQuarantineReason({ statusCode: 500, message: "req-401-111409" }), null);
+    assert.equal(diagnoseAccountStatus({ id: "u1", enabled: true, lastError: "缺少 UMID 设备风控组件" }).isAuthOrRisk, false);
+    assert.equal(isActivityAuthFailure("HTTP 403 Forbidden"), false);
+    assert.equal(isActivityAuthFailure("活动已过期"), false);
+    assert.equal(isDefinitiveAuthRejection({ statusCode: 403, errKind: "token_expired", message: "Forbidden" }), false);
+    assert.equal(isDefinitiveAuthRejection({ statusCode: 401, message: "<html><title>401 Authorization Required</title><center>openresty</center></html>" }), false);
+    assert.equal(isDefinitiveAuthRejection({ statusCode: 401, message: '{"error":"invalid_token"}' }), true);
+
+    const db = createDatabase(":memory:");
+    try {
+        const accountRepo = new AccountRepo(db);
+        const proxyRepo = new ProxyRepo(db);
+        const modelRepo = new ModelRepo(db);
+        const cooldownRepo = new CooldownRepo(db);
+        let infMode = "ok";
+        const registry = {
+            "workbuddy-intl": {
+                meta: { id: "workbuddy-intl", activities: [{ id: "get_quota", category: "quota" }] },
+                refreshCredentials: async () => { throw new Error("STS5.1806 invalid_grant"); },
+                executeActivity: async () => ({ success: false, message: "HTTP 401 Unauthorized", raw: { statusCode: 401 } }),
+            },
+        };
+        const qm = new AccountQuarantineManager({
+            db, registry, accountRepo, proxyRepo, modelRepo, cooldownRepo,
+            probeInferenceFn: async () => infMode === "ok"
+                ? { supported: true, ok: true, status: 200, message: "ok" }
+                : { supported: true, ok: false, status: 401, errKind: "token_expired", message: "HTTP 401 Unauthorized" },
+        });
+        const acc = accountRepo.create("workbuddy-intl", { name: "Smoke-Confirm-401", credentials: { accessToken: "t1", refreshToken: "r1" } });
+        const t0 = 1_700_000_000_000;
+        assert.equal(qm.recordLiveGatewayFailure("workbuddy-intl", acc, { statusCode: 401, errKind: "token_expired", message: "401", now: t0 }).count, 1);
+        assert.equal(qm.recordLiveGatewayFailure("workbuddy-intl", acc, { statusCode: 401, errKind: "token_expired", message: "401", now: t0 + 100 }).dedupedBurst, true);
+        assert.equal(qm.recordLiveGatewayFailure("workbuddy-intl", acc, { statusCode: 401, errKind: "token_expired", message: "401", now: t0 + 20_000 }).count, 2);
+        const s3 = qm.recordLiveGatewayFailure("workbuddy-intl", acc, { statusCode: 401, errKind: "token_expired", message: "401", now: t0 + 40_000 });
+        assert.equal(s3.pendingConfirmation, true);
+        assert.equal(s3.quarantined, false);
+        await qm.waitForPendingConfirmations();
+        // Inference returned 200 -> MUST stay enabled!
+        assert.equal(accountRepo.getById("workbuddy-intl", acc.id).enabled, true);
+
+        // Once inference confirms genuine HTTP 401 -> quarantined with confirmed=true!
+        infMode = "dead";
+        const conf = await qm.confirmAndQuarantine("workbuddy-intl", acc.id, { source: "live_gateway", now: t0 + 100_000 });
+        assert.equal(conf.confirmed, true);
+        assert.equal(conf.quarantined, true);
+        assert.equal(accountRepo.getById("workbuddy-intl", acc.id).enabled, false);
+        assert.equal(qm.getEntry(acc.id).confirmed, true);
+    } finally {
+        db.close();
+    }
+});

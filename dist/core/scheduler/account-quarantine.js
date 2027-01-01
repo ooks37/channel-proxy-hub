@@ -10,14 +10,21 @@ import { parseUpstreamStreamToCanonical, openGatedCanonicalStream } from '../pro
 import { executeMuseAiChatCanonical } from '../protocol/muse-ai-hatch.js';
 import {
     RISK_OR_BAN_PATTERN,
-    AUTH_401_PATTERN,
+    DEFINITIVE_RISK_CODE_PATTERN,
+    STRICT_AUTH_401_PATTERN,
+    AUTH_REVOKED_CODE_PATTERN,
     TOKEN_REVOKED_PATTERN,
     PROXY_MISSING_PATTERN,
     LOCAL_ENGINE_PATTERN,
     LIMIT_DISABLE_PATTERN,
+    isCloudflareOrWafError,
+    isAmbiguousGateway401,
+    isDefinitiveAuthRejection,
     sanitizeDiagnosticMessage,
     extractAccountFailureEvidence,
 } from './account-diagnosis.js';
+import { refreshCurrentAccount } from '../router/single-flight-refresh.js';
+import { parseCustomApiKeys, countHealthyCustomApiKeys } from '../../channels/custom-api/index.js';
 
 export const QUARANTINE_STATE_META_KEY = 'account_quarantine_v1';
 export const QUARANTINE_CONFIG_META_KEY = 'account_quarantine_config_v1';
@@ -26,6 +33,8 @@ export const DEFAULT_PROBE_INTERVAL_DAYS = 7;
 export const DEFAULT_AUTH_FAILURE_THRESHOLD = 3;
 export const DEFAULT_RISK_FAILURE_THRESHOLD = 1;
 export const DEFAULT_TRANSIENT_RETRY_HOURS = 6;
+export const DEFAULT_MIN_STRIKE_GAP_MS = 15_000;
+export const DEFAULT_CONFIRM_BACKOFF_MS = 10 * 60_000;
 const MAX_RECENT_RECOVERIES = 50;
 const PROBE_TIMEOUT_MS = 20_000;
 
@@ -33,11 +42,48 @@ const LEGACY_ACC_FIRST_CHANNELS = new Set([]);
 
 const RISK_OR_BAN_RE = RISK_OR_BAN_PATTERN;
 
-const AUTH_401_RE = new RegExp(`${AUTH_401_PATTERN.source}|${TOKEN_REVOKED_PATTERN.source}`, 'i');
+const AUTH_401_RE = new RegExp(`${STRICT_AUTH_401_PATTERN.source}|${TOKEN_REVOKED_PATTERN.source}`, 'i');
+
+// Only core auth/quota/session/primary-checkin activities may trigger the 401 confirmation gate.
+// Secondary marketing/growth/promo/gift endpoints can return 401/404 independently while chat still works.
+const CORE_AUTH_ACTIVITY_IDS = new Set([
+    'get_balance',
+    'get_user_resource_summary',
+    'get_quota',
+    'quota',
+    'check_session',
+    'keepalive',
+    'checkin',
+    'daily_checkin',
+]);
 
 const NON_QUARANTINE_DISABLED_RE = new RegExp(`${PROXY_MISSING_PATTERN.source}|${LIMIT_DISABLE_PATTERN.source}|${LOCAL_ENGINE_PATTERN.source}|手动停用`, 'i');
 
 const TRANSIENT_PROBE_ERR_RE = /proxy connection timed out|connect ETIMEDOUT|ECONNREFUSED|ECONNRESET|ECONNABORTED|ENOTFOUND|EAI_AGAIN|EHOSTUNREACH|ENETUNREACH|TLS|socket hang up|fetch failed|timed?\s*out|请求超时|超时|50[0234]\b|HTTP 5\d\d|service unavailable|bad gateway|gateway timeout|429\b|too many requests|rate.?limit|限流|并发/i;
+
+function parseCredExpiryMs(raw) {
+    if (raw === undefined || raw === null || raw === '') return null;
+    if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0) {
+        return raw < 1e11 ? raw * 1000 : raw;
+    }
+    const s = String(raw).trim();
+    if (!s) return null;
+    if (/^\d+$/.test(s)) {
+        const n = Number(s);
+        return Number.isFinite(n) && n > 0 ? (n < 1e11 ? n * 1000 : n) : null;
+    }
+    const d = Date.parse(s);
+    return Number.isFinite(d) && d > 0 ? d : null;
+}
+
+function areCredentialsPastExpiry(acc, now = Date.now()) {
+    const creds = acc?.credentials || {};
+    const atExp = parseCredExpiryMs(creds.expiresAt ?? creds.expires_at);
+    const rtExp = parseCredExpiryMs(creds.refreshExpiresAt ?? creds.refresh_expires_at);
+    if (rtExp && rtExp < now - 60_000) return true;
+    if (atExp && atExp < now - 60_000 && !creds.refreshToken && !creds.refresh_token) return true;
+    return false;
+}
 
 function isTestEnv() {
     return Boolean(process.env.VITEST || process.env.NODE_ENV === 'test');
@@ -76,33 +122,53 @@ export function normalizeQuarantineConfig(raw) {
     const authThRaw = Number(src.authFailureThreshold);
     const riskThRaw = Number(src.riskFailureThreshold);
     const transRaw = Number(src.transientRetryHours);
+    const gapRaw = Number(src.minStrikeGapMs);
     return {
         enabled: src.enabled !== false,
         probeIntervalDays: Number.isFinite(daysRaw) && daysRaw >= 1 && daysRaw <= 30 ? Math.round(daysRaw) : DEFAULT_PROBE_INTERVAL_DAYS,
         authFailureThreshold: Number.isFinite(authThRaw) && authThRaw >= 1 && authThRaw <= 10 ? Math.round(authThRaw) : DEFAULT_AUTH_FAILURE_THRESHOLD,
         riskFailureThreshold: Number.isFinite(riskThRaw) && riskThRaw >= 1 && riskThRaw <= 5 ? Math.round(riskThRaw) : DEFAULT_RISK_FAILURE_THRESHOLD,
         transientRetryHours: Number.isFinite(transRaw) && transRaw >= 1 && transRaw <= 48 ? Math.round(transRaw) : DEFAULT_TRANSIENT_RETRY_HOURS,
+        minStrikeGapMs: Number.isFinite(gapRaw) && gapRaw >= 0 && gapRaw <= 300_000 ? Math.round(gapRaw) : DEFAULT_MIN_STRIKE_GAP_MS,
+        requireAuthConfirmation: src.requireAuthConfirmation !== false,
     };
 }
 
 /**
- * Classify whether an upstream failure is an account-level risk-control/ban or 401/auth failure
- * eligible for circuit-breaker quarantine.
+ * Strictly classify whether an upstream failure is an account-level risk-control/ban or 401/auth candidate
+ * eligible to enter circuit-breaker evaluation.
+ * Generic HTTP 403 (WAF/Cloudflare/permission/region), bare 401 digits, 429, 5xx, and proxy errors return null.
  * Returns 'risk_blocked' | 'auth_401' | null.
  */
-export function classifyQuarantineReason({ statusCode = 0, errKind = '', message = '', isProxyErr = false } = {}) {
+export function classifyQuarantineReason({ statusCode = 0, errKind = '', message = '', isProxyErr = false, source = 'gateway' } = {}) {
     if (isProxyErr) return null;
+    const status = Number(statusCode || 0);
     const kind = String(errKind || '').trim().toLowerCase();
     const msg = String(message || '').trim();
     if (kind === 'content_blocked' || kind === 'concurrency_limited' || kind === 'auth_unconfirmed') return null;
+    if (isCloudflareOrWafError(msg)) return null;
     if (/context.?length|too many tokens|maximum context|model.?not.?found|unsupported model/i.test(msg)) return null;
 
     // Risk-control / ban / security verify takes precedence (even if a channel mapped 710022004 to quota_limited)
-    if (kind === 'risk_blocked' || RISK_OR_BAN_RE.test(msg)) {
+    if (source === 'activity_failure') {
+        if (DEFINITIVE_RISK_CODE_PATTERN.test(msg)) return 'risk_blocked';
+    } else if (kind === 'risk_blocked' || RISK_OR_BAN_RE.test(msg)) {
+        if ((status === 400 || status === 404) && !DEFINITIVE_RISK_CODE_PATTERN.test(msg)) {
+            return null;
+        }
         return 'risk_blocked';
     }
-    if (kind === 'quota_limited' || statusCode === 429) return null;
-    if (kind === 'token_expired' || kind === 'session_revoked' || statusCode === 401 || AUTH_401_RE.test(msg)) {
+
+    if (kind === 'quota_limited' || status === 429 || status >= 500 || status === 408) return null;
+
+    // Auth 401 eligibility MUST be strict: never treat generic HTTP 403/400/404 as 401 just because a channel returned token_expired!
+    if (kind === 'session_revoked' || AUTH_REVOKED_CODE_PATTERN.test(msg) || TOKEN_REVOKED_PATTERN.test(msg)) {
+        return 'auth_401';
+    }
+    if (status === 401) {
+        return 'auth_401';
+    }
+    if (status === 0 && source === 'activity_failure' && STRICT_AUTH_401_PATTERN.test(msg)) {
         return 'auth_401';
     }
     return null;
@@ -140,10 +206,11 @@ async function invokePodActivitySafe(pod, channelId, activityId, account) {
     };
 }
 
-function isDefinitelyBlockedProbeMessage(msg) {
+function isDefinitelyBlockedProbeMessage(msg, statusCode = 0, errKind = '') {
     const text = String(msg || '').trim();
-    if (!text) return false;
-    return RISK_OR_BAN_RE.test(text) || AUTH_401_RE.test(text) || /\b403\b|forbidden|access denied/i.test(text);
+    if (isCloudflareOrWafError(text)) return false;
+    if (text && (RISK_OR_BAN_RE.test(text) || DEFINITIVE_RISK_CODE_PATTERN.test(text))) return true;
+    return isDefinitiveAuthRejection({ statusCode, errKind, message: text, allowGatewayHtml401: false });
 }
 
 export class AccountQuarantineManager {
@@ -175,6 +242,9 @@ export class AccountQuarantineManager {
         this._memConfig = null;
         this._running = false;
         this._probingAccountIds = new Set();
+        this._confirmingAccountIds = new Set();
+        this._pendingConfirmations = new Map();
+        this._lastLiveSuccessAt = new Map();
     }
 
     _credHash(acc) {
@@ -267,7 +337,16 @@ export class AccountQuarantineManager {
      * Circuit-break an account out of the active pool (enabled=false, credentials/balance preserved)
      * and schedule periodic unban/recovery probing (default: 7 days).
      */
-    quarantineAccount(channelId, acc, { category = 'auth_401', reason = '', source = 'gateway', now = Date.now(), alreadyDisabled = false } = {}) {
+    quarantineAccount(channelId, acc, {
+        category = 'auth_401',
+        reason = '',
+        source = 'gateway',
+        now = Date.now(),
+        alreadyDisabled = false,
+        confirmed = null,
+        confirmationMethod = null,
+        confirmationDetail = null,
+    } = {}) {
         if (!channelId || !acc?.id || !this.accountRepo) return null;
         const cfg = this.getConfig();
         const intervalMs = cfg.probeIntervalDays * 86400_000;
@@ -276,6 +355,7 @@ export class AccountQuarantineManager {
         const state = this._readState();
         const existing = state.entries[acc.id];
         const nextProbeAt = now + intervalMs;
+        const isConfirmed = confirmed === null ? (cleanCategory === 'risk_blocked' || Boolean(existing?.confirmed)) : Boolean(confirmed);
 
         const entry = {
             accountId: acc.id,
@@ -291,13 +371,18 @@ export class AccountQuarantineManager {
             lastProbeResult: existing?.lastProbeResult || 'quarantined',
             lastProbeMessage: shortReason,
             source,
+            confirmed: isConfirmed,
+            confirmedAt: isConfirmed ? (existing?.confirmedAt || now) : null,
+            confirmationMethod: confirmationMethod || existing?.confirmationMethod || (isConfirmed ? source : null),
+            confirmationDetail: confirmationDetail ? String(confirmationDetail).slice(0, 220) : (existing?.confirmationDetail || null),
         };
         state.entries[acc.id] = entry;
         delete state.liveStrikes[acc.id];
         this._writeState(state);
 
         const catLabel = cleanCategory === 'risk_blocked' ? '风控隔断' : '401 隔断';
-        const formattedErr = `[${catLabel}·${cfg.probeIntervalDays}天自动试探] ${shortReason}（凭据已保留，下次试探：${fmtBjShort(nextProbeAt)}）`;
+        const confirmTag = isConfirmed && cleanCategory === 'auth_401' ? '·已确认' : '';
+        const formattedErr = `[${catLabel}${confirmTag}·${cfg.probeIntervalDays}天自动试探] ${shortReason}（凭据已保留，下次试探：${fmtBjShort(nextProbeAt)}）`;
         if (!alreadyDisabled || acc.enabled) {
             try {
                 this.accountRepo.update(channelId, acc.id, {
@@ -315,59 +400,418 @@ export class AccountQuarantineManager {
                 event: 'account_quarantined',
                 level: 'info',
                 targetId: acc.id,
-                title: `[${channelId}] 账号已触发${catLabel}，${cfg.probeIntervalDays} 天后自动试探解封`,
-                message: `账号 ${acc.name || acc.id} (${acc.id}) 因「${shortReason}」已自动隔断停用（凭据与余额完整保留），系统将于 ${fmtBjShort(nextProbeAt)} 自动试探解封，恢复后将重新投入号池。`,
-                details: { channelId, accountId: acc.id, accountName: acc.name || acc.id, category: cleanCategory, nextProbeAt },
+                title: `[${channelId}] 账号已触发${catLabel}${confirmTag}，${cfg.probeIntervalDays} 天后自动试探解封`,
+                message: `账号 ${acc.name || acc.id} (${acc.id}) 因「${shortReason}」${isConfirmed ? '经二次确认无误后' : ''}已自动隔断停用（凭据与余额完整保留），系统将于 ${fmtBjShort(nextProbeAt)} 自动试探解封，恢复后将重新投入号池。`,
+                details: { channelId, accountId: acc.id, accountName: acc.name || acc.id, category: cleanCategory, confirmed: isConfirmed, confirmationMethod: entry.confirmationMethod, nextProbeAt },
             });
         }
         return entry;
     }
 
+    _hasHealthyCustomApiSibling(channelId, acc) {
+        if (channelId !== 'custom-api' || !acc) return false;
+        try {
+            const keys = parseCustomApiKeys(acc?.credentials?.apiKey || acc?.credentials?.accessToken);
+            if (keys.length <= 1) return false;
+            return countHealthyCustomApiKeys(acc) > 0;
+        } catch {
+            return false;
+        }
+    }
+
+    _setConfirmBackoff(accountId, credHash, category, detail = '', now = Date.now(), backoffMs = DEFAULT_CONFIRM_BACKOFF_MS) {
+        const state = this._readState();
+        state.liveStrikes[accountId] = {
+            count: 0,
+            category,
+            credHash,
+            updatedAt: now,
+            lastStrikeAt: now,
+            confirmBackoffUntil: now + backoffMs,
+            lastReason: sanitizeDiagnosticMessage(detail, 140),
+        };
+        this._writeState(state);
+    }
+
+    _scheduleConfirmation(channelId, accountId, opts) {
+        if (this._pendingConfirmations.has(accountId)) {
+            return this._pendingConfirmations.get(accountId);
+        }
+        const task = this.confirmAndQuarantine(channelId, accountId, opts)
+            .catch((err) => ({
+                confirmed: false,
+                quarantined: false,
+                outcome: 'confirm_error',
+                message: String(err?.message || err).slice(0, 180),
+            }))
+            .finally(() => {
+                this._pendingConfirmations.delete(accountId);
+            });
+        this._pendingConfirmations.set(accountId, task);
+        return task;
+    }
+
+    async waitForPendingConfirmations() {
+        const pending = [...this._pendingConfirmations.values()];
+        if (!pending.length) return [];
+        return Promise.all(pending);
+    }
+
     /**
-     * Record a live gateway failure; circuit-breaks into quarantine once threshold is reached.
-     * Returns { quarantined: boolean, category, count, threshold, entry }.
+     * Mandatory confirmation gate before isolating any account for 401/auth failure ("必须确定才可以").
+     * Runs single-flight: re-reads DB -> skips multi-key healthy siblings -> tries refreshCredentials ->
+     * runs read-only quota/session check -> runs minimal live inference probe -> quarantines ONLY on
+     * unambiguous HTTP 401 / upstream revocation confirmation.
      */
-    recordLiveGatewayFailure(channelId, acc, { statusCode = 0, errKind = '', message = '', isProxyErr = false, now = Date.now() } = {}) {
+    async confirmAndQuarantine(channelId, accountId, {
+        category = 'auth_401',
+        reason = '',
+        source = 'live_gateway',
+        expectedCredHash = '',
+        skipRefresh = false,
+        now = Date.now(),
+    } = {}) {
+        if (!channelId || !accountId || !this.accountRepo) {
+            return { confirmed: false, quarantined: false, outcome: 'invalid_args', message: '缺少渠道或账号 ID' };
+        }
+        if (this._confirmingAccountIds.has(accountId) || this._probingAccountIds.has(accountId)) {
+            return { confirmed: false, quarantined: false, outcome: 'already_confirming', message: '正在确认该账号状态' };
+        }
+        const freshAcc = this.accountRepo.getById(channelId, accountId);
+        if (!freshAcc) {
+            this.clearAccountQuarantine(accountId, 'deleted');
+            return { confirmed: false, quarantined: false, outcome: 'not_found', message: '账号不存在' };
+        }
+        if (!freshAcc.enabled) {
+            return { confirmed: false, quarantined: false, outcome: 'already_disabled', message: '账号已停用' };
+        }
+        if (this._hasMissingBoundProxy(freshAcc)) {
+            this.clearAccountQuarantine(accountId, 'missing_proxy');
+            return { confirmed: false, quarantined: false, outcome: 'skipped_missing_proxy', message: '绑定代理缺失（Fail-Closed）' };
+        }
+        const freshHash = this._credHash(freshAcc);
+        if (expectedCredHash && freshHash !== expectedCredHash) {
+            this.clearAccountQuarantine(accountId, 'credentials_changed');
+            return { confirmed: false, quarantined: false, outcome: 'credentials_changed', message: '凭据已更新，取消旧的 401 隔断确认' };
+        }
+        if (category === 'auth_401' && this._hasHealthyCustomApiSibling(channelId, freshAcc)) {
+            this.clearAccountQuarantine(accountId, 'multi_key_healthy');
+            return { confirmed: false, quarantined: false, outcome: 'multi_key_sibling_healthy', message: '多 Key 账号仍有健康 Key，不整号隔断' };
+        }
+        const pod = this.registry[channelId];
+        if (!pod) {
+            return { confirmed: false, quarantined: false, outcome: 'unknown_channel', message: `未知渠道: ${channelId}` };
+        }
+
+        this._confirmingAccountIds.add(accountId);
+        try {
+            let probeAcc = { ...freshAcc, credentials: { ...(freshAcc.credentials || {}) } };
+            let refreshDefinitiveFail = false;
+            let refreshFailDetail = '';
+
+            // Step A: Always attempt credential refresh first (unless caller already failed refresh definitively)
+            if (skipRefresh) {
+                refreshDefinitiveFail = true;
+                refreshFailDetail = sanitizeDiagnosticMessage(reason || '刷新令牌已失效', 160);
+            } else if (typeof pod.refreshCredentials === 'function') {
+                try {
+                    const runRefresh = async () => {
+                        if (this.accountRepo?.getById && this.accountRepo?.update) {
+                            return refreshCurrentAccount(
+                                { accountRepo: this.accountRepo, cooldownRepo: this.cooldownRepo },
+                                channelId,
+                                probeAcc,
+                                (fresh) => withTimeout(pod.refreshCredentials(fresh), PROBE_TIMEOUT_MS, '确认续期超时'),
+                                true,
+                            );
+                        }
+                        return withTimeout(pod.refreshCredentials(probeAcc), PROBE_TIMEOUT_MS, '确认续期超时');
+                    };
+                    const r = this.refreshMutex
+                        ? await this.refreshMutex.runExclusive(accountId, runRefresh)
+                        : await runRefresh();
+                    if (r?.skippedDisabled) {
+                        return { confirmed: false, quarantined: false, outcome: 'already_disabled', message: '账号在确认期间已停用' };
+                    }
+                    if (r?.credentials && typeof r.credentials === 'object') {
+                        const updated = this.accountRepo.getById(channelId, accountId);
+                        if (!r?.account && updated?.enabled) {
+                            const mergedCreds = { ...updated.credentials, ...r.credentials, refreshedAt: Number(r.credentials.refreshedAt || Date.now()) };
+                            this.accountRepo.update(channelId, accountId, {
+                                credentials: mergedCreds,
+                                cooldownUntil: null,
+                                lastError: null,
+                            });
+                        }
+                        this.clearAccountQuarantine(accountId, 'refreshed_recovered');
+                        return { confirmed: false, quarantined: false, outcome: 'refreshed_recovered', message: '确认期间自动续期成功，账号已恢复，取消隔断' };
+                    }
+                    if (r === true) {
+                        this.clearAccountQuarantine(accountId, 'refreshed_recovered');
+                        return { confirmed: false, quarantined: false, outcome: 'refreshed_recovered', message: '确认期间自动续期成功，账号已恢复，取消隔断' };
+                    }
+                    refreshDefinitiveFail = true;
+                    refreshFailDetail = '自动续期返回空令牌';
+                } catch (err) {
+                    const msg = String(err?.message || err).slice(0, 180);
+                    const status = Number(err?.statusCode || err?.status || 0);
+                    if (!isDefinitiveAuthRejection({ statusCode: status, message: msg, allowGatewayHtml401: false }) && (TRANSIENT_PROBE_ERR_RE.test(msg) || isCloudflareOrWafError(msg))) {
+                        this._setConfirmBackoff(accountId, freshHash, category, msg, now);
+                        return { confirmed: false, quarantined: false, outcome: 'inconclusive_transient', message: `续期确认遇到临时网络/代理异常，暂不隔断: ${msg}` };
+                    }
+                    refreshFailDetail = msg;
+                    if (TOKEN_REVOKED_PATTERN.test(msg) || AUTH_REVOKED_CODE_PATTERN.test(msg) || status === 401) {
+                        refreshDefinitiveFail = true;
+                    }
+                }
+            }
+
+            const allowGatewayHtml401 = Boolean(refreshDefinitiveFail || areCredentialsPastExpiry(probeAcc, now));
+
+            // Step B: Read-only quota/session check
+            const quotaActId = pickReadOnlyProbeActivity(pod, channelId);
+            let activityResult = null;
+            let activityConfirmed401 = false;
+            if (quotaActId) {
+                try {
+                    activityResult = await withTimeout(
+                        invokePodActivitySafe(pod, channelId, quotaActId, probeAcc),
+                        PROBE_TIMEOUT_MS,
+                        `只读确认(${quotaActId})超时`,
+                    );
+                    if (activityResult?.success) {
+                        this.clearAccountQuarantine(accountId, 'probe_alive');
+                        if (refreshDefinitiveFail && source === 'proactive_refresh') {
+                            try {
+                                this.accountRepo.update(channelId, accountId, {
+                                    lastError: `刷新令牌可能已失效（${refreshFailDetail.slice(0, 90)}），但当前访问令牌仍可用，请尽快重登以免过期中断`,
+                                });
+                            } catch {}
+                        }
+                        return { confirmed: false, quarantined: false, outcome: 'probe_alive', message: `只读探活(${quotaActId})成功，账号仍可用，取消隔断` };
+                    }
+                    if (!activityResult?.skipped) {
+                        const actStatus = Number(activityResult?.raw?.statusCode ?? activityResult?.raw?.status ?? 0);
+                        activityConfirmed401 = isDefinitiveAuthRejection({
+                            statusCode: actStatus || (STRICT_AUTH_401_PATTERN.test(activityResult?.message || '') && !isAmbiguousGateway401(activityResult?.message || '') && !/\bHTTP\s*40[034]\b/i.test(activityResult?.message || '') ? 401 : 0),
+                            message: activityResult?.message || '',
+                            allowGatewayHtml401,
+                        });
+                    }
+                } catch (err) {
+                    const msg = String(err?.message || err).slice(0, 180);
+                    activityResult = { success: false, message: msg };
+                    activityConfirmed401 = isDefinitiveAuthRejection({
+                        statusCode: Number(err?.statusCode || err?.status || 0),
+                        message: msg,
+                        allowGatewayHtml401,
+                    });
+                }
+            }
+
+            // Step C: Mandatory minimal live inference probe (whenever supported)
+            const hasInferenceSupport = Boolean(this.probeInferenceFn || (typeof pod.prepareChatRequest === 'function' && this.transport));
+            let inferenceResult = null;
+            let inferenceConfirmed401 = false;
+            if (hasInferenceSupport) {
+                inferenceResult = await this._runMinimalInferenceProbe(channelId, probeAcc);
+                if (inferenceResult?.supported) {
+                    if (inferenceResult.ok) {
+                        this.clearAccountQuarantine(accountId, 'inference_alive');
+                        if (refreshDefinitiveFail && source === 'proactive_refresh') {
+                            try {
+                                this.accountRepo.update(channelId, accountId, {
+                                    lastError: `刷新令牌可能已失效（${refreshFailDetail.slice(0, 90)}），但实时推理仍正常，请尽快重登以免过期中断`,
+                                });
+                            } catch {}
+                        }
+                        return { confirmed: false, quarantined: false, outcome: 'inference_alive', message: '实时推理确认通过，账号仍可用，取消隔断' };
+                    }
+                    inferenceConfirmed401 = isDefinitiveAuthRejection({
+                        statusCode: Number(inferenceResult.status || 0),
+                        errKind: inferenceResult.errKind || '',
+                        message: inferenceResult.message || '',
+                        isProxyErr: Boolean(inferenceResult.isProxyErr),
+                        allowGatewayHtml401,
+                    });
+                }
+            }
+
+            // Step D: Quarantine ONLY when unambiguously confirmed dead!
+            const inferenceSupported = Boolean(inferenceResult?.supported);
+            const confirmedDead = inferenceSupported
+                ? inferenceConfirmed401
+                : (activityConfirmed401 && (!pod.refreshCredentials || refreshDefinitiveFail));
+
+            if (!confirmedDead) {
+                const detail = inferenceResult?.supported
+                    ? (inferenceResult.message || '推理确认未返回明确 401/吊销')
+                    : (activityResult?.message || refreshFailDetail || '缺乏明确 401/吊销确认证据');
+                this._setConfirmBackoff(accountId, freshHash, category, detail, now);
+                return {
+                    confirmed: false,
+                    quarantined: false,
+                    outcome: 'inconclusive_non_auth',
+                    message: `未确认属实 401 失效（${sanitizeDiagnosticMessage(detail, 120)}），保持启用不隔断`,
+                };
+            }
+
+            // Re-read once more right before disabling to prevent racing with a user re-login / disable
+            const finalAcc = this.accountRepo.getById(channelId, accountId);
+            if (!finalAcc || !finalAcc.enabled || this._hasMissingBoundProxy(finalAcc)) {
+                return { confirmed: false, quarantined: false, outcome: 'state_changed', message: '账号状态已变化，跳过隔断' };
+            }
+            if (this._credHash(finalAcc) !== freshHash) {
+                this.clearAccountQuarantine(accountId, 'credentials_changed');
+                return { confirmed: false, quarantined: false, outcome: 'credentials_changed', message: '凭据在确认期间已更新，取消隔断' };
+            }
+
+            const confirmationMethod = inferenceConfirmed401
+                ? (refreshDefinitiveFail ? 'refresh+inference_401' : 'inference_401')
+                : (refreshDefinitiveFail ? `refresh+activity:${quotaActId}` : `activity:${quotaActId}`);
+            const confirmationDetail = sanitizeDiagnosticMessage(
+                inferenceConfirmed401 ? inferenceResult.message : (activityResult?.message || refreshFailDetail),
+                200,
+            );
+            const entry = this.quarantineAccount(channelId, finalAcc, {
+                category: 'auth_401',
+                reason: reason || confirmationDetail,
+                source,
+                now: Date.now(),
+                confirmed: true,
+                confirmationMethod,
+                confirmationDetail,
+            });
+            return {
+                confirmed: true,
+                quarantined: Boolean(entry),
+                outcome: 'confirmed_quarantined',
+                confirmationMethod,
+                confirmationDetail,
+                entry,
+                message: `已二次确认 401 失效（${confirmationMethod}），账号已进入隔断池`,
+            };
+        } finally {
+            this._confirmingAccountIds.delete(accountId);
+        }
+    }
+
+    /**
+     * Record a live gateway failure.
+     * - Strict risk-control / ban codes quarantine immediately to prevent account escalation.
+     * - 401/auth candidates are burst-deduped, checked against fresh DB credentials, and NEVER disable
+     *   the account directly — they always pass through confirmAndQuarantine() ("必须确定才可以").
+     */
+    recordLiveGatewayFailure(channelId, acc, {
+        statusCode = 0,
+        errKind = '',
+        message = '',
+        isProxyErr = false,
+        leaseAcquiredAt = 0,
+        now = Date.now(),
+    } = {}) {
         if (!channelId || !acc?.id) return { quarantined: false, category: null, count: 0, threshold: 0, entry: null };
         const cfg = this.getConfig();
         if (!cfg.enabled) return { quarantined: false, category: null, count: 0, threshold: 0, entry: null };
-        const category = classifyQuarantineReason({ statusCode, errKind, message, isProxyErr });
+        const category = classifyQuarantineReason({ statusCode, errKind, message, isProxyErr, source: 'gateway' });
         if (!category) return { quarantined: false, category: null, count: 0, threshold: 0, entry: null };
-        if (this._hasMissingBoundProxy(acc)) {
+
+        // Re-read fresh account state so stale in-flight lease snapshots never poison refreshed tokens
+        const repoAcc = this.accountRepo?.getById ? this.accountRepo.getById(channelId, acc.id) : null;
+        if (this.accountRepo?.getById && !repoAcc) {
             return { quarantined: false, category, count: 0, threshold: 0, entry: null };
         }
+        const freshAcc = repoAcc || acc;
+        if (freshAcc.enabled === false) {
+            return { quarantined: false, category, count: 0, threshold: 0, entry: null };
+        }
+        if (this._hasMissingBoundProxy(freshAcc)) {
+            return { quarantined: false, category, count: 0, threshold: 0, entry: null };
+        }
+        if (acc?.credentials && freshAcc?.credentials && this._credHash(acc) !== this._credHash(freshAcc)) {
+            return { quarantined: false, staleCredentials: true, category, count: 0, threshold: 0, entry: null };
+        }
+        const lastSuccessAt = this._lastLiveSuccessAt.get(acc.id) || 0;
+        const credsChangedAt = Number(freshAcc.checkinState?.credentialsChangedAt || 0);
+        if (leaseAcquiredAt && ((credsChangedAt && leaseAcquiredAt < credsChangedAt) || (lastSuccessAt && leaseAcquiredAt < lastSuccessAt))) {
+            return { quarantined: false, staleFailure: true, category, count: 0, threshold: 0, entry: null };
+        }
+        if (category === 'auth_401' && this._hasHealthyCustomApiSibling(channelId, freshAcc)) {
+            return { quarantined: false, multiKeyProtected: true, category, count: 0, threshold: 0, entry: null };
+        }
+
         const threshold = category === 'risk_blocked'
             ? cfg.riskFailureThreshold
             : (String(errKind || '').toLowerCase() === 'session_revoked' ? 1 : cfg.authFailureThreshold);
 
         const state = this._readState();
-        const credHash = this._credHash(acc);
+        const credHash = this._credHash(freshAcc);
         const prev = state.liveStrikes[acc.id];
+        if (category === 'auth_401' && prev && prev.credHash === credHash && prev.category === category && Number(prev.confirmBackoffUntil || 0) > now) {
+            return { quarantined: false, backedOff: true, category, count: Number(prev.count || 0), threshold, entry: null };
+        }
+        // Burst deduplication: multiple concurrent requests failing within minStrikeGapMs count as ONE failure event
+        if (category === 'auth_401' && prev && prev.credHash === credHash && prev.category === category && cfg.minStrikeGapMs > 0 && (now - Number(prev.lastStrikeAt || prev.updatedAt || 0) < cfg.minStrikeGapMs)) {
+            return { quarantined: false, dedupedBurst: true, category, count: Number(prev.count || 0), threshold, entry: null };
+        }
         const sameWindow = Boolean(prev && prev.credHash === credHash && prev.category === category && (now - Number(prev.updatedAt || 0) <= 6 * 3600_000));
         const count = (sameWindow ? Number(prev.count || 0) : 0) + 1;
 
         if (count >= threshold) {
-            const entry = this.quarantineAccount(channelId, acc, {
+            if (category === 'risk_blocked') {
+                const entry = this.quarantineAccount(channelId, freshAcc, {
+                    category,
+                    reason: message || `HTTP ${statusCode} ${errKind || category}`,
+                    source: 'live_gateway',
+                    now,
+                    confirmed: true,
+                    confirmationMethod: 'explicit_risk_signal',
+                });
+                return { quarantined: Boolean(entry), category, count, threshold, entry };
+            }
+            // Mandatory confirmation gate for ALL 401/auth quarantines!
+            state.liveStrikes[acc.id] = {
+                count,
                 category,
+                credHash,
+                updatedAt: now,
+                lastStrikeAt: now,
+                lastReason: sanitizeDiagnosticMessage(message, 140),
+                confirming: true,
+            };
+            this._writeState(state);
+            const confirmPromise = this._scheduleConfirmation(channelId, acc.id, {
+                category: 'auth_401',
                 reason: message || `HTTP ${statusCode} ${errKind || category}`,
                 source: 'live_gateway',
+                expectedCredHash: credHash,
                 now,
             });
-            return { quarantined: Boolean(entry), category, count, threshold, entry };
+            return {
+                quarantined: false,
+                pendingConfirmation: true,
+                confirmPromise,
+                category,
+                count,
+                threshold,
+                entry: null,
+            };
         }
         state.liveStrikes[acc.id] = {
             count,
             category,
             credHash,
             updatedAt: now,
-            lastReason: String(message || '').slice(0, 140),
+            lastStrikeAt: now,
+            lastReason: sanitizeDiagnosticMessage(message, 140),
         };
         this._writeState(state);
         return { quarantined: false, category, count, threshold, entry: null };
     }
 
-    recordLiveGatewaySuccess(accountId) {
+    recordLiveGatewaySuccess(accountId, now = Date.now()) {
         if (!accountId) return;
+        this._lastLiveSuccessAt.set(accountId, now);
         const state = this._readState();
         let dirty = false;
         if (state.liveStrikes[accountId]) {
@@ -398,14 +842,18 @@ export class AccountQuarantineManager {
     }
 
     /**
-     * Record a scheduled/manual activity failure (e.g. daily checkin HTTP 401 or upstream risk block).
-     * Uses conservative strike tracking so a single transient glitch does not disable a healthy account,
-     * while permanent revocation or repeated 401/risk failures accurately quarantine & annotate it.
+     * Record a scheduled/manual activity failure.
+     * Secondary marketing/growth/promo activities are ignored so endpoint drift never kills live chat.
+     * Core quota/session/checkin 401 failures NEVER disable directly — they always pass through
+     * confirmAndQuarantine() ("必须确定才可以").
      */
     recordActivityFailure(channelId, acc, { statusCode = 0, message = '', activityId = '', now = Date.now() } = {}) {
         if (!channelId || !acc?.id) return { quarantined: false, category: null, count: 0, threshold: 0, entry: null };
         const cfg = this.getConfig();
         if (!cfg.enabled) return { quarantined: false, category: null, count: 0, threshold: 0, entry: null };
+        if (activityId && !CORE_AUTH_ACTIVITY_IDS.has(activityId)) {
+            return { quarantined: false, ignoredActivity: true, category: null, count: 0, threshold: 0, entry: null };
+        }
         const cleanMsg = sanitizeDiagnosticMessage(message);
         if (!cleanMsg) return { quarantined: false, category: null, count: 0, threshold: 0, entry: null };
         const isRevoked = TOKEN_REVOKED_PATTERN.test(cleanMsg);
@@ -414,35 +862,84 @@ export class AccountQuarantineManager {
             errKind: isRevoked ? 'session_revoked' : '',
             message: cleanMsg,
             isProxyErr: false,
+            source: 'activity_failure',
         });
         if (!category) return { quarantined: false, category: null, count: 0, threshold: 0, entry: null };
-        if (this._hasMissingBoundProxy(acc)) {
+        const repoAcc = this.accountRepo?.getById ? this.accountRepo.getById(channelId, acc.id) : null;
+        if (this.accountRepo?.getById && !repoAcc) {
             return { quarantined: false, category, count: 0, threshold: 0, entry: null };
+        }
+        const freshAcc = repoAcc || acc;
+        if (freshAcc.enabled === false) {
+            return { quarantined: false, category, count: 0, threshold: 0, entry: null };
+        }
+        if (this._hasMissingBoundProxy(freshAcc)) {
+            return { quarantined: false, category, count: 0, threshold: 0, entry: null };
+        }
+        if (acc?.credentials && freshAcc?.credentials && this._credHash(acc) !== this._credHash(freshAcc)) {
+            return { quarantined: false, staleCredentials: true, category, count: 0, threshold: 0, entry: null };
         }
         const threshold = category === 'risk_blocked'
             ? cfg.riskFailureThreshold
             : (isRevoked ? 2 : cfg.authFailureThreshold);
 
         const state = this._readState();
-        const credHash = this._credHash(acc);
+        const credHash = this._credHash(freshAcc);
         const prev = state.liveStrikes[acc.id];
+        if (category === 'auth_401' && prev && prev.credHash === credHash && prev.category === category && Number(prev.confirmBackoffUntil || 0) > now) {
+            return { quarantined: false, backedOff: true, category, count: Number(prev.count || 0), threshold, entry: null };
+        }
+        if (category === 'auth_401' && prev && prev.credHash === credHash && prev.category === category && cfg.minStrikeGapMs > 0 && (now - Number(prev.lastStrikeAt || prev.updatedAt || 0) < cfg.minStrikeGapMs)) {
+            return { quarantined: false, dedupedBurst: true, category, count: Number(prev.count || 0), threshold, entry: null };
+        }
         const sameWindow = Boolean(prev && prev.credHash === credHash && prev.category === category && (now - Number(prev.updatedAt || 0) <= 24 * 3600_000));
         const count = (sameWindow ? Number(prev.count || 0) : 0) + 1;
 
         if (count >= threshold) {
-            const entry = this.quarantineAccount(channelId, acc, {
+            if (category === 'risk_blocked') {
+                const entry = this.quarantineAccount(channelId, freshAcc, {
+                    category,
+                    reason: `${activityId ? `[${activityId}] ` : ''}${cleanMsg}`,
+                    source: 'activity_failure',
+                    now,
+                    confirmed: true,
+                    confirmationMethod: 'explicit_risk_signal',
+                });
+                return { quarantined: Boolean(entry), category, count, threshold, entry };
+            }
+            state.liveStrikes[acc.id] = {
+                count,
                 category,
+                credHash,
+                updatedAt: now,
+                lastStrikeAt: now,
+                lastReason: cleanMsg.slice(0, 140),
+                confirming: true,
+            };
+            this._writeState(state);
+            const confirmPromise = this._scheduleConfirmation(channelId, acc.id, {
+                category: 'auth_401',
                 reason: `${activityId ? `[${activityId}] ` : ''}${cleanMsg}`,
                 source: 'activity_failure',
+                expectedCredHash: credHash,
                 now,
             });
-            return { quarantined: Boolean(entry), category, count, threshold, entry };
+            return {
+                quarantined: false,
+                pendingConfirmation: true,
+                confirmPromise,
+                category,
+                count,
+                threshold,
+                entry: null,
+            };
         }
         state.liveStrikes[acc.id] = {
             count,
             category,
             credHash,
             updatedAt: now,
+            lastStrikeAt: now,
             lastReason: cleanMsg.slice(0, 140),
         };
         this._writeState(state);
@@ -532,6 +1029,10 @@ export class AccountQuarantineManager {
                     lastProbeResult: 'adopted',
                     lastProbeMessage: cleanReason,
                     source: ev?.source === 'last_error' ? 'adopted_disabled' : `adopted_${ev?.source || 'disabled'}`,
+                    confirmed: false,
+                    confirmedAt: null,
+                    confirmationMethod: null,
+                    confirmationDetail: null,
                 };
                 // Backfill missing lastError on disabled 401/risk accounts so every view displays the reason clearly
                 if (!String(acc.lastError || '').trim()) {
@@ -571,6 +1072,8 @@ export class AccountQuarantineManager {
         const dueNow = items.filter((it) => Number(it.nextProbeAt || 0) <= now).length;
         const riskBlocked = items.filter((it) => it.category === 'risk_blocked').length;
         const auth401 = items.filter((it) => it.category === 'auth_401').length;
+        const confirmed = items.filter((it) => Boolean(it.confirmed)).length;
+        const pendingVerification = items.length - confirmed;
         return {
             config: cfg,
             running: this._running,
@@ -579,6 +1082,8 @@ export class AccountQuarantineManager {
                 dueNow,
                 riskBlocked,
                 auth401,
+                confirmed,
+                pendingVerification,
                 recoveredCount: state.recentRecoveries.length,
             },
             items,
@@ -662,7 +1167,12 @@ export class AccountQuarantineManager {
                 });
                 if (streamRes.status < 200 || streamRes.status >= 300) {
                     const errTxt = String(streamRes.rawErrorText || `HTTP ${streamRes.status}`).slice(0, 220);
-                    return { supported: true, ok: false, status: streamRes.status, method: 'inference_probe', message: errTxt };
+                    let parsedErr = errTxt;
+                    try { parsedErr = JSON.parse(errTxt); } catch { /* keep raw */ }
+                    const errKind = pod.classifyChatError
+                        ? pod.classifyChatError(streamRes.status, parsedErr)
+                        : pod.classifyUpstreamError?.(streamRes.status, parsedErr);
+                    return { supported: true, ok: false, status: streamRes.status, errKind: errKind || '', method: 'inference_probe', message: errTxt };
                 }
                 const canonical = parseUpstreamStreamToCanonical(prepared.upstreamProtocol || 'openai-chat', streamRes.stream);
                 const gated = await openGatedCanonicalStream(canonical);
@@ -681,21 +1191,27 @@ export class AccountQuarantineManager {
                 signal: controller.signal,
             });
             if (jsonRes.status < 200 || jsonRes.status >= 300) {
-                return { supported: true, ok: false, status: jsonRes.status, method: 'inference_probe', message: String(jsonRes.rawText || `HTTP ${jsonRes.status}`).slice(0, 220) };
+                const errKind = pod.classifyChatError
+                    ? pod.classifyChatError(jsonRes.status, jsonRes.data ?? jsonRes.rawText)
+                    : pod.classifyUpstreamError?.(jsonRes.status, jsonRes.data ?? jsonRes.rawText);
+                return { supported: true, ok: false, status: jsonRes.status, errKind: errKind || '', method: 'inference_probe', message: String(jsonRes.rawText || `HTTP ${jsonRes.status}`).slice(0, 220) };
             }
             const errCls = pod.classifyChatError
                 ? pod.classifyChatError(jsonRes.status, jsonRes.data ?? jsonRes.rawText)
                 : pod.classifyUpstreamError?.(jsonRes.status, jsonRes.data ?? jsonRes.rawText);
             const rawSnippet = String(jsonRes.rawText || '').slice(0, 220);
             if (jsonRes.data?.error || (errCls && ['token_expired', 'risk_blocked', 'session_revoked'].includes(errCls)) || RISK_OR_BAN_RE.test(rawSnippet)) {
-                return { supported: true, ok: false, status: jsonRes.status, method: 'inference_probe', message: rawSnippet || `上游返回 ${errCls}` };
+                return { supported: true, ok: false, status: jsonRes.status, errKind: errCls || '', method: 'inference_probe', message: rawSnippet || `上游返回 ${errCls}` };
             }
             return { supported: true, ok: true, status: jsonRes.status, method: 'inference_probe', message: `推理探活通过 (${modelId})` };
         } catch (err) {
+            const isProxyErr = err?.name === 'EgressProxyUnreachableError' || err?.name === 'EgressProxyMissingError';
             return {
                 supported: true,
                 ok: false,
                 status: Number(err?.statusCode || err?.status || 0),
+                errKind: '',
+                isProxyErr,
                 method: 'inference_probe',
                 message: String(err?.message || err).slice(0, 220),
             };
@@ -808,12 +1324,14 @@ export class AccountQuarantineManager {
             // Stage 3: For risk_blocked (where quota API may return 200 while inference is blocked) OR when no quota activity succeeded/existed,
             // run a lightweight live inference probe so recovery is 100% genuinely verified (never trust static baked model lists!).
             let inferenceResult = null;
+            const actStatus = Number(activityResult?.raw?.statusCode ?? activityResult?.raw?.status ?? 0);
+            const actDefBlocked = Boolean(activityResult && !activityResult.skipped && !activityResult.success && isDefinitelyBlockedProbeMessage(activityResult.message, actStatus));
             const needInferenceCheck = category === 'risk_blocked'
                 || !activityResult
                 || activityResult.skipped
-                || (!activityResult.success && refreshOk);
+                || (!activityResult.success && (refreshOk || !actDefBlocked));
 
-            if (needInferenceCheck && !(category === 'auth_401' && activityResult && !activityResult.skipped && !activityResult.success && isDefinitelyBlockedProbeMessage(activityResult.message))) {
+            if (needInferenceCheck) {
                 inferenceResult = await this._runMinimalInferenceProbe(channelId, probeAcc);
                 if (inferenceResult?.supported) {
                     probeNotes.push(`inference=${inferenceResult.ok ? 'ok' : 'fail'}`);
@@ -861,7 +1379,9 @@ export class AccountQuarantineManager {
             }
 
             if (!recovered) {
-                isTransient = !isDefinitelyBlockedProbeMessage(failReason) && TRANSIENT_PROBE_ERR_RE.test(failReason);
+                const failStatus = inferenceResult?.supported && !inferenceResult.ok ? Number(inferenceResult.status || 0) : actStatus;
+                const failKind = inferenceResult?.supported && !inferenceResult.ok ? String(inferenceResult.errKind || '') : '';
+                isTransient = !isDefinitelyBlockedProbeMessage(failReason, failStatus, failKind) && TRANSIENT_PROBE_ERR_RE.test(failReason);
             }
 
             const freshState = this._readState();
@@ -944,6 +1464,10 @@ export class AccountQuarantineManager {
             const nextProbeAt = now + nextDelayMs;
             const cleanFail = sanitizeDiagnosticMessage(failReason || '上游仍拒绝请求', 160);
             const catLabel = category === 'risk_blocked' ? '风控隔断' : '401 隔断';
+            const probeFailStatus = inferenceResult?.supported && !inferenceResult.ok ? Number(inferenceResult.status || 0) : actStatus;
+            const probeFailKind = inferenceResult?.supported && !inferenceResult.ok ? String(inferenceResult.errKind || '') : '';
+            const probeConfirmedBlocked = !isTransient && isDefinitelyBlockedProbeMessage(failReason, probeFailStatus, probeFailKind);
+            const isConfirmed = Boolean(prevEntry.confirmed || probeConfirmedBlocked);
 
             freshState.entries[accountId] = {
                 ...prevEntry,
@@ -955,6 +1479,11 @@ export class AccountQuarantineManager {
                 lastProbeResult: isTransient ? 'transient_error' : 'still_blocked',
                 lastProbeMessage: cleanFail,
                 credHash: this._credHash(acc),
+                confirmed: isConfirmed,
+                confirmedAt: isConfirmed ? (prevEntry.confirmedAt || now) : null,
+                confirmationMethod: probeConfirmedBlocked
+                    ? (inferenceResult?.supported && !inferenceResult.ok ? 'probe_inference' : `probe_activity:${quotaActId}`)
+                    : (prevEntry.confirmationMethod || null),
             };
             this._writeState(freshState);
 

@@ -3,13 +3,66 @@
 // across backend APIs, Quarantine Manager, Channel Account tables, and Global Overview views.
 
 export const RISK_OR_BAN_PATTERN =
-    /risk[_\s-]?block|710022004|11140|verify_decision|account[_\s-]?(?:suspend|ban|disabled|deactivated|blocked|frozen|locked|restricted|terminated)|access_program_not_enabled|key\s+suspended|user\s+banned|forbidden_account|account\s+has\s+been\s+(?:disabled|suspended|banned|blocked|locked|terminated)|风控|封控|封禁|封号|账号异常|账户受限|账号受限|异常行为|检测到异常操作|安全验证|反作弊|触发安全校验|已暂停该渠道的对话请求|禁止对话/i;
+    /risk[_\s-]?block|\b710022004\b|\b11140\b|verify_decision|account[_\s-]?(?:suspend|ban|disabled|deactivated|blocked|frozen|locked|restricted|terminated)|access_program_not_enabled|key\s+suspended|user\s+banned|forbidden_account|account\s+has\s+been\s+(?:disabled|suspended|banned|blocked|locked|terminated)|(?:触发|命中|遭遇|因|被|涉嫌)风控|风控(?:拦截|封禁|封控|限制|锁定|拒绝|校验失败|异常)|封控|封禁|封号|账号异常|账户受限|账号受限|异常行为|检测到异常操作|安全验证|反作弊|触发安全校验|已暂停该渠道的对话请求|禁止对话/i;
+
+export const DEFINITIVE_RISK_CODE_PATTERN =
+    /risk[_\s-]?block|\b710022004\b|\b11140\b|verify_decision|account[_\s-]?(?:suspend|ban|disabled|deactivated|frozen|terminated)|key\s+suspended|user\s+banned|forbidden_account|access_program_not_enabled|account\s+has\s+been\s+(?:disabled|suspended|banned|blocked|locked|terminated)|已暂停该渠道的对话请求/i;
 
 export const TOKEN_REVOKED_PATTERN =
-    /STS5\.1806|refresh token has been used|invalid_grant|expiredrefreshtoken|token[_\s-]?revoked|refresh token.*(?:expired|invalid|revoked)|session_revoked|刷新令牌已吊销|刷新令牌已失效|会话已吊销/i;
+    /STS5\.1806|refresh token has been used|refresh_token_reused|invalid_grant|expiredrefreshtoken|token[_\s-]?revoked|refresh token.*(?:expired|invalid|revoked)|session_revoked|\bcode\b\s*[=:]\s*["']?12153["']?|刷新令牌已吊销|刷新令牌已失效|会话已吊销/i;
+
+export const AUTH_REVOKED_CODE_PATTERN =
+    /STS5\.180[46]|APIG\.030[13]|APIG\.0602|muse_auth_expired|TOKEN_INVALID|invalid_grant|expiredrefreshtoken|token[_\s-]?revoked|session_revoked|refresh token has been used|refresh_token_reused|authorization verify failed|\bcode\b\s*[=:]\s*["']?(?:10112|12153|200003|710012001|1001|1006)["']?|refused the sign-in|cli_auth_required/i;
+
+export const STRICT_AUTH_401_PATTERN =
+    /HTTP[\/\s:]*(?:1\.[01]\s+)?401\b|\bstatus(?:\s*code)?\s*[=:]\s*401\b|\(\s*401\s*\)|\b401\s+(?:Authorization\s+Required|Unauthorized|Unauthenticated|Authentication|invalid|error)\b|STS5\.180[46]|APIG\.030[13]|APIG\.0602|muse_auth_expired|TOKEN_INVALID|auth_required|invalid_grant|expiredrefreshtoken|token[_\s-]?revoked|session_revoked|refresh token has been used|refresh_token_reused|authorization verify failed|\bcode\b\s*[=:]\s*["']?(?:10112|12153|200003|710012001|1001|1006)["']?|refused the sign-in|cli_auth_required|refresh token.*(?:expired|invalid|revoked)|刷新令牌已吊销|刷新令牌已失效|会话已吊销|登录态已失效|登录已过期|登录已失效|凭证已过期|凭据已过期|凭证失效|凭据失效|令牌失效|令牌已过期|鉴权失效|鉴权拒绝|请重新登录|自动续期返回空令牌/i;
 
 export const AUTH_401_PATTERN =
-    /\b401\b|401\s*Authorization\s*Required|STS5\.180[46]|APIG\.030[13]|APIG\.0602|muse_auth_expired|token_expired|unauthenticated|unauthorized|auth_required|invalid.?token|token.?invalid|session.?expired|令牌失效|鉴权失效|鉴权拒绝|认证失败|凭证已过期|凭据已过期|凭证失效|凭据失效|登录态已失效|登录已过期|登录已失效|未登录|请重新登录|自动续期返回空令牌/i;
+    new RegExp(`${STRICT_AUTH_401_PATTERN.source}|token_expired|unauthenticated|unauthorized|invalid[\\s_-]?token|token[\\s_-]?invalid|session[\\s_-]?expired|认证失败|未登录`, 'i');
+
+export const CLOUDFLARE_OR_WAF_PATTERN =
+    /just a moment|cloudflare|attention required|challenge-platform|cf-chl|web application firewall|request blocked by waf|waf\s+block/i;
+
+export const HTML_GATEWAY_401_PATTERN =
+    /(?:<(?:html|head|title|body|h1|center)\b[^>]*>[\s\S]*?401\s*Authorization\s*Required[\s\S]*?(?:openresty|nginx|cloudflare)|401\s*Authorization\s*Required\s*\((?:openresty|nginx|cloudflare)\))/i;
+
+export function isCloudflareOrWafError(message) {
+    return CLOUDFLARE_OR_WAF_PATTERN.test(String(message || ''));
+}
+
+export function isAmbiguousGateway401(message) {
+    return HTML_GATEWAY_401_PATTERN.test(String(message || ''));
+}
+
+/**
+ * Strict verifier used by the quarantine confirmation gate.
+ * Returns true ONLY when an upstream response is an unambiguous account-level 401/revoked rejection
+ * (never generic 403 WAF/Cloudflare/permission, 429, 5xx, 400/404 param/model errors, or proxy errors).
+ */
+export function isDefinitiveAuthRejection({ statusCode = 0, errKind = '', message = '', isProxyErr = false, allowGatewayHtml401 = false } = {}) {
+    if (isProxyErr) return false;
+    const status = Number(statusCode || 0);
+    const kind = String(errKind || '').trim().toLowerCase();
+    const msg = String(message || '').trim();
+    if (kind === 'content_blocked' || kind === 'concurrency_limited' || kind === 'quota_limited' || kind === 'auth_unconfirmed' || kind === 'risk_blocked') {
+        return false;
+    }
+    if (isCloudflareOrWafError(msg)) return false;
+    if (status === 429 || status >= 500 || status === 408) return false;
+    // Explicit upstream auth-revocation codes are definitive even on 400/403 (e.g. Huawei APIG.0602 / OAuth invalid_grant / WB 10112 & 12153)
+    if (kind === 'session_revoked' || AUTH_REVOKED_CODE_PATTERN.test(msg) || TOKEN_REVOKED_PATTERN.test(msg)) {
+        return true;
+    }
+    // Non-401 HTTP 400/403/404/413/422 without an explicit revocation code are NEVER confirmed 401 rejections
+    if (status === 400 || status === 403 || status === 404 || status === 413 || status === 422) {
+        return false;
+    }
+    if (status === 401) {
+        if (!allowGatewayHtml401 && isAmbiguousGateway401(msg)) return false;
+        return true;
+    }
+    return false;
+}
 
 export const CAPTCHA_PATTERN = /\b3007\b|captcha_required|captcha|滑块验证|人机验证|需人工验证|等待滑块/i;
 

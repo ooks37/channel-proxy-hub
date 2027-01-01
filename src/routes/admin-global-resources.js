@@ -2372,7 +2372,7 @@ export function registerAdminGlobalResourceRoutes(app, deps) {
             : {
                 config: { enabled: true, probeIntervalDays: 7, authFailureThreshold: 3, riskFailureThreshold: 1, transientRetryHours: 6 },
                 running: false,
-                summary: { total: 0, dueNow: 0, riskBlocked: 0, auth401: 0, recoveredCount: 0 },
+                summary: { total: 0, dueNow: 0, riskBlocked: 0, auth401: 0, confirmed: 0, pendingVerification: 0, recoveredCount: 0 },
                 items: [],
                 recentRecoveries: [],
             };

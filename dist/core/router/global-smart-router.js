@@ -1736,9 +1736,10 @@ export class GlobalSmartRouter {
                         errKind: outcome.errKind || (outcome.authFailure ? 'token_expired' : ''),
                         message: outcome.reason || '',
                         isProxyErr: Boolean(outcome.isProxyErr),
+                        leaseAcquiredAt: lease.acquiredAt || 0,
                     });
-                    // Legacy fallback when no quarantine manager is wired: auto-isolate dead accounts for 12h after >= 3 consecutive 401/403 failures
-                    if (!qRes?.quarantined && !this.deps.onAccountQuarantineCandidate && outcome.authFailure && cdRec && cdRec.consecutiveFailures >= 3) {
+                    // Legacy fallback when no quarantine manager is wired: auto-isolate dead accounts for 12h after >= 3 consecutive confirmed 401 failures
+                    if (!qRes?.quarantined && !this.deps.onAccountQuarantineCandidate && outcome.authFailure && (Number(outcome.statusCode || 0) === 401 || outcome.errKind === 'session_revoked') && cdRec && cdRec.consecutiveFailures >= 3) {
                         const isoReason = `[自动隔离·连续${cdRec.consecutiveFailures}次鉴权失效] ${String(outcome.reason || '401/403').slice(0, 90)}`;
                         this.deps.cooldownRepo.recordFailure(lease.account.id, '*', {
                             is429: false,

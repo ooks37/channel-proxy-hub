@@ -149,13 +149,27 @@ describe('Unified Account Diagnosis, 401/Risk Annotations & Deep Bugfixes (v1.37
     expect(summary.totalIssues).toBe(8);
   });
 
-  it('adopts disabled accounts whose lastError is null via checkinState HTML 401 or activity_recovery_v1 journal and backfills sanitized lastError', () => {
+  it('adopts disabled accounts whose lastError is null via checkinState HTML 401 or activity_recovery_v1 journal and backfills sanitized lastError', async () => {
     const db = createDatabase(':memory:');
     const accountRepo = new AccountRepo(db);
     const proxyRepo = new ProxyRepo(db);
     const modelRepo = new ModelRepo(db);
     const cooldownRepo = new CooldownRepo(db);
-    const qm = new AccountQuarantineManager({ db, registry: {}, accountRepo, proxyRepo, modelRepo, cooldownRepo });
+    const registry: any = {
+      'workbuddy-cn': {
+        meta: { id: 'workbuddy-cn', activities: [{ id: 'get_user_resource_summary', category: 'quota' }] },
+        refreshCredentials: vi.fn(async () => { throw new Error('STS5.1806 invalid_grant'); }),
+        executeActivity: vi.fn(async () => ({ success: false, message: 'HTTP 401 Unauthorized', statusCode: 401 })),
+      },
+    };
+    const probeInferenceFn = vi.fn(async () => ({
+      supported: true,
+      ok: false,
+      status: 401,
+      errKind: 'token_expired',
+      message: 'HTTP 401 Unauthorized',
+    }));
+    const qm = new AccountQuarantineManager({ db, registry, accountRepo, proxyRepo, modelRepo, cooldownRepo, probeInferenceFn });
 
     // Reproduces exact live HK workbuddy-cn-c2d357f871e5 failure shape
     const wbAcc = accountRepo.create('workbuddy-cn', {
@@ -214,7 +228,7 @@ describe('Unified Account Diagnosis, 401/Risk Annotations & Deep Bugfixes (v1.37
     expect(jEntry?.category).toBe('auth_401');
     expect(qm.getEntry(pxMissing.id)).toBeNull();
 
-    // Also test recordActivityFailure strike escalation -> quarantine
+    // Also test recordActivityFailure spaced strike escalation -> mandatory confirmation -> quarantine
     const activeAcc = accountRepo.create('workbuddy-cn', {
       name: 'Act-401',
       credentials: { accessToken: 'tok-act' },
@@ -222,15 +236,18 @@ describe('Unified Account Diagnosis, 401/Risk Annotations & Deep Bugfixes (v1.37
     const s1 = qm.recordActivityFailure('workbuddy-cn', activeAcc, { statusCode: 401, message: 'HTTP 401 Unauthorized', activityId: 'daily_checkin', now: 1_700_000_060_000 });
     expect(s1.quarantined).toBe(false);
     expect(qm.getLiveStrike(activeAcc.id)?.count).toBe(1);
-    const s2 = qm.recordActivityFailure('workbuddy-cn', activeAcc, { statusCode: 401, message: 'HTTP 401 Unauthorized', activityId: 'daily_checkin', now: 1_700_000_070_000 });
+    const s2 = qm.recordActivityFailure('workbuddy-cn', activeAcc, { statusCode: 401, message: 'HTTP 401 Unauthorized', activityId: 'daily_checkin', now: 1_700_000_080_000 });
     expect(s2.quarantined).toBe(false);
-    const s3 = qm.recordActivityFailure('workbuddy-cn', activeAcc, { statusCode: 401, message: 'HTTP 401 Unauthorized', activityId: 'daily_checkin', now: 1_700_000_080_000 });
-    expect(s3.quarantined).toBe(true);
+    const s3 = qm.recordActivityFailure('workbuddy-cn', activeAcc, { statusCode: 401, message: 'HTTP 401 Unauthorized', activityId: 'daily_checkin', now: 1_700_000_100_000 });
+    expect(s3.quarantined).toBe(false);
+    expect(s3.pendingConfirmation).toBe(true);
+    await qm.waitForPendingConfirmations();
     expect(accountRepo.getById('workbuddy-cn', activeAcc.id)?.enabled).toBe(false);
+    expect(qm.getEntry(activeAcc.id)?.confirmed).toBe(true);
 
     // Risk-blocked activity failure quarantines on 1st strike
     const riskActAcc = accountRepo.create('doubao', { name: 'Act-Risk', credentials: { cookieHeader: 's=1' } });
-    const sr = qm.recordActivityFailure('doubao', riskActAcc, { message: '账号异常 710022004 风控拦截', activityId: 'daily_checkin', now: 1_700_000_090_000 });
+    const sr = qm.recordActivityFailure('doubao', riskActAcc, { message: '账号异常 710022004 风控拦截', activityId: 'daily_checkin', now: 1_700_000_120_000 });
     expect(sr.quarantined).toBe(true);
     expect(sr.category).toBe('risk_blocked');
 

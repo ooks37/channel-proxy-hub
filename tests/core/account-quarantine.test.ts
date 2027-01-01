@@ -20,16 +20,20 @@ describe('Account Risk-Control & 401 Circuit-Breaker Quarantine + Weekly Unban P
     expect(classifyQuarantineReason({ statusCode: 401, errKind: 'session_revoked', message: 'session revoked' })).toBe('auth_401');
     expect(classifyQuarantineReason({ statusCode: 401, errKind: 'upstream_error', message: 'STS5.1806 invalid_grant' })).toBe('auth_401');
 
-    // Must NOT quarantine content safety, concurrency, rate limit 429, context overflow, auth_unconfirmed, or proxy outage
+    // Must NOT quarantine content safety, concurrency, rate limit 429, context overflow, auth_unconfirmed, proxy outage, generic 403, or bare UMID/401 digits
     expect(classifyQuarantineReason({ statusCode: 400, errKind: 'content_blocked', message: 'content policy' })).toBeNull();
     expect(classifyQuarantineReason({ statusCode: 429, errKind: 'concurrency_limited', message: 'busy' })).toBeNull();
     expect(classifyQuarantineReason({ statusCode: 429, errKind: 'quota_limited', message: 'Too Many Requests' })).toBeNull();
     expect(classifyQuarantineReason({ statusCode: 403, errKind: 'auth_unconfirmed', message: 'gateway reject' })).toBeNull();
+    expect(classifyQuarantineReason({ statusCode: 403, errKind: 'token_expired', message: 'HTTP 403 Forbidden' })).toBeNull();
+    expect(classifyQuarantineReason({ statusCode: 403, errKind: 'token_expired', message: 'Just a moment... Cloudflare' })).toBeNull();
     expect(classifyQuarantineReason({ statusCode: 400, errKind: 'fatal', message: 'maximum context length exceeded' })).toBeNull();
     expect(classifyQuarantineReason({ statusCode: 401, errKind: 'token_expired', message: '401', isProxyErr: true })).toBeNull();
+    expect(classifyQuarantineReason({ statusCode: 0, errKind: '', message: '缺少 UMID 设备风控组件' })).toBeNull();
+    expect(classifyQuarantineReason({ statusCode: 500, errKind: 'upstream_error', message: 'request_id req-401-111409 failed' })).toBeNull();
   });
 
-  it('circuit-breaks risk-blocked immediately and 401 after 3 strikes, preserves credentials, and resets on live success', () => {
+  it('circuit-breaks risk-blocked immediately and requires spaced strikes + live confirmation for 401, preserves credentials, and resets on live success', async () => {
     const db = createDatabase(':memory:');
     const accountRepo = new AccountRepo(db);
     const proxyRepo = new ProxyRepo(db);
@@ -38,7 +42,24 @@ describe('Account Risk-Control & 401 Circuit-Breaker Quarantine + Weekly Unban P
     const notifications: any[] = [];
     const notifier = { notify: vi.fn((n: any) => notifications.push(n)) };
 
-    const qm = new AccountQuarantineManager({ db, registry: {}, accountRepo, proxyRepo, modelRepo, cooldownRepo, notifier });
+    const registry: any = {
+      'workbuddy-intl': {
+        meta: { id: 'workbuddy-intl', activities: [{ id: 'get_quota', category: 'quota' }] },
+        refreshCredentials: vi.fn(async () => { throw new Error('STS5.1806 invalid_grant'); }),
+        executeActivity: vi.fn(async () => ({ success: false, message: 'HTTP 401 Unauthorized', raw: { statusCode: 401 } })),
+      },
+    };
+    const probeInferenceFn = vi.fn(async () => ({
+      supported: true,
+      ok: false,
+      status: 401,
+      errKind: 'token_expired',
+      message: 'HTTP 401 Unauthorized',
+    }));
+
+    const qm = new AccountQuarantineManager({
+      db, registry, accountRepo, proxyRepo, modelRepo, cooldownRepo, notifier, probeInferenceFn,
+    });
 
     const riskAcc = accountRepo.create('doubao', {
       name: 'Doubao-Risk',
@@ -60,20 +81,28 @@ describe('Account Risk-Control & 401 Circuit-Breaker Quarantine + Weekly Unban P
     expect(savedRisk.lastError).toContain('风控隔断');
     expect(qm.getEntry(riskAcc.id)?.nextProbeAt).toBe(1_700_000_000_000 + DEFAULT_PROBE_INTERVAL_DAYS * 86400_000);
 
-    // 401 requires 3 consecutive strikes; live success resets strikes
+    // 401 requires 3 spaced consecutive strikes (bursts within 15s dedupe to 1) AND live confirmation before disabling!
     const authAcc = accountRepo.create('workbuddy-intl', {
       name: 'WBIntl-401',
       credentials: { accessToken: 'tok-1', refreshToken: 'ref-1' },
     });
     expect(qm.recordLiveGatewayFailure('workbuddy-intl', authAcc, { statusCode: 401, errKind: 'token_expired', message: '401', now: 1_700_000_001_000 }).quarantined).toBe(false);
-    expect(qm.recordLiveGatewayFailure('workbuddy-intl', authAcc, { statusCode: 401, errKind: 'token_expired', message: '401', now: 1_700_000_002_000 }).quarantined).toBe(false);
+    // Burst within 15s must NOT increment strike count
+    expect(qm.recordLiveGatewayFailure('workbuddy-intl', authAcc, { statusCode: 401, errKind: 'token_expired', message: '401', now: 1_700_000_002_000 }).dedupedBurst).toBe(true);
+    expect(qm.recordLiveGatewayFailure('workbuddy-intl', authAcc, { statusCode: 401, errKind: 'token_expired', message: '401', now: 1_700_000_020_000 }).count).toBe(2);
     qm.recordLiveGatewaySuccess(authAcc.id);
-    expect(qm.recordLiveGatewayFailure('workbuddy-intl', authAcc, { statusCode: 401, errKind: 'token_expired', message: '401', now: 1_700_000_003_000 }).count).toBe(1);
-    expect(qm.recordLiveGatewayFailure('workbuddy-intl', authAcc, { statusCode: 401, errKind: 'token_expired', message: '401', now: 1_700_000_004_000 }).count).toBe(2);
-    const s3 = qm.recordLiveGatewayFailure('workbuddy-intl', authAcc, { statusCode: 401, errKind: 'token_expired', message: '401 Unauthorized', now: 1_700_000_005_000 });
-    expect(s3.quarantined).toBe(true);
-    expect(s3.category).toBe('auth_401');
+    expect(qm.recordLiveGatewayFailure('workbuddy-intl', authAcc, { statusCode: 401, errKind: 'token_expired', message: '401', now: 1_700_000_040_000 }).count).toBe(1);
+    expect(qm.recordLiveGatewayFailure('workbuddy-intl', authAcc, { statusCode: 401, errKind: 'token_expired', message: '401', now: 1_700_000_060_000 }).count).toBe(2);
+    const s3 = qm.recordLiveGatewayFailure('workbuddy-intl', authAcc, { statusCode: 401, errKind: 'token_expired', message: '401 Unauthorized', now: 1_700_000_080_000 });
+    expect(s3.quarantined).toBe(false);
+    expect(s3.pendingConfirmation).toBe(true);
+    // Still enabled until confirmation finishes
+    expect(accountRepo.getById('workbuddy-intl', authAcc.id)?.enabled).toBe(true);
+    await qm.waitForPendingConfirmations();
     expect(accountRepo.getById('workbuddy-intl', authAcc.id)?.enabled).toBe(false);
+    expect(qm.getEntry(authAcc.id)?.category).toBe('auth_401');
+    expect(qm.getEntry(authAcc.id)?.confirmed).toBe(true);
+    expect(qm.getEntry(authAcc.id)?.confirmationMethod).toBe('refresh+inference_401');
     expect(notifications.some((n) => n.event === 'account_quarantined' && n.level === 'info')).toBe(true);
 
     db.close();

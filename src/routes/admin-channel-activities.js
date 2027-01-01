@@ -307,6 +307,7 @@ export function registerAdminChannelActivityRoutes(app, deps, helpers) {
                 if (!res.data?.captchaRequired) {
                     deps.accountRepo.update(channelId, account.id, { lastError: cleanErr });
                     deps.quarantineManager?.recordActivityFailure?.(channelId, account, {
+                        statusCode: Number(res.data?.statusCode || res.status || 0),
                         message: cleanErr,
                         activityId,
                     });

@@ -7,6 +7,24 @@ All notable releases of **Channel Proxy Hub** follow [Semantic Versioning](https
 
 ---
 
+## [v1.39.4] — 2027-01-01
+
+### 401 隔断二次确认门禁与防无差别隔离修复
+
+- **收紧 401/风控判定规则 (`account-diagnosis.js`, `account-quarantine.js`, `channel-scheduler.js`)**：
+  - 禁止将通用 HTTP `403`（WAF、Cloudflare 质询、区域/模型权限拒绝等，即使渠道分类器返回 `token_expired`）或非 401 的 `400`/`404`/`5xx` 归为 `auth_401` 隔断候选；仅认实际 HTTP `401` 或显式上游吊销/无效令牌错误码（`STS5.1804/1806`、`APIG.0301/0602`、`10112`、`12153`、`200003`、`710012001`、`1001`、`1006`、`TOKEN_INVALID`、`invalid_grant`、`expiredrefreshtoken` 等）。
+  - 修复正则误判：`RISK_OR_BAN_PATTERN` 增加单词边界并收紧 `风控`（不再误伤 Qoder Free 的「缺少 UMID 设备风控组件」与请求 ID 中的 `111409`）；`AUTH_401_PATTERN` / `STRICT_AUTH_401_PATTERN` 移除裸 `\b401\b`（不再误伤请求 ID 或 Token 数）；`isActivityAuthFailure` 移除裸 `\b403\b` 与裸「已失效/已过期」（不再误标「活动已过期」「礼包已失效」）。
+- **强制实测二次确认门禁（「必须确定才可以」）(`account-quarantine.js`, `proxy-gateway.js`, `global-smart-router.js`, `channel-scheduler.js`, `admin-channel-activities.js`)**：
+  - 所有 `auth_401` 候选路径（实时网关 `live_gateway`、`session_revoked`、核心活动 `activity_failure`、主动续期 `proactive_refresh`）均禁止直接停用账号；必须先经过单飞 `confirmAndQuarantine()` 门禁：重读数据库最新凭据（跳过过期租约快照与多 Key 仍有健康 Key 的 `custom-api` 账号）→ 并发突发去重（默认 `15s` 窗口内多次并发 401 仅计 1 次）→ 优先尝试 `refreshCredentials()` 续期恢复 → 只读配额/会话探活 → 最小实时推理探活。
+  - 续期成功、推理仍返回 200、或遇到网络超时/代理异常/5xx/429/403/404/无 JSON 明确报错的 openresty HTML 401（非续期吊销且未过期）时，一律判定为未确认，**保持账号启用**并设置 10 分钟确认退避；仅当明确确认 HTTP 401/吊销且无法自动续期恢复时才写入 `confirmed: true` 及 `confirmationMethod` / `confirmationDetail` 后隔断停用。
+  - 非核心营销/成长/推广活动（如 `growth_tasks`、`cat_travel`、`school_activity`、`promotion_probe`、`claim_rewards` 等）报错不再触发账号级 401 隔断，防止副接口波动误杀正常对话。
+  - `proxy-gateway.js` 仅在真实 HTTP `401` 或显式吊销码时设置 `authFailure: true` / `accountWide: true` 及写入「令牌失效」`lastError`；`probeAccount()` 在配额接口返回非明确鉴权错误时仍回退执行轻量推理探活，避免正常账号卡在隔断池。
+- **前端透明标注与测试**：
+  - `cph-pro-views.js` 与 `index-BFEKiyvp.js` 区分显示「已确认 401 隔断」与「待复核 401 隔断」（历史停用纳管账号），并展示 `pendingVerification` 计数与确认方式 tooltip。
+  - 新增 `tests/core/account-quarantine-confirmation.test.ts` 与冒烟 `Test 124`，并更新 `account-quarantine.test.ts` / `account-diagnosis-and-fixes.test.ts` 覆盖全链路确认门禁。
+
+---
+
 ## [v1.39.3] — 2027-01-01
 
 ### Codex 0.180.0 全链路协议保真修复（`encrypted_content` / `x-codex-turn-state` / `additional_tools` / 上下文目录）
