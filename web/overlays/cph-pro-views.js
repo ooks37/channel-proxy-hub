@@ -1,10 +1,10 @@
-import { quotaLines, quotaWindow } from './cph-quota-windows.js?v=1.39.8';
-import { AddRoute } from './cph-add-route.js?v=1.39.8';
-import { healthPanel } from './cph-update-health.js?v=1.39.8';
-import { createVisibility } from './cph-visibility.js?v=1.39.8';
+import { quotaLines, quotaWindow } from './cph-quota-windows.js?v=1.39.9';
+import { AddRoute } from './cph-add-route.js?v=1.39.9';
+import { healthPanel } from './cph-update-health.js?v=1.39.9';
+import { createVisibility } from './cph-visibility.js?v=1.39.9';
 /* Auto-compiled via @vue/compiler-sfc 3.5.46 */
-import { create_CreditTokenRatioTab } from './cph-ratio-calc.js?v=1.39.8';
-export { create_GlobalRouterView } from './cph-router-pro.js?v=1.39.8';
+import { create_CreditTokenRatioTab } from './cph-ratio-calc.js?v=1.39.9';
+export { create_GlobalRouterView } from './cph-router-pro.js?v=1.39.9';
 // ── Shared UX helpers (single source for version / units / danger confirms / skeleton / pager) ──
 function checkinOutcome(res) {
   return `本次成功 ${res.totalSucceeded || 0} · 今日已完成 ${res.skippedAlreadyDone || 0} · 无活动或不适用 ${res.totalSkipped || 0} · 暂缓 ${res.totalDeferred || 0} · 失败 ${res.totalFailed || 0}`;

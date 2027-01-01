@@ -771,6 +771,7 @@ export function parseMuseAiAuthInput(raw = {}) {
                     if (pairs.length > 0 && !cookieHeader.includes('hatch_sess=')) {
                         cookieHeader = pairs.join('; ');
                     }
+                    continue;
                 } else if (parsed && typeof parsed === 'object') {
                     if (typeof parsed.cookieHeader === 'string' && parsed.cookieHeader.includes('hatch_sess=')) {
                         cookieHeader = parsed.cookieHeader.trim();
@@ -790,10 +791,24 @@ export function parseMuseAiAuthInput(raw = {}) {
                             if (!vmId) vmId = built.vmId;
                         }
                     }
+                    continue;
                 }
             } catch {
                 // fall through to plain cookie parsing
             }
+        }
+        // Extract Cookie header from "Copy as cURL" (-H 'cookie: ...' / -b '...') or multi-line HTTP request headers
+        const curlCookieMatch =
+            /(?:^|\s)(?:-H|--header)\s+['"]cookie:\s*([^'"]+)['"]/i.exec(stripped)
+            || /(?:^|\s)(?:-b|--cookie)\s+['"]([^'"]+)['"]/i.exec(stripped);
+        if (curlCookieMatch && curlCookieMatch[1] && curlCookieMatch[1].includes('hatch_sess=')) {
+            cookieHeader = curlCookieMatch[1].trim();
+            continue;
+        }
+        const headerCookieLine = stripped.split(/\r?\n/).find((ln) => /^\s*cookie\s*:/i.test(ln) && ln.includes('hatch_sess='));
+        if (headerCookieLine) {
+            cookieHeader = headerCookieLine.replace(/^\s*cookie\s*:\s*/i, '').replace(/^["']|["']$/g, '').trim();
+            continue;
         }
         const cleanedLine = stripped.replace(/^cookie:\s*/i, '').replace(/^["']|["']$/g, '').replace(/[\r\n]+/g, '; ').trim();
         if (cleanedLine.includes('hatch_sess=')) {
@@ -803,8 +818,8 @@ export function parseMuseAiAuthInput(raw = {}) {
 
     if (cookieHeader) {
         const jar = parseCookieStringToMap(cookieHeader);
-        if (!hatchSess && jar.get('hatch_sess')) hatchSess = jar.get('hatch_sess');
-        if (!oneTap && jar.get('__Host-hatch_one_tap')) oneTap = jar.get('__Host-hatch_one_tap');
+        if (jar.get('hatch_sess')) hatchSess = jar.get('hatch_sess');
+        if (jar.get('__Host-hatch_one_tap')) oneTap = jar.get('__Host-hatch_one_tap');
         cookieHeader = serializeCookieMap(jar);
     } else if (hatchSess) {
         cookieHeader = `hatch_sess=${hatchSess}`;
@@ -815,10 +830,21 @@ export function parseMuseAiAuthInput(raw = {}) {
     }
 
     const hasCredential = Boolean(hatchSess || wsUrl);
+    const cleanedRaw = {};
+    if (typeof raw === 'object' && raw) {
+        const transientKeys = new Set([
+            'sessionJson', 'session_json', 'token', 'accessToken', 'cookie',
+            'wssUrl', 'wss_url', 'hatch_sess', 'vm_id', 'oneTap', '__Host-hatch_one_tap',
+        ]);
+        for (const [k, v] of Object.entries(raw)) {
+            if (transientKeys.has(k)) continue;
+            if (v !== undefined && v !== null && v !== '') cleanedRaw[k] = v;
+        }
+    }
     return {
         hasCredential,
         credentials: {
-            ...(typeof raw === 'object' && raw ? raw : {}),
+            ...cleanedRaw,
             ...(hatchSess ? { hatchSess } : {}),
             ...(cookieHeader ? { cookieHeader } : {}),
             ...(wsUrl ? { wsUrl } : {}),

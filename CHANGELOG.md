@@ -7,6 +7,21 @@ All notable releases of **Channel Proxy Hub** follow [Semantic Versioning](https
 
 ---
 
+## [v1.39.9] — 2027-01-01
+
+### 修复 Muse.ai 云端浏览器登录崩溃与 Cookie/cURL 入库校验
+
+- **修复 `Muse.ai` 云端同代理浏览器登录崩溃与资源泄漏 (`src/core/auth/remote-login-manager.js`)**：
+  - 修复 `startMuseAiBrowserLogin` 调用不存在的 `this.timers.set(loginId, timer)` 导致每次发起云端浏览器登录立即返回 HTTP 400 并泄漏孤儿 Chromium 进程与定时器的致命 Bug；改为与其他云端浏览器登录一致的 `mode: 'poll'` + `startMuseAiBrowserPolling`（定时器挂载于 `session._internal.timer` 并由 `stopTimer` / `cancel` 统一回收），并在启动前检测服务器 Chromium 可用性。
+  - 新增 One-Tap 写入宽限窗口（检测到 `hatch_sess` 但尚未捕获 `__Host-hatch_one_tap` 时等待 ~2.5s 令登录跳转落盘）、严格域名匹配（`muse.ai` / `*.muse.ai`）、以及通过同出口代理调用 `GET /api/session?vm_state=live` 实时校验会话与 `Set-Cookie` 轮换（自动提取 `vmId`、写入 `refreshedAt`、拦截未生效的 401/403 Cookie，并在浏览器意外关闭时更新引导提示）。
+- **增强 `Muse.ai` 手动粘贴 Cookie / cURL 解析与编辑一致性 (`src/core/protocol/muse-ai-hatch.js`, `remote-login-manager.js`)**：
+  - `parseMuseAiAuthInput` 新增支持 DevTools「Copy as cURL」（`-H 'cookie: ...'` / `-b '...'`）与多行 HTTP 请求头提取，清理瞬态输入字段避免污染持久化凭据，并确保编辑 `cookieHeader` 时以最新 `hatch_sess` / `__Host-hatch_one_tap` 覆盖旧字段。
+  - `handleDirectTokenMode` 在粘贴 Cookie 入库时通过所选代理做 `/api/session?vm_state=live` 校验，及时拒绝已失效 Cookie（HTTP 401/403）并在有效时自动补全 `vmId` 与轮换 Cookie。
+- **回归测试 (`tests/regression/muse-ai-login.test.ts`)**：
+  - 新增 6 项针对 `Muse.ai` 云端浏览器启动/取消清理、One-Tap 宽限与 `/api/session` 校验、401 阻断、cURL/多行头解析与直接令牌模式校验的自动化回归测试。
+
+---
+
 ## [v1.39.6] — 2027-01-01
 
 ### 上游出站 HTTP/2 多路复用长连接池与 PING 保活（大幅削减建连开销）

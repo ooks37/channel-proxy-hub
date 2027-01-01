@@ -17,7 +17,7 @@ import { QuickLoginFlow, buildAwsQuickTokenCredentials } from '../../channels/aw
 import { PHANTHY_BASE_URL, PHANTHY_HEADLESS_REDIRECT_URI, getPhanthyWebLoginUa, buildNextActionMultipartBody, buildPhanthyAuthorizeUrl, discoverPhanthyLoginConfig, ensurePhanthyDesktopIdentity, exchangePhanthyAuthCode, fetchPhanthyActivitySummary, fetchPhanthyProfile, formatCookieHeader, generatePhanthyPkcePair, maskPhanthyPhone, mergeSetCookieHeader, normalizePhanthyPhone, parseNextActionFlightPayload, parsePhanthyCallbackInput, parsePhanthyWorkSessionInput, registerPhanthyDesktopInstallation, resolvePhanthyBaseUrl } from '../../channels/phanthy-work/index.js';
 import { initMuseDeviceLogin, mintMuseApiKey, parseMuseAuthInput, pollMuseDeviceLogin } from '../../channels/muse/index.js';
 import { parseMuseAiAuthInput } from '../../channels/muse-ai/index.js';
-import { MUSE_AI_ORIGIN } from '../../core/protocol/muse-ai-hatch.js';
+import { MUSE_AI_ORIGIN, renewMuseAiSessionHttp } from '../../core/protocol/muse-ai-hatch.js';
 import { RemoteBrowserManager, } from './remote-browser-session.js';
 const LOOPBACK_MIN_CALLBACK_PORT = 10000;
 function sanitizeForeignBaseUrl(rawUrl, channelId) {
@@ -929,9 +929,35 @@ export class RemoteLoginManager {
                 baseUrl: input.baseUrl || '',
             });
             if (!parsed.hasCredential) {
-                throw new Error('Muse.ai 必须提供包含 hatch_sess= 的 Cookie / Cookie JSON 或 wss:// 链接');
+                throw new Error('Muse.ai 必须提供包含 hatch_sess= 的 Cookie / Cookie JSON / cURL 或 wss:// 链接');
             }
-            credentials = parsed.credentials;
+            credentials = { ...parsed.credentials };
+            if ((credentials.cookieHeader || credentials.hatchSess) && typeof this.transport?.requestWithExplicitProxy === 'function') {
+                const isTestDefaultOrigin = (process.env.NODE_ENV === 'test' || process.env.VITEST) && (!credentials.baseUrl || credentials.baseUrl === MUSE_AI_ORIGIN);
+                if (!isTestDefaultOrigin) {
+                    try {
+                        const proxyTransport = {
+                            requestJson: (_acc, opts) => this.transport.requestWithExplicitProxy(input.proxyMode, proxy, opts),
+                        };
+                        const info = await renewMuseAiSessionHttp(proxyTransport, null, credentials, { wakeVm: false });
+                        credentials = {
+                            ...credentials,
+                            ...(info.cookieHeader ? { cookieHeader: info.cookieHeader } : {}),
+                            ...(info.hatchSess ? { hatchSess: info.hatchSess } : {}),
+                            ...(info.vmId ? { vmId: info.vmId } : {}),
+                            ...(info.cookieHeader?.includes('__Host-hatch_one_tap=') ? { hasOneTap: true } : {}),
+                            refreshedAt: Date.now(),
+                        };
+                    } catch (probeErr) {
+                        if (probeErr?.name === 'EgressProxyUnreachableError' || probeErr?.name === 'EgressProxyMissingError') {
+                            throw probeErr;
+                        }
+                        if (probeErr?.status === 401 || probeErr?.status === 403 || probeErr?.code === 'MUSE_AUTH_EXPIRED') {
+                            throw new Error(probeErr?.message || 'Muse.ai Cookie 已失效或未登录 (HTTP 401)，请重新登录 muse.ai 并复制有效 Cookie');
+                        }
+                    }
+                }
+            }
             if (!input.accountName?.trim() && derivedName === defaultName) {
                 const suffix = String(credentials.vmId || credentials.hatchSess || 'web').slice(-6);
                 derivedName = `Muse.ai-${suffix}`;
@@ -3590,12 +3616,15 @@ export class RemoteLoginManager {
         session._internal.timer = timer;
     }
     async startMuseAiBrowserLogin(input, loginId, defaultName, now, expiresAt, exitLabel, proxy) {
-        // https://muse.ai/login returns HTTP 401 JSON; the live Meta OIDC login UI starts at https://muse.ai/
+        if (!this.browserManager.isAvailable()) {
+            throw new Error('当前服务器未检测到可用的 Chromium 环境，请切换为「粘贴 muse.ai Cookie / wss:// 链接入库」');
+        }
+        // https://muse.ai/login returns HTTP 401 JSON; the live Meta OIDC / email / SMS login UI starts at https://muse.ai/
         const loginUrl = `${MUSE_AI_ORIGIN}/`;
         const session = {
             loginId,
             channelId: 'muse-ai',
-            mode: 'browser',
+            mode: 'poll',
             proxyMode: input.proxyMode,
             proxyId: input.proxyId,
             accountName: defaultName,
@@ -3605,16 +3634,30 @@ export class RemoteLoginManager {
             hint: `正在通过 ${exitLabel} 打开 Muse.ai (${loginUrl})…`,
             createdAt: now,
             expiresAt,
-            _internal: { polling: false, finalizing: false },
+            _internal: {
+                polling: false,
+                finalizing: false,
+                firstSessAt: 0,
+                verifyFailures: 0,
+                transientFailures: 0,
+                baseUrl: String(input.baseUrl || '').trim() || MUSE_AI_ORIGIN,
+            },
         };
         this.sessions.set(loginId, session);
         try {
-            await this.openCloudBrowser('muse-ai', loginId);
-            session.hint = `云端隔离浏览器已打开 Muse.ai：请完成 Meta 登录，进入对话页后将自动捕获 hatch_sess 与 One-Tap 续签凭据入库…`;
+            await this.openCloudBrowser('muse-ai', loginId, { allowGoogleOAuth: Boolean(input.allowGoogleOAuth) });
+            session.hint = `云端隔离浏览器已通过 ${exitLabel} 打开 Muse.ai：请完成手机号/邮箱或 Meta 登录，进入对话页后将自动校验会话并捕获 hatch_sess 与 One-Tap 续签凭据入库…`;
         } catch (err) {
             this.sessions.delete(loginId);
+            void this.browserManager.close(loginId, '启动失败清理');
             throw err;
         }
+        this.startMuseAiBrowserPolling(session, proxy);
+        return this.publicSession(session);
+    }
+    startMuseAiBrowserPolling(session, proxy) {
+        const pollIntervalMs = (process.env.NODE_ENV === 'test' || process.env.VITEST) ? 50 : 2000;
+        const oneTapGraceMs = (process.env.NODE_ENV === 'test' || process.env.VITEST) ? 60 : 2500;
         const timer = setInterval(async () => {
             if (session.status !== 'pending') { this.stopTimer(session); return; }
             if (Date.now() > session.expiresAt) {
@@ -3630,28 +3673,98 @@ export class RemoteLoginManager {
             internal.polling = true;
             try {
                 const browser = this.browserManager.get(session.loginId);
-                if (!browser || browser.isClosed) return;
+                if (!browser || browser.isClosed) {
+                    session.hint = '云端浏览器窗口已关闭，如需继续请点击上方「改用云端同代理浏览器打开」重新打开，或取消后重新发起。';
+                    return;
+                }
                 const rawCookies = await browser.getCookies();
                 const museCookies = (Array.isArray(rawCookies) ? rawCookies : []).filter((c) => {
-                    const dom = String(c?.domain || '').toLowerCase();
-                    return dom.includes('muse.ai') && String(c?.value || '').trim();
+                    const normDom = String(c?.domain || '').trim().toLowerCase().replace(/^\./, '');
+                    return (normDom === 'muse.ai' || normDom.endsWith('.muse.ai')) && String(c?.value || '').trim() !== '';
                 });
                 const sessCookie = museCookies.find((c) => c.name === 'hatch_sess');
                 if (!sessCookie?.value) return;
+
+                const hasOneTap = museCookies.some((c) => c.name === '__Host-hatch_one_tap' && String(c.value || '').trim() !== '');
+                if (!hasOneTap) {
+                    if (!internal.firstSessAt) {
+                        internal.firstSessAt = Date.now();
+                        session.hint = '已检测到 hatch_sess 登录态，等待页面写入 One-Tap 续签 Cookie 并校验会话…';
+                        return;
+                    }
+                    if (Date.now() - internal.firstSessAt < oneTapGraceMs) {
+                        return;
+                    }
+                }
+
+                const parsed = parseMuseAiAuthInput(JSON.stringify(museCookies));
+                if (!parsed.hasCredential) return;
+                let finalCreds = {
+                    ...parsed.credentials,
+                    ...(internal.baseUrl && internal.baseUrl !== MUSE_AI_ORIGIN ? { baseUrl: internal.baseUrl } : {}),
+                };
+                let sessionStatus = '';
+                let vmState = '';
+                if (typeof this.transport?.requestWithExplicitProxy === 'function') {
+                    try {
+                        const proxyTransport = {
+                            requestJson: (_acc, opts) => this.transport.requestWithExplicitProxy(session.proxyMode, proxy, opts),
+                        };
+                        const info = await renewMuseAiSessionHttp(proxyTransport, null, finalCreds, { wakeVm: false });
+                        sessionStatus = String(info.session?.status || '').trim();
+                        vmState = String(info.vmState || '').trim();
+                        finalCreds = {
+                            ...finalCreds,
+                            ...(info.cookieHeader ? { cookieHeader: info.cookieHeader } : {}),
+                            ...(info.hatchSess ? { hatchSess: info.hatchSess } : {}),
+                            ...(info.vmId ? { vmId: info.vmId } : {}),
+                            ...(info.cookieHeader?.includes('__Host-hatch_one_tap=') ? { hasOneTap: true } : {}),
+                            refreshedAt: Date.now(),
+                        };
+                    } catch (verifyErr) {
+                        if (verifyErr?.name === 'EgressProxyUnreachableError' || verifyErr?.name === 'EgressProxyMissingError') {
+                            session.hint = `已捕获 hatch_sess，但代理不可达：${verifyErr.message}`;
+                            return;
+                        }
+                        if (verifyErr?.status === 401 || verifyErr?.status === 403 || verifyErr?.code === 'MUSE_AUTH_EXPIRED') {
+                            internal.verifyFailures = (internal.verifyFailures || 0) + 1;
+                            if (internal.verifyFailures <= 5) {
+                                session.hint = '已检测到 hatch_sess，等待登录跳转完成并校验会话…';
+                                return;
+                            }
+                            internal.verifyFailures = 0;
+                            internal.firstSessAt = 0;
+                            session.hint = '检测到的 Cookie 尚未通过 /api/session 校验，请确认已在页面内完成登录…';
+                            return;
+                        }
+                        internal.transientFailures = (internal.transientFailures || 0) + 1;
+                        if (internal.transientFailures <= 2) {
+                            session.hint = '已检测到 hatch_sess，正在重试校验 Muse.ai 会话状态…';
+                            return;
+                        }
+                    }
+                }
+
                 internal.finalizing = true;
                 this.stopTimer(session);
-                const parsed = parseMuseAiAuthInput(JSON.stringify(museCookies));
-                if (!parsed.hasCredential) throw new Error('捕获的 Muse.ai Cookie 缺少 hatch_sess');
+                const idSuffix = String(finalCreds.vmId || finalCreds.hatchSess || 'web').slice(-6);
                 const derivedName = session.accountName.startsWith('muse-ai-')
-                    ? `Muse.ai-${String(parsed.credentials.hatchSess || '').slice(-6)}`
+                    ? `Muse.ai-${idSuffix}`
                     : session.accountName;
                 const account = this.upsertAccountByIdentity('muse-ai', {
                     name: derivedName,
                     proxyMode: session.proxyMode,
                     proxyId: session.proxyId,
                     maxConcurrency: 2,
-                    credentials: parsed.credentials,
+                    credentials: finalCreds,
                 });
+                const okParts = [
+                    finalCreds.hasOneTap ? '已含 One-Tap 免密续签' : '已捕获 hatch_sess',
+                    sessionStatus === 'assigned'
+                        ? `工作区已分配${vmState ? ` (${vmState})` : ''}`
+                        : (sessionStatus ? `状态=${sessionStatus}` : ''),
+                ].filter(Boolean);
+                session.hint = `Muse.ai 云端浏览器登录成功：${okParts.join(' · ')}`;
                 session.status = 'completed';
                 session.accountId = account.id;
                 session._internal = undefined;
@@ -3659,6 +3772,7 @@ export class RemoteLoginManager {
                 this.onAccountCreated?.('muse-ai', account.id);
             } catch (err) {
                 if (internal.finalizing) {
+                    this.stopTimer(session);
                     session.status = 'failed';
                     session.error = err?.message || 'Muse.ai Cookie 解析失败';
                     session._internal = undefined;
@@ -3667,9 +3781,8 @@ export class RemoteLoginManager {
             } finally {
                 if (session._internal) session._internal.polling = false;
             }
-        }, 2000);
-        this.timers.set(loginId, timer);
-        return this.publicSession(session);
+        }, pollIntervalMs);
+        session._internal.timer = timer;
     }
     async startModelScopeBrowserLogin(input, loginId, defaultName, now, expiresAt, exitLabel, proxy) {
         if (!this.browserManager.isAvailable()) {
