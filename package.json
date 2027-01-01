@@ -1,6 +1,6 @@
 {
   "name": "channel-proxy-hub",
-  "version": "1.39.6",
+  "version": "1.39.7",
   "description": "17 独立反代分舱 AI 聚合与智能路由网关（Node.js ESM + Vue 3）：单号 socks5h 强绑、1:1 原生客户端伪装、主动滚动续期、纯 HTTP/扫码/云端浏览器登录、三协议互转、生图生视频、全局权重智能路由与 GitHub 在线热更新",
   "type": "module",
   "scripts": {

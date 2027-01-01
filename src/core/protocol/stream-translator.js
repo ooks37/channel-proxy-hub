@@ -874,6 +874,7 @@ export async function* parseOpenAiResponsesSseStream(chunks) {
     const textStreamedItems = new Set();
     const reasoningStreamedItems = new Set();
     const reasoningEncryptedIds = new Set();
+    let latestReasoningItemId = '';
     const toolArgsStreamedItems = new Set();
     const compactionEmittedIds = new Set();
     const builtinDoneIds = new Set();
@@ -997,9 +998,14 @@ export async function* parseOpenAiResponsesSseStream(chunks) {
             return;
         }
         if ((evType === 'response.reasoning_summary_text.delta' || evType === 'response.reasoning_text.delta') && typeof obj?.delta === 'string') {
-            if (obj?.item_id)
-                reasoningStreamedItems.add(String(obj.item_id));
-            yield { type: 'reasoning', text: obj.delta };
+            const rId = String(obj?.item_id || latestReasoningItemId || '');
+            if (rId)
+                reasoningStreamedItems.add(rId);
+            yield { type: 'reasoning', text: obj.delta, ...(rId ? { id: rId } : {}) };
+            return;
+        }
+        if (evType === 'response.output_item.added' && obj?.item?.type === 'reasoning') {
+            latestReasoningItemId = obj.item.id ? String(obj.item.id) : '';
             return;
         }
         if (evType === 'response.output_item.added' && obj?.item?.type === 'message' && typeof obj.item.phase === 'string' && obj.item.phase) {
@@ -1083,10 +1089,13 @@ export async function* parseOpenAiResponsesSseStream(chunks) {
                     if (txt) {
                         if (itemId)
                             reasoningStreamedItems.add(itemId);
-                        yield { type: 'reasoning', text: txt };
+                        yield { type: 'reasoning', text: txt, ...(itemId ? { id: itemId } : {}) };
                     }
                 }
                 yield* emitReasoningEncryptedOnce(item);
+                if (latestReasoningItemId && (!itemId || latestReasoningItemId === itemId)) {
+                    latestReasoningItemId = '';
+                }
             }
             else if (item.type === 'function_call' || item.type === 'custom_tool_call') {
                 const isCustom = item.type === 'custom_tool_call';
@@ -1150,6 +1159,16 @@ export async function* parseOpenAiResponsesSseStream(chunks) {
                         yield* emitBuiltinDoneOnce(item);
                     }
                     else if (item?.type === 'reasoning') {
+                        const rId = String(item.id || '');
+                        if (!rId || !reasoningStreamedItems.has(rId)) {
+                            const parts = Array.isArray(item.summary) && item.summary.length > 0 ? item.summary : Array.isArray(item.content) ? item.content : [];
+                            const txt = parts.map((p) => String(p?.text || '')).filter(Boolean).join('\n\n');
+                            if (txt) {
+                                if (rId)
+                                    reasoningStreamedItems.add(rId);
+                                yield { type: 'reasoning', text: txt, ...(rId ? { id: rId } : {}) };
+                            }
+                        }
                         yield* emitReasoningEncryptedOnce(item);
                     }
                     else if (item?.type === 'message' && Array.isArray(item.content)) {
@@ -1210,9 +1229,10 @@ export async function* parseOpenAiResponsesSseStream(chunks) {
             if (Array.isArray(obj?.output)) {
                 for (const item of obj.output) {
                     if (item?.type === 'reasoning') {
+                        const rId = item.id ? String(item.id) : '';
                         if (Array.isArray(item.summary)) {
                             for (const s of item.summary) {
-                                if (s?.text) yield { type: 'reasoning', text: String(s.text) };
+                                if (s?.text) yield { type: 'reasoning', text: String(s.text), ...(rId ? { id: rId } : {}) };
                             }
                         }
                         yield* emitReasoningEncryptedOnce(item);
@@ -2599,13 +2619,18 @@ export async function* formatCanonicalToResponsesSse(events, requestedModel, onU
             continue;
         }
         if (ev.type === 'reasoning_encrypted' && ev.encryptedContent) {
-            if (reasoningIdx >= 0 && !reasoningClosed) {
+            const evRsId = ev.id ? String(ev.id) : '';
+            if (reasoningIdx >= 0 && !reasoningClosed && (!evRsId || evRsId === rsItemId)) {
                 currentReasoningEncrypted = ev.encryptedContent;
+                for (const frame of closeReasoningIfOpen())
+                    yield frame;
             }
             else {
+                for (const frame of closeReasoningIfOpen())
+                    yield frame;
                 for (const frame of closeTextIfOpen())
                     yield frame;
-                const encRsId = ev.id || `rs_${crypto.randomBytes(10).toString('hex')}`;
+                const encRsId = evRsId || `rs_${crypto.randomBytes(10).toString('hex')}`;
                 const encIdx = nextOutputIndex++;
                 const rsDone = {
                     id: encRsId,
@@ -2635,8 +2660,13 @@ export async function* formatCanonicalToResponsesSse(events, requestedModel, onU
             estimatedOutputChars += ev.text.length;
             for (const frame of closeTextIfOpen())
                 yield frame;
+            const evRsId = ev.id ? String(ev.id) : '';
+            if (reasoningIdx >= 0 && !reasoningClosed && evRsId && evRsId !== rsItemId) {
+                for (const frame of closeReasoningIfOpen())
+                    yield frame;
+            }
             if (reasoningIdx < 0 || reasoningClosed) {
-                rsItemId = `rs_${crypto.randomBytes(10).toString('hex')}`;
+                rsItemId = evRsId || `rs_${crypto.randomBytes(10).toString('hex')}`;
                 reasoningIdx = nextOutputIndex++;
                 reasoningClosed = false;
                 fullReasoning = '';
@@ -3204,6 +3234,8 @@ export async function aggregateCanonicalStreamToJson(clientProtocol, events, req
     let reasoning = '';
     let reasoningEncrypted = '';
     let reasoningEncryptedId = '';
+    const reasoningBlocks = [];
+    const reasoningBlockById = new Map();
     let messagePhase = '';
     let thinkingSignature = '';
     const redactedThinkingBlocks = [];
@@ -3237,12 +3269,50 @@ export async function aggregateCanonicalStreamToJson(clientProtocol, events, req
         }
         if (ev.type === 'text')
             content += ev.text;
-        else if (ev.type === 'reasoning')
+        else if (ev.type === 'reasoning') {
             reasoning += ev.text;
+            const rId = ev.id ? String(ev.id) : '';
+            if (rId) {
+                let blk = reasoningBlockById.get(rId);
+                if (!blk) {
+                    blk = { id: rId, text: '', encryptedContent: '' };
+                    reasoningBlockById.set(rId, blk);
+                    reasoningBlocks.push(blk);
+                }
+                blk.text += ev.text;
+            }
+            else {
+                const last = reasoningBlocks[reasoningBlocks.length - 1];
+                if (last && !last.id && !last.encryptedContent) {
+                    last.text += ev.text;
+                }
+                else {
+                    reasoningBlocks.push({ id: '', text: ev.text, encryptedContent: '' });
+                }
+            }
+        }
         else if (ev.type === 'reasoning_encrypted' && ev.encryptedContent) {
             reasoningEncrypted = ev.encryptedContent;
-            if (ev.id)
-                reasoningEncryptedId = ev.id;
+            const rId = ev.id ? String(ev.id) : '';
+            if (rId) {
+                reasoningEncryptedId = rId;
+                let blk = reasoningBlockById.get(rId);
+                if (!blk) {
+                    blk = { id: rId, text: '', encryptedContent: '' };
+                    reasoningBlockById.set(rId, blk);
+                    reasoningBlocks.push(blk);
+                }
+                blk.encryptedContent = ev.encryptedContent;
+            }
+            else {
+                const last = reasoningBlocks[reasoningBlocks.length - 1];
+                if (last && !last.id && !last.encryptedContent) {
+                    last.encryptedContent = ev.encryptedContent;
+                }
+                else {
+                    reasoningBlocks.push({ id: '', text: '', encryptedContent: ev.encryptedContent });
+                }
+            }
         }
         else if (ev.type === 'message_phase' && ev.phase)
             messagePhase = ev.phase;
@@ -3506,7 +3576,20 @@ export async function aggregateCanonicalStreamToJson(clientProtocol, events, req
             };
         }
         const output = [];
-        if (reasoning || reasoningEncrypted) {
+        if (reasoningBlocks.length > 0) {
+            for (const blk of reasoningBlocks) {
+                if (!blk.text && !blk.encryptedContent)
+                    continue;
+                output.push({
+                    id: blk.id || `rs_${crypto.randomBytes(10).toString('hex')}`,
+                    type: 'reasoning',
+                    status: 'completed',
+                    summary: blk.text ? [{ type: 'summary_text', text: blk.text }] : [],
+                    ...(blk.encryptedContent ? { encrypted_content: blk.encryptedContent } : {}),
+                });
+            }
+        }
+        else if (reasoning || reasoningEncrypted) {
             output.push({
                 id: reasoningEncryptedId || `rs_${crypto.randomBytes(10).toString('hex')}`,
                 type: 'reasoning',

@@ -186,6 +186,16 @@ export function toCodexBackendBody(responsesBody, opts = {}) {
             content: [{ type: 'input_text', text: body.instructions.trim() }],
         });
     }
+    // Auto-heal existing Codex rollouts poisoned by pre-v1.39.7 synthetic 20-hex rs_ IDs
+    // paired with real encrypted_content (OpenAI binds ciphertext cryptographically to the
+    // authentic ~50-hex upstream item_id and returns 400 invalid_encrypted_content on mismatch).
+    for (const item of input) {
+        if (item && typeof item === 'object' && item.type === 'reasoning' &&
+            typeof item.id === 'string' && /^rs_[0-9a-f]{20}$/.test(item.id) &&
+            typeof item.encrypted_content === 'string') {
+            delete item.encrypted_content;
+        }
+    }
     delete body.instructions;
     body.input = input;
     body.store = false;

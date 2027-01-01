@@ -334,4 +334,134 @@ describe('Codex streaming fast-release, service_tier, max effort & accurate TPS'
         expect(pod.classifyUpstreamError(403, '<html><title>Just a moment...</title>cloudflare</html>')).toBe('transient');
         expect(pod.classifyUpstreamError(403, '{"error":{"code":"account_deactivated"}}')).toBe('fatal');
     });
+
+    it('preserves authentic upstream reasoning item_id across SSE & JSON when summary + encrypted_content coexist (prevents invalid_encrypted_content)', async () => {
+        const realId1 = 'rs_0a1b2c3d4e5f60718293a4b5c6d7e8f90123456789abcdef01';
+        const realId2 = 'rs_ff112233445566778899aabbccddeeff001122334455667788';
+
+        // Case 1: summary deltas + encrypted_content in SSE (with explicit item_id on delta AND fallback from output_item.added)
+        async function* twoReasoningItemsSse() {
+            yield 'event: response.created\ndata: {"type":"response.created","response":{"id":"resp_rs_id","status":"in_progress"}}\n\n';
+            yield `event: response.output_item.added\ndata: ${JSON.stringify({
+                type: 'response.output_item.added',
+                output_index: 0,
+                item: { id: realId1, type: 'reasoning', status: 'in_progress', summary: [] },
+            })}\n\n`;
+            yield `event: response.reasoning_summary_text.delta\ndata: ${JSON.stringify({
+                type: 'response.reasoning_summary_text.delta',
+                item_id: realId1,
+                delta: '**Inspecting test setup**',
+            })}\n\n`;
+            yield `event: response.output_item.done\ndata: ${JSON.stringify({
+                type: 'response.output_item.done',
+                output_index: 0,
+                item: {
+                    id: realId1,
+                    type: 'reasoning',
+                    status: 'completed',
+                    summary: [{ type: 'summary_text', text: '**Inspecting test setup**' }],
+                    encrypted_content: 'gAAAAAB_REAL_CIPHER_1',
+                },
+            })}\n\n`;
+            // Second reasoning item where delta omits item_id (must inherit from output_item.added)
+            yield `event: response.output_item.added\ndata: ${JSON.stringify({
+                type: 'response.output_item.added',
+                output_index: 1,
+                item: { id: realId2, type: 'reasoning', status: 'in_progress', summary: [] },
+            })}\n\n`;
+            yield `event: response.reasoning_summary_text.delta\ndata: ${JSON.stringify({
+                type: 'response.reasoning_summary_text.delta',
+                delta: '**Planning next call**',
+            })}\n\n`;
+            yield `event: response.output_item.done\ndata: ${JSON.stringify({
+                type: 'response.output_item.done',
+                output_index: 1,
+                item: {
+                    id: realId2,
+                    type: 'reasoning',
+                    status: 'completed',
+                    summary: [{ type: 'summary_text', text: '**Planning next call**' }],
+                    encrypted_content: 'gAAAAAB_REAL_CIPHER_2',
+                },
+            })}\n\n`;
+            yield `event: response.output_item.done\ndata: ${JSON.stringify({
+                type: 'response.output_item.done',
+                output_index: 2,
+                item: { id: 'msg_ok', type: 'message', role: 'assistant', status: 'completed', content: [{ type: 'output_text', text: 'OK' }] },
+            })}\n\n`;
+            yield 'event: response.completed\ndata: {"type":"response.completed","response":{"id":"resp_rs_id","status":"completed","usage":{"input_tokens":80,"output_tokens":25}}}\n\n';
+        }
+
+        const sseFrames: any[] = [];
+        for await (const raw of formatCanonicalStreamForClient('responses', parseUpstreamStreamToCanonical('openai-responses', twoReasoningItemsSse()), 'gpt-6.3-astra')) {
+            for (const line of raw.split('\n')) {
+                if (line.startsWith('data: ')) sseFrames.push(JSON.parse(line.slice(6)));
+            }
+        }
+        const rsAdded = sseFrames.filter((f) => f.type === 'response.output_item.added' && f.item?.type === 'reasoning');
+        const rsDeltas = sseFrames.filter((f) => f.type === 'response.reasoning_summary_text.delta');
+        const rsDoneList = sseFrames.filter((f) => f.type === 'response.output_item.done' && f.item?.type === 'reasoning');
+        expect(rsAdded.map((f) => f.item.id)).toEqual([realId1, realId2]);
+        expect(rsDeltas.map((f) => f.item_id)).toEqual([realId1, realId2]);
+        expect(rsDoneList).toHaveLength(2);
+        expect(rsDoneList[0].item).toMatchObject({
+            id: realId1,
+            summary: [{ type: 'summary_text', text: '**Inspecting test setup**' }],
+            encrypted_content: 'gAAAAAB_REAL_CIPHER_1',
+        });
+        expect(rsDoneList[1].item).toMatchObject({
+            id: realId2,
+            summary: [{ type: 'summary_text', text: '**Planning next call**' }],
+            encrypted_content: 'gAAAAAB_REAL_CIPHER_2',
+        });
+        const completed = sseFrames.find((f) => f.type === 'response.completed');
+        const completedRs = completed?.response?.output?.filter((o: any) => o.type === 'reasoning') || [];
+        expect(completedRs.map((o: any) => [o.id, o.encrypted_content])).toEqual([
+            [realId1, 'gAAAAAB_REAL_CIPHER_1'],
+            [realId2, 'gAAAAAB_REAL_CIPHER_2'],
+        ]);
+
+        // Case 2: Non-streaming JSON aggregation preserves BOTH reasoning items with exact IDs & ciphertexts
+        const agg = await aggregateCanonicalStreamToJson('responses', parseUpstreamStreamToCanonical('openai-responses', twoReasoningItemsSse()), 'gpt-6.3-astra');
+        const aggRs = agg.payload.output.filter((o: any) => o.type === 'reasoning');
+        expect(aggRs).toHaveLength(2);
+        expect(aggRs[0]).toMatchObject({ id: realId1, encrypted_content: 'gAAAAAB_REAL_CIPHER_1' });
+        expect(aggRs[1]).toMatchObject({ id: realId2, encrypted_content: 'gAAAAAB_REAL_CIPHER_2' });
+
+        // Case 3: Defensive isolation — if a reasoning delta had NO item_id, encrypted_content is NEVER attached to the synthetic ID
+        async function* mismatchedIdStream() {
+            yield { type: 'reasoning', text: 'anonymous summary' };
+            yield { type: 'reasoning_encrypted', id: realId1, encryptedContent: 'gAAAAAB_STRICT_BIND' };
+            yield { type: 'text', text: 'done' };
+            yield { type: 'finish', reason: 'stop' };
+        }
+        const defFrames: any[] = [];
+        for await (const raw of formatCanonicalStreamForClient('responses', mismatchedIdStream(), 'gpt-6.3-astra')) {
+            for (const line of raw.split('\n')) {
+                if (line.startsWith('data: ')) defFrames.push(JSON.parse(line.slice(6)));
+            }
+        }
+        const defRsDone = defFrames.filter((f) => f.type === 'response.output_item.done' && f.item?.type === 'reasoning');
+        expect(defRsDone).toHaveLength(2);
+        expect(defRsDone[0].item.encrypted_content).toBeUndefined();
+        expect(defRsDone[1].item.id).toBe(realId1);
+        expect(defRsDone[1].item.encrypted_content).toBe('gAAAAAB_STRICT_BIND');
+
+        // Case 4: toCodexBackendBody auto-heals poisoned legacy 20-hex synthetic rs_ IDs while preserving real OpenAI rs_ IDs
+        const healed = toCodexBackendBody(
+            {
+                model: 'gpt-6.3-astra',
+                input: [
+                    { type: 'reasoning', id: 'rs_65950532c6986693fbc9', summary: [{ type: 'summary_text', text: 'old' }], encrypted_content: 'gAAAAAB_POISONED' },
+                    { type: 'reasoning', id: realId1, summary: [{ type: 'summary_text', text: 'valid' }], encrypted_content: 'gAAAAAB_VALID' },
+                    { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'continue' }] },
+                ],
+            },
+            { model: 'gpt-6.3-astra' },
+        );
+        expect(healed.body.input[0].encrypted_content).toBeUndefined();
+        expect(healed.body.input[0].summary).toEqual([{ type: 'summary_text', text: 'old' }]);
+        expect(healed.body.input[1].id).toBe(realId1);
+        expect(healed.body.input[1].encrypted_content).toBe('gAAAAAB_VALID');
+    });
 });
