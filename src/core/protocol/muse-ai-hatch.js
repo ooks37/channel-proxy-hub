@@ -946,7 +946,19 @@ export async function renewMuseAiOneTap(transport, account, cookieHeader, baseUr
     };
 }
 
-export async function renewMuseAiSessionHttp(transport, account, creds, { wakeVm = true, signal } = {}) {
+const WAKEABLE_VM_STATES = new Set([
+    'STOPPED', 'SLEEPING', 'SUSPENDED', 'PAUSED', 'HIBERNATED', 'STOPPING', 'STARTING', 'OFF', 'COLD', 'PROVISIONING',
+]);
+
+export function formatMuseAiResolutionIssue(session) {
+    const issue = session?.vm_resolution_issue;
+    if (!issue || typeof issue !== 'object') return { kind: '', text: '' };
+    const kind = String(issue.kind || '').trim();
+    const text = [issue.title, issue.summary].map((s) => String(s || '').trim()).filter(Boolean).join(' — ');
+    return { kind, text };
+}
+
+export async function renewMuseAiSessionHttp(transport, account, creds, { wakeVm = true, forceWake = false, signal } = {}) {
     const baseUrl = String(creds?.baseUrl || MUSE_AI_ORIGIN).replace(/\/+$/, '');
     let cookieHeader = String(creds?.cookieHeader || (creds?.hatchSess ? `hatch_sess=${creds.hatchSess}` : '')).trim();
     if (!cookieHeader) {
@@ -989,7 +1001,9 @@ export async function renewMuseAiSessionHttp(transport, account, creds, { wakeVm
     let vmState = String(session.vm_state || '').toUpperCase();
     let wakeHttp = null;
 
-    if (wakeVm && vmId && vmState !== 'RUNNING' && vmState !== 'DISABLED') {
+    const shouldPollAfterWake = WAKEABLE_VM_STATES.has(vmState);
+    const shouldWake = Boolean(wakeVm && vmId && vmState !== 'RUNNING' && vmState !== 'DISABLED' && (shouldPollAfterWake || forceWake));
+    if (shouldWake) {
         try {
             const wakeRes = await transport.requestJson(account, {
                 method: 'POST',
@@ -1002,19 +1016,22 @@ export async function renewMuseAiSessionHttp(transport, account, creds, { wakeVm
             wakeHttp = wakeRes.status;
             cookieHeader = mergeMuseAiSetCookies(cookieHeader, wakeRes.headers?.['set-cookie']);
         } catch {}
-        const wakePollDelayMs = (process.env.NODE_ENV === 'test' || process.env.VITEST) ? 30 : 1500;
-        for (let i = 0; i < 4; i++) {
-            await new Promise((r) => setTimeout(r, wakePollDelayMs));
-            const poll = await fetchSession().catch(() => null);
-            if (poll && poll.status === 200 && poll.data) {
-                session = poll.data;
-                vmId = String(session.vm_id || session.vm_name || vmId).trim();
-                vmState = String(session.vm_state || '').toUpperCase();
-                if (vmState === 'RUNNING' && session.status === 'assigned') break;
+        if (shouldPollAfterWake) {
+            const wakePollDelayMs = (process.env.NODE_ENV === 'test' || process.env.VITEST) ? 30 : 1500;
+            for (let i = 0; i < 4; i++) {
+                await new Promise((r) => setTimeout(r, wakePollDelayMs));
+                const poll = await fetchSession().catch(() => null);
+                if (poll && poll.status === 200 && poll.data) {
+                    session = poll.data;
+                    vmId = String(session.vm_id || session.vm_name || vmId).trim();
+                    vmState = String(session.vm_state || '').toUpperCase();
+                    if (vmState === 'RUNNING' && session.status === 'assigned') break;
+                }
             }
         }
     }
 
+    const issue = formatMuseAiResolutionIssue(session);
     const jar = parseCookieStringToMap(cookieHeader);
     return {
         ok: session.status === 'assigned',
@@ -1025,12 +1042,14 @@ export async function renewMuseAiSessionHttp(transport, account, creds, { wakeVm
         endpointUrl: String(session.endpoint_url || (vmId ? `wss://${vmId}.metaaivm.com/` : '')).trim(),
         wakeHttp,
         oneTapRenewed,
+        issueKind: issue.kind,
+        issueText: issue.text,
         cookieHeader,
         hatchSess: jar.get('hatch_sess') || creds?.hatchSess || '',
     };
 }
 
-export async function bootstrapMuseAiWss(transport, account, creds, { forceRefresh = false, signal } = {}) {
+export async function bootstrapMuseAiWss(transport, account, creds, { forceRefresh = false, forceWake = false, signal } = {}) {
     const baseUrl = String(creds?.baseUrl || MUSE_AI_ORIGIN).replace(/\/+$/, '');
     const wsBase = String(creds?.wsEndpointOverride || MUSE_AI_WS_HOST).trim();
 
@@ -1047,12 +1066,17 @@ export async function bootstrapMuseAiWss(transport, account, creds, { forceRefre
         }
     }
 
-    const sessInfo = await renewMuseAiSessionHttp(transport, account, creds, { wakeVm: true, signal });
+    const sessInfo = await renewMuseAiSessionHttp(transport, account, creds, { wakeVm: true, forceWake, signal });
     const session = sessInfo.session || {};
     if (session.status !== 'assigned' || !sessInfo.vmId || !sessInfo.endpointUrl) {
-        throw Object.assign(new Error(`Muse.ai 云端工作区尚未就绪 (status=${session.status || 'unknown'}, vm_state=${sessInfo.vmState || 'none'})`), {
-            status: 503,
-        });
+        const isNoAccess = sessInfo.issueKind === 'explicit_unavailable' || session.status === 'unavailable';
+        const detail = sessInfo.issueText
+            ? `${sessInfo.issueText} (status=${session.status || 'unknown'})`
+            : `status=${session.status || 'unknown'}, vm_state=${sessInfo.vmState || 'none'}`;
+        throw Object.assign(
+            new Error(isNoAccess ? `Muse.ai 账号暂无访问权限：${detail}` : `Muse.ai 云端工作区尚未就绪 (${detail})`),
+            { status: isNoAccess ? 403 : 503 },
+        );
     }
     const vmType = String(session.vm_type || '').toLowerCase();
     if (vmType.includes('confidential')) {
@@ -1114,13 +1138,14 @@ function normalizeSandboxPath(rawPath) {
     if (typeof rawPath !== 'string' || !rawPath.trim()) return null;
     const p = rawPath.trim();
     if (p.startsWith('sandbox://')) {
-        const remote = p.slice('sandbox://'.length);
-        if (!remote || remote.startsWith('workspace/user/')) return null;
-        return { uri: p, remote };
+        const remote = p.slice('sandbox://'.length).replace(/^\/+/, '');
+        if (!remote || remote.startsWith('workspace/user/files/')) return null;
+        return { uri: `sandbox://${remote}`, remote };
     }
-    if (p.startsWith('workspace/')) {
-        if (p.startsWith('workspace/user/')) return null;
-        return { uri: `sandbox://${p}`, remote: p };
+    const noSlash = p.replace(/^\/+/, '');
+    if (noSlash.startsWith('workspace/')) {
+        if (noSlash.startsWith('workspace/user/files/')) return null;
+        return { uri: `sandbox://${noSlash}`, remote: noSlash };
     }
     return null;
 }
@@ -1188,7 +1213,7 @@ export class MuseAiHatchClient extends EventEmitter {
         this._globalBuf = '';
     }
 
-    async connect(timeoutMs = 35_000) {
+    async connect(timeoutMs = 35_000, { autoSubscribe = false } = {}) {
         const noise = new NoiseXXInitiator();
         await noise.initialize();
         const clientNonce = crypto.randomBytes(32);
@@ -1283,7 +1308,9 @@ export class MuseAiHatchClient extends EventEmitter {
             });
         });
 
-        await this.subscribe();
+        if (autoSubscribe) {
+            await this.subscribe();
+        }
     }
 
     _failAll(err) {
@@ -1381,12 +1408,14 @@ export class MuseAiHatchClient extends EventEmitter {
         }
     }
 
-    async subscribe() {
+    async subscribe(sessionId = '', { signal } = {}) {
+        const sid = String(sessionId || '').trim();
         return this.sendRequest('POST', '/chat/subscribe', {
+            ...(sid ? { session_id: sid } : {}),
             after_stream_seq: 0,
             after_chat_event_seq: 0,
             capabilities: ['chat_cancel', 'delta_stream'],
-        }, { resolveOnStatus: true, timeoutMs: 25_000 });
+        }, { resolveOnStatus: true, timeoutMs: 25_000, signal });
     }
 
     sendRequest(method, reqPath, bodyObj = null, { resolveOnStatus = false, serviceType = 0, timeoutMs = 60_000, signal } = {}) {
@@ -1637,21 +1666,31 @@ function detectQuotaOrRefusal(text) {
 }
 
 async function openMuseClientForAccount({ transport, account, creds, onCredentialsUpdated, signal }) {
-    const boot = await bootstrapMuseAiWss(transport, account, creds, { signal });
-    if (boot.updated && typeof onCredentialsUpdated === 'function') {
-        onCredentialsUpdated({
-            ...creds,
-            wsUrl: boot.wsUrl,
-            ...(boot.vmId ? { vmId: boot.vmId } : {}),
-            ...(boot.cookieHeader ? { cookieHeader: boot.cookieHeader } : {}),
-            ...(boot.hatchSess ? { hatchSess: boot.hatchSess } : {}),
-        });
+    const attemptConnect = async (forceRefresh = false, forceWake = false) => {
+        const boot = await bootstrapMuseAiWss(transport, account, creds, { forceRefresh, forceWake, signal });
+        if (boot.updated && typeof onCredentialsUpdated === 'function') {
+            onCredentialsUpdated({
+                ...creds,
+                wsUrl: boot.wsUrl,
+                ...(boot.vmId ? { vmId: boot.vmId } : {}),
+                ...(boot.cookieHeader ? { cookieHeader: boot.cookieHeader } : {}),
+                ...(boot.hatchSess ? { hatchSess: boot.hatchSess } : {}),
+            });
+        }
+        const wsHttpUrl = boot.wsUrl.replace(/^ws(s?):/i, 'http$1:');
+        const { agent, isBound } = transport.resolveAgentForAccount(account, wsHttpUrl);
+        const client = new MuseAiHatchClient({ wsUrl: boot.wsUrl, agent, isBoundProxy: isBound });
+        await client.connect(35_000, { autoSubscribe: false });
+        return { client, boot };
+    };
+    try {
+        return (await attemptConnect(false, false)).client;
+    } catch (err) {
+        // Self-heal stale cached wss:// or sleeping VM with 1 fresh bootstrap + wake
+        const canRetry = Boolean((creds?.cookieHeader || creds?.hatchSess) && err?.status !== 403 && !signal?.aborted);
+        if (!canRetry) throw err;
+        return (await attemptConnect(true, true)).client;
     }
-    const wsHttpUrl = boot.wsUrl.replace(/^ws(s?):/i, 'http$1:');
-    const { agent, isBound } = transport.resolveAgentForAccount(account, wsHttpUrl);
-    const client = new MuseAiHatchClient({ wsUrl: boot.wsUrl, agent, isBoundProxy: isBound });
-    await client.connect(35_000);
-    return client;
 }
 
 async function prepareItemsWithRefs(client, refs, promptText, signal) {
@@ -1682,6 +1721,7 @@ export async function* executeMuseAiChatCanonical({ transport, account, creds, b
     const { prompt, refs } = formatChatMessagesToMusePrompt(body);
     const client = await openMuseClientForAccount({ transport, account, creds, onCredentialsUpdated, signal });
     const sessionId = crypto.randomUUID();
+    let activeSessionId = sessionId;
     const queue = [];
     let wake = null;
     let finished = false;
@@ -1693,7 +1733,7 @@ export async function* executeMuseAiChatCanonical({ transport, account, creds, b
         const p = ev?.payload || {};
         const sid = p.session_id || p.chat_context?.chat_id || p.chat_id || ev?.session_id;
         const dev = p.chat_context?.device_id;
-        if (sid) return sid === sessionId;
+        if (sid) return sid === activeSessionId || sid === sessionId;
         if (dev) return dev === client.deviceId;
         return true;
     };
@@ -1765,9 +1805,21 @@ export async function* executeMuseAiChatCanonical({ transport, account, creds, b
             node_id: client.deviceId,
             session_id: sessionId,
             capabilities: ['chat_cancel', 'delta_stream'],
-        }, { resolveOnStatus: true, timeoutMs: 45_000, signal });
+        }, { resolveOnStatus: false, timeoutMs: 45_000, signal });
         if (sendRes.status && sendRes.status >= 400) {
             throw Object.assign(new Error(`Muse.ai /chat/stream 返回 HTTP ${sendRes.status}`), { status: sendRes.status });
+        }
+        try {
+            const parsedSend = JSON.parse(sendRes.body || '{}');
+            if (typeof parsedSend?.session_id === 'string' && parsedSend.session_id.trim()) {
+                activeSessionId = parsedSend.session_id.trim();
+            }
+        } catch {}
+        if (!finished) {
+            const subRes = await client.subscribe(activeSessionId, { signal });
+            if (subRes?.status && subRes.status >= 400) {
+                throw Object.assign(new Error(`Muse.ai /chat/subscribe 返回 HTTP ${subRes.status}`), { status: subRes.status });
+            }
         }
 
         while (true) {
@@ -1784,7 +1836,7 @@ export async function* executeMuseAiChatCanonical({ transport, account, creds, b
         client.off('event', onEvent);
         client.off('close', onClose);
         signal?.removeEventListener('abort', onAbort);
-        await client.deleteSession(sessionId).catch(() => {});
+        await client.deleteSession(activeSessionId).catch(() => {});
         client.close();
     }
 }
@@ -1794,6 +1846,7 @@ export async function* executeMuseAiChatCanonical({ transport, account, creds, b
 async function runMuseAiMediaTurn({ transport, account, creds, expect, prompt, refs, onCredentialsUpdated, onProgress, signal, timeoutMs }) {
     const client = await openMuseClientForAccount({ transport, account, creds, onCredentialsUpdated, signal });
     const sessionId = crypto.randomUUID();
+    let activeSessionId = sessionId;
     const candidates = [];
     const textParts = [];
     let settled = false;
@@ -1809,7 +1862,7 @@ async function runMuseAiMediaTurn({ transport, account, creds, expect, prompt, r
             client.off('event', onEvent);
             client.off('close', onClose);
             signal?.removeEventListener('abort', onAbort);
-            await client.deleteSession(sessionId).catch(() => {});
+            await client.deleteSession(activeSessionId).catch(() => {});
             client.close();
         };
 
@@ -1849,7 +1902,7 @@ async function runMuseAiMediaTurn({ transport, account, creds, expect, prompt, r
             const p = ev?.payload || {};
             const sid = p.session_id || p.chat_context?.chat_id || p.chat_id || ev?.session_id;
             const dev = p.chat_context?.device_id;
-            if (sid) return sid === sessionId;
+            if (sid) return sid === activeSessionId || sid === sessionId;
             if (dev) return dev === client.deviceId;
             return true;
         };
@@ -1928,9 +1981,21 @@ async function runMuseAiMediaTurn({ transport, account, creds, expect, prompt, r
                     node_id: client.deviceId,
                     session_id: sessionId,
                     capabilities: ['chat_cancel', 'delta_stream'],
-                }, { resolveOnStatus: true, timeoutMs: 45_000, signal });
+                }, { resolveOnStatus: false, timeoutMs: 45_000, signal });
                 if (sendRes.status && sendRes.status >= 400) {
                     throw Object.assign(new Error(`Muse.ai /chat/stream 返回 HTTP ${sendRes.status}`), { status: sendRes.status });
+                }
+                try {
+                    const parsedSend = JSON.parse(sendRes.body || '{}');
+                    if (typeof parsedSend?.session_id === 'string' && parsedSend.session_id.trim()) {
+                        activeSessionId = parsedSend.session_id.trim();
+                    }
+                } catch {}
+                if (!settled) {
+                    const subRes = await client.subscribe(activeSessionId, { signal });
+                    if (subRes?.status && subRes.status >= 400) {
+                        throw Object.assign(new Error(`Muse.ai /chat/subscribe 返回 HTTP ${subRes.status}`), { status: subRes.status });
+                    }
                 }
                 onProgress?.(25);
             } catch (err) {

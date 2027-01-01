@@ -674,12 +674,22 @@ describe('Image & Video Generation Complete Stack (v1.28.0)', () => {
       let sendCipher: any = null;
       let subStreamId = 1n;
       let chunkSeq = 100n;
+      const threadEvents = new Map<string, any[]>();
+      const subscribedSessions = new Set<string>();
       let q = Promise.resolve();
 
       const sendEncrypted = async (svcResp: Uint8Array) => {
         const frame = encodeNoiseTransportFrame(chunkSeq++, 0, 1, svcResp);
         const enc = await sendCipher.encryptWithAd(new Uint8Array(0), frame);
         socket.write(buildWsServerFrame(Buffer.from(enc)));
+      };
+
+      const flushThreadEvents = async (sid: string, targetStreamId: bigint) => {
+        const evs = threadEvents.get(sid) || [];
+        threadEvents.delete(sid);
+        for (const ev of evs) {
+          await sendEncrypted(encodeSvcResp(targetStreamId, 200, JSON.stringify(ev) + '\n', false, true));
+        }
       };
 
       const handleClientMessage = async (payload: Buffer) => {
@@ -736,38 +746,44 @@ describe('Image & Video Generation Complete Stack (v1.28.0)', () => {
         const body = bodyRaw ? JSON.parse(bodyRaw) : {};
 
         if (reqPath === '/chat/subscribe') {
+          const reqSid = String(body.session_id || '');
+          // Mirror real muse.ai protocol: thread subscribe requires a created session_id
+          if (!reqSid) {
+            await sendEncrypted(encodeSvcResp(streamId, 200, JSON.stringify({ event: 'res', payload: { stream_scope: 'default' } }) + '\n', false, false));
+            return;
+          }
           subStreamId = streamId;
-          await sendEncrypted(encodeSvcResp(streamId, 200, JSON.stringify({ status: 'ok' }) + '\n', false, false));
+          subscribedSessions.add(reqSid);
+          await sendEncrypted(encodeSvcResp(streamId, 200, JSON.stringify({ event: 'res', payload: { stream_scope: 'all', session_id: reqSid, is_thread: true } }) + '\n', false, false));
+          await flushThreadEvents(reqSid, streamId);
           return;
         }
         if (reqPath === '/chat/stream') {
           const sid = body.session_id || 's1';
           const textItem = (body.items || []).find((it: any) => it.type === 'text');
           const pText = String(textItem?.text || '');
-          await sendEncrypted(encodeSvcResp(streamId, 200, JSON.stringify({ session_id: sid, ok: true }), true, false));
+          await sendEncrypted(encodeSvcResp(streamId, 200, JSON.stringify({ session_id: sid, is_thread: true, ok: true }), true, false));
+          const evs: any[] = [];
           if (pText.includes('图片') || pText.toLowerCase().includes('image')) {
-            await sendEncrypted(encodeSvcResp(subStreamId, 200, JSON.stringify({
+            evs.push({
               event: 'delta.presentation',
               payload: { session_id: sid, kind: 'image', data: { images: [{ path: 'sandbox://workspace/out/muse_img.png', mime: 'image/png' }] } },
-            }) + '\n', false, true));
+            });
           } else if (pText.includes('视频') || pText.toLowerCase().includes('video')) {
-            await sendEncrypted(encodeSvcResp(subStreamId, 200, JSON.stringify({
+            evs.push({
               event: 'delta.presentation',
               payload: { session_id: sid, kind: 'video', data: { videos: [{ path: 'sandbox://workspace/out/muse_vid.mp4', mime: 'video/mp4' }] } },
-            }) + '\n', false, true));
+            });
           } else {
-            await sendEncrypted(encodeSvcResp(subStreamId, 200, JSON.stringify({
-              event: 'delta.text_append',
-              payload: { session_id: sid, text: 'Hello from ' },
-            }) + '\n', false, true));
-            await sendEncrypted(encodeSvcResp(subStreamId, 200, JSON.stringify({
-              event: 'delta.text_append',
-              payload: { session_id: sid, text: 'Muse.ai Noise!' },
-            }) + '\n', false, true));
-            await sendEncrypted(encodeSvcResp(subStreamId, 200, JSON.stringify({
-              event: 'delta.message_done',
-              payload: { session_id: sid, status: 'completed' },
-            }) + '\n', false, true));
+            evs.push(
+              { event: 'delta.text_append', payload: { session_id: sid, text: 'Hello from ' } },
+              { event: 'delta.text_append', payload: { session_id: sid, text: 'Muse.ai Noise!' } },
+              { event: 'delta.message_done', payload: { session_id: sid, status: 'completed' } },
+            );
+          }
+          threadEvents.set(sid, evs);
+          if (subscribedSessions.has(sid)) {
+            await flushThreadEvents(sid, subStreamId);
           }
           return;
         }

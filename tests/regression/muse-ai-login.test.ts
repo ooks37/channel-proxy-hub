@@ -1,7 +1,7 @@
 import { describe, it, expect, vi } from 'vitest';
 import { RemoteLoginManager } from '../../src/core/auth/remote-login-manager.js';
 import { RemoteBrowserSession, resolveAsciiKeyDescriptor } from '../../src/core/auth/remote-browser-session.js';
-import { parseMuseAiAuthInput } from '../../src/core/protocol/muse-ai-hatch.js';
+import { bootstrapMuseAiWss, parseMuseAiAuthInput, renewMuseAiSessionHttp } from '../../src/core/protocol/muse-ai-hatch.js';
 
 function createFakeRepos() {
   const accounts: any[] = [];
@@ -343,5 +343,56 @@ describe('Muse.ai login & credential parsing regressions (v1.39.9)', () => {
     expect(atDown?.params?.code).toBe('Digit2');
     expect(atDown?.params?.windowsVirtualKeyCode).toBe(50);
     expect(atDown?.params?.modifiers).toBe(8);
+  });
+
+  it('surfaces explicit vm_resolution_issue as HTTP 403 and skips redundant wake-poll when vm_state is UNKNOWN', async () => {
+    const noAccessTransport: any = {
+      requestJson: vi.fn(async () => ({
+        status: 200,
+        headers: {},
+        data: {
+          status: 'unavailable',
+          vm_resolution_issue: {
+            kind: 'explicit_unavailable',
+            title: "You don't have access yet",
+            summary: 'Access is currently limited.',
+          },
+        },
+      })),
+    };
+    await expect(
+      bootstrapMuseAiWss(noAccessTransport, { id: 'a1' }, { cookieHeader: 'hatch_sess=s1' }),
+    ).rejects.toMatchObject({
+      status: 403,
+      message: expect.stringContaining("You don't have access yet"),
+    });
+
+    const calls: string[] = [];
+    const unknownVmTransport: any = {
+      requestJson: vi.fn(async (_acc: any, opts: any) => {
+        calls.push(opts.url);
+        if (opts.url.includes('/api/session')) {
+          return {
+            status: 200,
+            headers: {},
+            data: {
+              status: 'assigned',
+              vm_id: 'vm-unk-1',
+              vm_state: 'UNKNOWN',
+              endpoint_url: 'wss://vm-unk-1.metaaivm.com/',
+            },
+          };
+        }
+        return {
+          status: 200,
+          headers: {},
+          data: { token: 'tok-ok', notary_token: 'endorsement.v1.abc' },
+        };
+      }),
+    };
+    const info = await renewMuseAiSessionHttp(unknownVmTransport, { id: 'a2' }, { cookieHeader: 'hatch_sess=s2' }, { wakeVm: true });
+    expect(info.ok).toBe(true);
+    expect(calls.filter((u) => u.includes('/api/hatch/vm/wake'))).toHaveLength(0);
+    expect(calls.filter((u) => u.includes('/api/session'))).toHaveLength(1);
   });
 });

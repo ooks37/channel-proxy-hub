@@ -3705,6 +3705,7 @@ export class RemoteLoginManager {
                 };
                 let sessionStatus = '';
                 let vmState = '';
+                let issueText = '';
                 if (typeof this.transport?.requestWithExplicitProxy === 'function') {
                     try {
                         const proxyTransport = {
@@ -3713,6 +3714,7 @@ export class RemoteLoginManager {
                         const info = await renewMuseAiSessionHttp(proxyTransport, null, finalCreds, { wakeVm: false });
                         sessionStatus = String(info.session?.status || '').trim();
                         vmState = String(info.vmState || '').trim();
+                        issueText = String(info.issueText || '').trim();
                         finalCreds = {
                             ...finalCreds,
                             ...(info.cookieHeader ? { cookieHeader: info.cookieHeader } : {}),
@@ -3762,7 +3764,7 @@ export class RemoteLoginManager {
                     finalCreds.hasOneTap ? '已含 One-Tap 免密续签' : '已捕获 hatch_sess',
                     sessionStatus === 'assigned'
                         ? `工作区已分配${vmState ? ` (${vmState})` : ''}`
-                        : (sessionStatus ? `状态=${sessionStatus}` : ''),
+                        : (issueText ? `无访问权限：${issueText}` : (sessionStatus ? `状态=${sessionStatus}` : '')),
                 ].filter(Boolean);
                 session.hint = `Muse.ai 云端浏览器登录成功：${okParts.join(' · ')}`;
                 session.status = 'completed';

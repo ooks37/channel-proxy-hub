@@ -247,7 +247,7 @@ export function createMuseAiChannel(transport) {
             if (activityId === 'keepalive' || activityId === 'check_session') {
                 const wakeVm = activityId === 'keepalive';
                 try {
-                    const info = await renewMuseAiSessionHttp(transport, account, creds, { wakeVm });
+                    const info = await renewMuseAiSessionHttp(transport, account, creds, { wakeVm, forceWake: wakeVm });
                     const updatedCredentials = {
                         ...creds,
                         ...(info.cookieHeader ? { cookieHeader: info.cookieHeader } : {}),
@@ -256,7 +256,7 @@ export function createMuseAiChannel(transport) {
                         ...(info.ok ? { refreshedAt: Date.now() } : {}),
                     };
                     const parts = [
-                        info.ok ? '工作区已分配' : `状态=${info.session?.status || 'unknown'}`,
+                        info.ok ? '工作区已分配' : (info.issueText ? `无访问权限：${info.issueText}` : `状态=${info.session?.status || 'unknown'}`),
                         info.vmState ? `VM=${info.vmState}` : '',
                         info.oneTapRenewed ? 'One-Tap 已免密续签' : '',
                         info.wakeHttp ? `唤醒 HTTP ${info.wakeHttp}` : '',

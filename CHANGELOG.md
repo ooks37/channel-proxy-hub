@@ -7,6 +7,20 @@ All notable releases of **Channel Proxy Hub** follow [Semantic Versioning](https
 
 ---
 
+## [v1.39.11] — 2027-01-01
+
+### 修复 Muse.ai 线程级 Noise 订阅导致对话/生图/生视频全部超时挂起
+
+- **修复 `Muse.ai` Noise 隧道事件订阅协议 (`src/core/protocol/muse-ai-hatch.js`)**：
+  - 修复此前连接阶段未带 `session_id` 调用 `POST /chat/subscribe` 仅订阅默认主会话、导致新建线程 `POST /chat/stream` 后永远收不到该线程的 `delta.text_append` / `delta.presentation` / `delta.message_done` 事件并全部 40s+ 超时中止的根因。
+  - 改为连接 Noise WS 后先 `POST /chat/stream` 创建线程并解析响应 `session_id`，随即对同一 `session_id` 发起 `POST /chat/subscribe`（`after_stream_seq: 0, after_chat_event_seq: 0`）全量接收该线程的实时流式文本与图片/视频产物，彻底消除冷历史回放并同步修复 `muse-ai-chat`、`muse-ai-image` 与 `muse-ai-video`。
+  - 增加缓存 `wss://` 失效或休眠 VM 时自动强制刷新 + 唤醒的 1 次自愈重试；优化 `normalizeSandboxPath` 支持前导 `/` 路径并仅排除 `workspace/user/files/` 上传参考图目录。
+- **加速 `vm_state: UNKNOWN` 建连并透传官方 `vm_resolution_issue` (`muse-ai-hatch.js`, `muse-ai/index.js`, `remote-login-manager.js`)**：
+  - 当 `/api/session?vm_state=live` 返回 `vm_state: "UNKNOWN"`（VM 实际已在运行）时，建连不再空等 4 轮 10 秒唤醒轮询，直接换取 `/api/hatch/token`（冷启动提速 ~10 秒）；仅对明确休眠/停止态执行唤醒轮询。
+  - 透传官方 `vm_resolution_issue`（如 `You don't have access yet`）到对话报错（HTTP `403`）、保活日志与登录提示。
+
+---
+
 ## [v1.39.10] — 2027-01-01
 
 ### 修复云端隔离浏览器无法输入 `.` 等 ASCII 标点符号
