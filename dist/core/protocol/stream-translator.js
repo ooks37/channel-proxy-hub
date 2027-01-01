@@ -873,10 +873,26 @@ export async function* parseOpenAiResponsesSseStream(chunks) {
     const itemIdToToolIdx = new Map();
     const textStreamedItems = new Set();
     const reasoningStreamedItems = new Set();
+    const reasoningEncryptedIds = new Set();
     const toolArgsStreamedItems = new Set();
     const compactionEmittedIds = new Set();
     const builtinDoneIds = new Set();
     const emittedAnnotationKeys = new Set();
+    const emitReasoningEncryptedOnce = function* (item) {
+        if (!item || typeof item !== 'object' || item.type !== 'reasoning')
+            return;
+        if (typeof item.encrypted_content !== 'string' || !item.encrypted_content)
+            return;
+        const encKey = String(item.id || item.encrypted_content);
+        if (reasoningEncryptedIds.has(encKey))
+            return;
+        reasoningEncryptedIds.add(encKey);
+        yield {
+            type: 'reasoning_encrypted',
+            id: item.id ? String(item.id) : undefined,
+            encryptedContent: item.encrypted_content,
+        };
+    };
     const emitAnnotationOnce = function* (ann, meta = null) {
         if (!ann || typeof ann !== 'object')
             return;
@@ -986,6 +1002,10 @@ export async function* parseOpenAiResponsesSseStream(chunks) {
             yield { type: 'reasoning', text: obj.delta };
             return;
         }
+        if (evType === 'response.output_item.added' && obj?.item?.type === 'message' && typeof obj.item.phase === 'string' && obj.item.phase) {
+            yield { type: 'message_phase', phase: obj.item.phase };
+            return;
+        }
         if (evType === 'response.output_item.added' && obj?.item && RESPONSES_BUILTIN_TOOL_ITEM_TYPES.has(obj.item.type)) {
             yield { type: 'responses_item', eventType: 'response.output_item.added', item: obj.item };
             return;
@@ -995,12 +1015,14 @@ export async function* parseOpenAiResponsesSseStream(chunks) {
             toolIndex++;
             const itemId = String(obj.item.id || obj.item.call_id || toolIndex);
             itemIdToToolIdx.set(itemId, toolIndex);
+            const ns = typeof obj.item.namespace === 'string' && obj.item.namespace ? obj.item.namespace : '';
             yield {
                 type: 'tool_call',
                 index: toolIndex,
                 id: String(obj.item.call_id || obj.item.id || `call_${crypto.randomBytes(6).toString('hex')}`),
                 name: String(obj.item.name || ''),
                 ...(isCustom ? { isCustomTool: true } : {}),
+                ...(ns ? { namespace: ns } : {}),
             };
             return;
         }
@@ -1032,6 +1054,9 @@ export async function* parseOpenAiResponsesSseStream(chunks) {
             const item = obj.item;
             const itemId = String(item.id || item.call_id || '');
             if (item.type === 'message' && Array.isArray(item.content)) {
+                if (typeof item.phase === 'string' && item.phase) {
+                    yield { type: 'message_phase', phase: item.phase };
+                }
                 if (!itemId || !textStreamedItems.has(itemId)) {
                     const txt = item.content.map((c) => (c?.type === 'refusal' ? String(c.refusal || '') : String(c?.text || ''))).join('');
                     if (txt) {
@@ -1051,18 +1076,22 @@ export async function* parseOpenAiResponsesSseStream(chunks) {
             else if (RESPONSES_BUILTIN_TOOL_ITEM_TYPES.has(item.type)) {
                 yield* emitBuiltinDoneOnce(item);
             }
-            else if (item.type === 'reasoning' && (!itemId || !reasoningStreamedItems.has(itemId))) {
-                const parts = Array.isArray(item.summary) && item.summary.length > 0 ? item.summary : Array.isArray(item.content) ? item.content : [];
-                const txt = parts.map((p) => String(p?.text || '')).filter(Boolean).join('\n\n');
-                if (txt) {
-                    if (itemId)
-                        reasoningStreamedItems.add(itemId);
-                    yield { type: 'reasoning', text: txt };
+            else if (item.type === 'reasoning') {
+                if (!itemId || !reasoningStreamedItems.has(itemId)) {
+                    const parts = Array.isArray(item.summary) && item.summary.length > 0 ? item.summary : Array.isArray(item.content) ? item.content : [];
+                    const txt = parts.map((p) => String(p?.text || '')).filter(Boolean).join('\n\n');
+                    if (txt) {
+                        if (itemId)
+                            reasoningStreamedItems.add(itemId);
+                        yield { type: 'reasoning', text: txt };
+                    }
                 }
+                yield* emitReasoningEncryptedOnce(item);
             }
             else if (item.type === 'function_call' || item.type === 'custom_tool_call') {
                 const isCustom = item.type === 'custom_tool_call';
                 const key = String(item.id || item.call_id || '');
+                const ns = typeof item.namespace === 'string' && item.namespace ? item.namespace : '';
                 let idx = key ? itemIdToToolIdx.get(key) : undefined;
                 if (idx === undefined) {
                     toolIndex++;
@@ -1075,6 +1104,7 @@ export async function* parseOpenAiResponsesSseStream(chunks) {
                         id: String(item.call_id || item.id || `call_${crypto.randomBytes(6).toString('hex')}`),
                         name: String(item.name || ''),
                         ...(isCustom ? { isCustomTool: true } : {}),
+                        ...(ns ? { namespace: ns } : {}),
                     };
                 }
                 const argKey = String(item.id || item.call_id || '');
@@ -1084,7 +1114,7 @@ export async function* parseOpenAiResponsesSseStream(chunks) {
                     if (argsStr) {
                         if (argKey)
                             toolArgsStreamedItems.add(argKey);
-                        yield { type: 'tool_call', index: idx, argumentsDelta: argsStr, ...(isCustom ? { isCustomTool: true } : {}) };
+                        yield { type: 'tool_call', index: idx, argumentsDelta: argsStr, ...(isCustom ? { isCustomTool: true } : {}), ...(ns ? { namespace: ns } : {}) };
                     }
                 }
             }
@@ -1119,7 +1149,13 @@ export async function* parseOpenAiResponsesSseStream(chunks) {
                     else if (item && RESPONSES_BUILTIN_TOOL_ITEM_TYPES.has(item.type)) {
                         yield* emitBuiltinDoneOnce(item);
                     }
+                    else if (item?.type === 'reasoning') {
+                        yield* emitReasoningEncryptedOnce(item);
+                    }
                     else if (item?.type === 'message' && Array.isArray(item.content)) {
+                        if (typeof item.phase === 'string' && item.phase) {
+                            yield { type: 'message_phase', phase: item.phase };
+                        }
                         const mId = String(item.id || '');
                         if (!mId || !textStreamedItems.has(mId)) {
                             const txt = item.content.map((c) => (c?.type === 'refusal' ? String(c.refusal || '') : String(c?.text || ''))).join('');
@@ -1173,12 +1209,17 @@ export async function* parseOpenAiResponsesSseStream(chunks) {
             let tIdx = 0;
             if (Array.isArray(obj?.output)) {
                 for (const item of obj.output) {
-                    if (item?.type === 'reasoning' && Array.isArray(item.summary)) {
-                        for (const s of item.summary) {
-                            if (s?.text) yield { type: 'reasoning', text: String(s.text) };
+                    if (item?.type === 'reasoning') {
+                        if (Array.isArray(item.summary)) {
+                            for (const s of item.summary) {
+                                if (s?.text) yield { type: 'reasoning', text: String(s.text) };
+                            }
                         }
+                        yield* emitReasoningEncryptedOnce(item);
                     }
                     else if (item?.type === 'message' && Array.isArray(item.content)) {
+                        if (typeof item.phase === 'string' && item.phase)
+                            yield { type: 'message_phase', phase: item.phase };
                         for (const c of item.content) {
                             if (typeof c?.text === 'string' && c.text) yield { type: 'text', text: c.text };
                             if (Array.isArray(c?.annotations)) {
@@ -1192,6 +1233,7 @@ export async function* parseOpenAiResponsesSseStream(chunks) {
                     else if (item?.type === 'function_call' || item?.type === 'custom_tool_call') {
                         const isCustom = item.type === 'custom_tool_call';
                         const rawPayload = isCustom ? item.input : item.arguments;
+                        const ns = typeof item.namespace === 'string' && item.namespace ? item.namespace : '';
                         yield {
                             type: 'tool_call',
                             index: tIdx++,
@@ -1199,6 +1241,7 @@ export async function* parseOpenAiResponsesSseStream(chunks) {
                             name: String(item.name || ''),
                             argumentsDelta: typeof rawPayload === 'string' ? rawPayload : JSON.stringify(rawPayload ?? {}),
                             ...(isCustom ? { isCustomTool: true } : {}),
+                            ...(ns ? { namespace: ns } : {}),
                         };
                     }
                     else if ((item?.type === 'compaction' || item?.type === 'context_compaction') && typeof item.encrypted_content === 'string' && item.encrypted_content) {
@@ -1718,6 +1761,7 @@ export async function openGatedCanonicalStream(source, opts = {}) {
     const releaseOnUpstreamAccepted = Boolean(opts?.releaseOnUpstreamAccepted);
     const isContentEvent = (e) => e.type === 'text' ||
         e.type === 'reasoning' ||
+        e.type === 'reasoning_encrypted' ||
         e.type === 'tool_call' ||
         e.type === 'image' ||
         e.type === 'video' ||
@@ -2405,9 +2449,11 @@ export async function* formatCanonicalToResponsesSse(events, requestedModel, onU
     let reasoningIdx = -1;
     let reasoningClosed = false;
     let fullReasoning = '';
+    let currentReasoningEncrypted = '';
     let textIdx = -1;
     let textClosed = false;
     let currentText = '';
+    let currentMessagePhase = '';
     let currentAnnotations = [];
     let allText = '';
     let finishReason = 'stop';
@@ -2432,28 +2478,33 @@ export async function* formatCanonicalToResponsesSse(events, requestedModel, onU
         if (reasoningIdx < 0 || reasoningClosed)
             return [];
         reasoningClosed = true;
+        const enc = currentReasoningEncrypted;
+        currentReasoningEncrypted = '';
         const rsDone = {
             id: rsItemId,
             type: 'reasoning',
             status: 'completed',
-            summary: [{ type: 'summary_text', text: fullReasoning }],
+            summary: fullReasoning ? [{ type: 'summary_text', text: fullReasoning }] : [],
+            ...(enc ? { encrypted_content: enc } : {}),
         };
         finalOutputEntries.push({ outIdx: reasoningIdx, item: rsDone });
-        return [
-            sse('response.reasoning_summary_text.done', {
+        const frames = [];
+        if (fullReasoning) {
+            frames.push(sse('response.reasoning_summary_text.done', {
                 item_id: rsItemId,
                 output_index: reasoningIdx,
                 summary_index: 0,
                 text: fullReasoning,
-            }),
-            sse('response.reasoning_summary_part.done', {
+            }));
+            frames.push(sse('response.reasoning_summary_part.done', {
                 item_id: rsItemId,
                 output_index: reasoningIdx,
                 summary_index: 0,
                 part: { type: 'summary_text', text: fullReasoning },
-            }),
-            sse('response.output_item.done', { output_index: reasoningIdx, item: rsDone }),
-        ];
+            }));
+        }
+        frames.push(sse('response.output_item.done', { output_index: reasoningIdx, item: rsDone }));
+        return frames;
     };
     const closeTextIfOpen = () => {
         if (textIdx < 0 || textClosed)
@@ -2461,11 +2512,14 @@ export async function* formatCanonicalToResponsesSse(events, requestedModel, onU
         textClosed = true;
         const anns = [...currentAnnotations];
         currentAnnotations = [];
+        const phase = currentMessagePhase;
+        currentMessagePhase = '';
         const msgDone = {
             id: msgItemId,
             type: 'message',
             role: 'assistant',
             status: 'completed',
+            ...(phase ? { phase } : {}),
             content: [{ type: 'output_text', text: currentText, annotations: anns }],
         };
         finalOutputEntries.push({ outIdx: textIdx, item: msgDone });
@@ -2544,6 +2598,39 @@ export async function* formatCanonicalToResponsesSse(events, requestedModel, onU
             finishReason = ev.reason || 'stop';
             continue;
         }
+        if (ev.type === 'reasoning_encrypted' && ev.encryptedContent) {
+            if (reasoningIdx >= 0 && !reasoningClosed) {
+                currentReasoningEncrypted = ev.encryptedContent;
+            }
+            else {
+                for (const frame of closeTextIfOpen())
+                    yield frame;
+                const encRsId = ev.id || `rs_${crypto.randomBytes(10).toString('hex')}`;
+                const encIdx = nextOutputIndex++;
+                const rsDone = {
+                    id: encRsId,
+                    type: 'reasoning',
+                    status: 'completed',
+                    summary: [],
+                    encrypted_content: ev.encryptedContent,
+                };
+                yield sse('response.output_item.added', {
+                    output_index: encIdx,
+                    item: { id: encRsId, type: 'reasoning', status: 'in_progress', summary: [] },
+                });
+                yield sse('response.output_item.done', { output_index: encIdx, item: rsDone });
+                finalOutputEntries.push({ outIdx: encIdx, item: rsDone });
+            }
+            continue;
+        }
+        if (ev.type === 'message_phase' && ev.phase) {
+            if (textIdx >= 0 && !textClosed && currentMessagePhase && currentMessagePhase !== ev.phase) {
+                for (const frame of closeTextIfOpen())
+                    yield frame;
+            }
+            currentMessagePhase = ev.phase;
+            continue;
+        }
         if (ev.type === 'reasoning') {
             estimatedOutputChars += ev.text.length;
             for (const frame of closeTextIfOpen())
@@ -2553,6 +2640,7 @@ export async function* formatCanonicalToResponsesSse(events, requestedModel, onU
                 reasoningIdx = nextOutputIndex++;
                 reasoningClosed = false;
                 fullReasoning = '';
+                currentReasoningEncrypted = '';
                 yield sse('response.output_item.added', {
                     output_index: reasoningIdx,
                     item: { id: rsItemId, type: 'reasoning', status: 'in_progress', summary: [] },
@@ -2583,7 +2671,14 @@ export async function* formatCanonicalToResponsesSse(events, requestedModel, onU
                 currentText = '';
                 yield sse('response.output_item.added', {
                     output_index: textIdx,
-                    item: { id: msgItemId, type: 'message', role: 'assistant', status: 'in_progress', content: [] },
+                    item: {
+                        id: msgItemId,
+                        type: 'message',
+                        role: 'assistant',
+                        status: 'in_progress',
+                        ...(currentMessagePhase ? { phase: currentMessagePhase } : {}),
+                        content: [],
+                    },
                 });
                 yield sse('response.content_part.added', {
                     item_id: msgItemId,
@@ -2724,6 +2819,7 @@ export async function* formatCanonicalToResponsesSse(events, requestedModel, onU
                     itemId: `${custom ? 'ctc' : 'fc'}_${crypto.randomBytes(8).toString('hex')}`,
                     callId: ev.id || '',
                     name: ev.name || '',
+                    namespace: ev.namespace || '',
                     args: '',
                     isNativeCustom,
                     isCustom: custom,
@@ -2736,6 +2832,8 @@ export async function* formatCanonicalToResponsesSse(events, requestedModel, onU
             else {
                 if (ev.name)
                     entry.name = ev.name;
+                if (ev.namespace)
+                    entry.namespace = ev.namespace;
                 if (ev.isCustomTool)
                     entry.isNativeCustom = true;
                 if (isCustomToolName(entry.name, entry.isNativeCustom)) {
@@ -2769,6 +2867,7 @@ export async function* formatCanonicalToResponsesSse(events, requestedModel, onU
                             type: 'custom_tool_call',
                             call_id: entry.callId,
                             name: entry.name,
+                            ...(entry.namespace ? { namespace: entry.namespace } : {}),
                             input: '',
                             status: 'in_progress',
                         },
@@ -2789,6 +2888,7 @@ export async function* formatCanonicalToResponsesSse(events, requestedModel, onU
                             type: 'function_call',
                             call_id: entry.callId,
                             name: entry.name,
+                            ...(entry.namespace ? { namespace: entry.namespace } : {}),
                             arguments: '',
                             status: 'in_progress',
                         },
@@ -2836,6 +2936,7 @@ export async function* formatCanonicalToResponsesSse(events, requestedModel, onU
                         type: 'custom_tool_call',
                         call_id: fc.callId,
                         name: fc.name,
+                        ...(fc.namespace ? { namespace: fc.namespace } : {}),
                         input: '',
                         status: 'in_progress',
                     },
@@ -2854,6 +2955,7 @@ export async function* formatCanonicalToResponsesSse(events, requestedModel, onU
                 type: 'custom_tool_call',
                 call_id: fc.callId,
                 name: fc.name,
+                ...(fc.namespace ? { namespace: fc.namespace } : {}),
                 input: finalInput,
                 status: 'completed',
             };
@@ -2875,6 +2977,7 @@ export async function* formatCanonicalToResponsesSse(events, requestedModel, onU
                     type: 'function_call',
                     call_id: fc.callId,
                     name: fc.name,
+                    ...(fc.namespace ? { namespace: fc.namespace } : {}),
                     arguments: '',
                     status: 'in_progress',
                 },
@@ -2894,6 +2997,7 @@ export async function* formatCanonicalToResponsesSse(events, requestedModel, onU
             type: 'function_call',
             call_id: fc.callId,
             name: fc.name,
+            ...(fc.namespace ? { namespace: fc.namespace } : {}),
             arguments: finalArgs,
             status: 'completed',
         };
@@ -3098,6 +3202,9 @@ export function formatCanonicalStreamForClient(clientProtocol, events, requested
 export async function aggregateCanonicalStreamToJson(clientProtocol, events, requestedModel, options = {}) {
     let content = '';
     let reasoning = '';
+    let reasoningEncrypted = '';
+    let reasoningEncryptedId = '';
+    let messagePhase = '';
     let thinkingSignature = '';
     const redactedThinkingBlocks = [];
     const anthropicCompactionParts = [];
@@ -3132,6 +3239,13 @@ export async function aggregateCanonicalStreamToJson(clientProtocol, events, req
             content += ev.text;
         else if (ev.type === 'reasoning')
             reasoning += ev.text;
+        else if (ev.type === 'reasoning_encrypted' && ev.encryptedContent) {
+            reasoningEncrypted = ev.encryptedContent;
+            if (ev.id)
+                reasoningEncryptedId = ev.id;
+        }
+        else if (ev.type === 'message_phase' && ev.phase)
+            messagePhase = ev.phase;
         else if (ev.type === 'image' && !ev.partial)
             collectedImages.push(ev);
         else if (ev.type === 'audio') {
@@ -3189,6 +3303,7 @@ export async function aggregateCanonicalStreamToJson(clientProtocol, events, req
                     index: ev.index,
                     id: ev.id || `call_${crypto.randomBytes(6).toString('hex')}`,
                     name: ev.name || '',
+                    namespace: ev.namespace || '',
                     arguments: '',
                     isCustomTool: Boolean(ev.isCustomTool),
                 };
@@ -3200,6 +3315,8 @@ export async function aggregateCanonicalStreamToJson(clientProtocol, events, req
                     existing.id = ev.id;
                 if (ev.name)
                     existing.name = ev.name;
+                if (ev.namespace)
+                    existing.namespace = ev.namespace;
                 if (ev.isCustomTool)
                     existing.isCustomTool = true;
             }
@@ -3389,12 +3506,13 @@ export async function aggregateCanonicalStreamToJson(clientProtocol, events, req
             };
         }
         const output = [];
-        if (reasoning) {
+        if (reasoning || reasoningEncrypted) {
             output.push({
-                id: `rs_${crypto.randomBytes(10).toString('hex')}`,
+                id: reasoningEncryptedId || `rs_${crypto.randomBytes(10).toString('hex')}`,
                 type: 'reasoning',
                 status: 'completed',
-                summary: [{ type: 'summary_text', text: reasoning }],
+                summary: reasoning ? [{ type: 'summary_text', text: reasoning }] : [],
+                ...(reasoningEncrypted ? { encrypted_content: reasoningEncrypted } : {}),
             });
         }
         for (const bi of collectedResponsesItems) {
@@ -3420,6 +3538,7 @@ export async function aggregateCanonicalStreamToJson(clientProtocol, events, req
                 type: 'message',
                 role: 'assistant',
                 status: 'completed',
+                ...(messagePhase ? { phase: messagePhase } : {}),
                 content: [{ type: 'output_text', text: content, annotations: collectedAnnotations }],
             });
         }
@@ -3432,6 +3551,7 @@ export async function aggregateCanonicalStreamToJson(clientProtocol, events, req
                     type: 'custom_tool_call',
                     call_id: tc.id,
                     name: tc.name || 'tool',
+                    ...(tc.namespace ? { namespace: tc.namespace } : {}),
                     input: finalInput,
                     status: 'completed',
                 });
@@ -3442,6 +3562,7 @@ export async function aggregateCanonicalStreamToJson(clientProtocol, events, req
                     type: 'function_call',
                     call_id: tc.id,
                     name: tc.name || 'tool',
+                    ...(tc.namespace ? { namespace: tc.namespace } : {}),
                     arguments: tc.arguments || '{}',
                     status: 'completed',
                 });

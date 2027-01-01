@@ -1680,6 +1680,7 @@ export function registerProxyGatewayRoutes(app, deps) {
                     'anthropic-beta',
                     'openai-beta',
                     'x-codex-beta-features',
+                    'x-codex-turn-state',
                     'x-session-id',
                     'x-session-affinity',
                     'x-claude-code-session-id',
@@ -1826,7 +1827,7 @@ export function registerProxyGatewayRoutes(app, deps) {
                     return false;
                 }
             };
-            const exposeHeaders = (r, attemptsCount, effectiveReasoning = '') => {
+            const exposeHeaders = (r, attemptsCount, effectiveReasoning = '', extraUpstreamHeaders = null) => {
                 let base = r
                     .header('X-CPH-Request-Id', cphRequestId)
                     .header('X-CPH-Channel', lease.channelId)
@@ -1835,7 +1836,10 @@ export function registerProxyGatewayRoutes(app, deps) {
                     .header('X-CPH-Upstream-Model', encodeURIComponent(lease.outboundModel || lease.upstreamModel))
                     .header('X-CPH-Sticky', lease.stickyHit ? 'hit' : 'miss')
                     .header('X-CPH-Attempts', String(attemptsCount))
-                    .header('Access-Control-Expose-Headers', 'X-CPH-Request-Id,X-CPH-Channel,X-CPH-Account,X-CPH-Proxy,X-CPH-Upstream-Model,X-CPH-Sticky,X-CPH-Attempts,X-CPH-Reasoning,X-CPH-Cache,X-CPH-Context-Est,X-CPH-Context-Routed');
+                    .header('Access-Control-Expose-Headers', 'X-CPH-Request-Id,X-CPH-Channel,X-CPH-Account,X-CPH-Proxy,X-CPH-Upstream-Model,X-CPH-Sticky,X-CPH-Attempts,X-CPH-Reasoning,X-CPH-Cache,X-CPH-Context-Est,X-CPH-Context-Routed,X-Codex-Turn-State');
+                if (lease.channelId === 'codex' && typeof extraUpstreamHeaders?.['x-codex-turn-state'] === 'string' && extraUpstreamHeaders['x-codex-turn-state'].trim()) {
+                    base = base.header('X-Codex-Turn-State', extraUpstreamHeaders['x-codex-turn-state'].trim());
+                }
                 if (ctxEst.estInputTokens > 0) {
                     base = base.header('X-CPH-Context-Est', String(ctxEst.estInputTokens));
                 }
@@ -3354,7 +3358,7 @@ export function registerProxyGatewayRoutes(app, deps) {
                                 usage,
                             }, { ttlSec: globalSettings.responseCacheTtlSec, maxEntries: globalSettings.responseCacheMaxEntries });
                         }
-                        exposeHeaders(reply.code(200), attemptsTrace.length, prepared.effectiveReasoning || '').send(payload);
+                        exposeHeaders(reply.code(200), attemptsTrace.length, prepared.effectiveReasoning || '', upstreamRes?.headers).send(payload);
                         return;
                     }
                     // Streaming client: now that First-Chunk Gate passed, commit HTTP 200 SSE headers & stream translated frames
@@ -3398,6 +3402,7 @@ export function registerProxyGatewayRoutes(app, deps) {
                         creditMultiplier: resolveCreditMultiplier(lease),
                         customKeySlot: activeCustomKeySlot,
                         cphRequestId,
+                        upstreamHeaders: upstreamRes?.headers || null,
                     });
                     return;
                 }
@@ -4074,7 +4079,7 @@ export function registerProxyGatewayRoutes(app, deps) {
             .send(lastErrorBody);
     }
     async function pipeFormattedStreamToReply(ctx) {
-        const { stream, req, reply, abortController, detachPreStreamListeners, getAbortState, inFlightId, lease, effectiveProxyId, proxyLabel, requestedModel, protocol, routeSource, disguiseReport, effectiveReasoning, preparedForDebug, inboundForDebug, streamCapture, shouldCaptureDebug, startMs, ttftMs, usageState, apiKey, keyLabel, isTest, priorAttempts, idleStallMs = STREAM_IDLE_STALL_MS, keepaliveSec = 15, creditMultiplier = null, customKeySlot = null, cphRequestId = '', } = ctx;
+        const { stream, req, reply, abortController, detachPreStreamListeners, getAbortState, inFlightId, lease, effectiveProxyId, proxyLabel, requestedModel, protocol, routeSource, disguiseReport, effectiveReasoning, preparedForDebug, inboundForDebug, streamCapture, shouldCaptureDebug, startMs, ttftMs, usageState, apiKey, keyLabel, isTest, priorAttempts, idleStallMs = STREAM_IDLE_STALL_MS, keepaliveSec = 15, creditMultiplier = null, customKeySlot = null, cphRequestId = '', upstreamHeaders = null, } = ctx;
         const reqOrigin = typeof req.headers.origin === 'string' ? req.headers.origin.trim() : '';
         const rawReqPath = String(req.url || '').split('?')[0];
         let normReqPath = rawReqPath;
@@ -4095,7 +4100,10 @@ export function registerProxyGatewayRoutes(app, deps) {
                 'X-Accel-Buffering': 'no',
                 'X-Content-Type-Options': 'nosniff',
                 'Referrer-Policy': 'strict-origin-when-cross-origin',
-                'Access-Control-Expose-Headers': 'X-CPH-Request-Id,X-CPH-Channel,X-CPH-Account,X-CPH-Proxy,X-CPH-Upstream-Model,X-CPH-Sticky,X-CPH-Attempts,X-CPH-Reasoning,X-CPH-Context-Est,X-CPH-Context-Routed',
+                'Access-Control-Expose-Headers': 'X-CPH-Request-Id,X-CPH-Channel,X-CPH-Account,X-CPH-Proxy,X-CPH-Upstream-Model,X-CPH-Sticky,X-CPH-Attempts,X-CPH-Reasoning,X-CPH-Context-Est,X-CPH-Context-Routed,X-Codex-Turn-State',
+                ...(lease.channelId === 'codex' && typeof upstreamHeaders?.['x-codex-turn-state'] === 'string' && upstreamHeaders['x-codex-turn-state'].trim()
+                    ? { 'X-Codex-Turn-State': upstreamHeaders['x-codex-turn-state'].trim() }
+                    : {}),
                 ...(cphRequestId ? { 'X-CPH-Request-Id': cphRequestId } : {}),
                 'X-CPH-Channel': lease.channelId,
                 'X-CPH-Account': encodeURIComponent(lease.account.name),

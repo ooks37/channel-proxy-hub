@@ -191,13 +191,17 @@ export function toCodexBackendBody(responsesBody, opts = {}) {
     body.store = false;
     body.stream = true;
     body.tool_choice = 'auto';
-    body.parallel_tool_calls = true;
+    if (typeof body.parallel_tool_calls !== 'boolean')
+        body.parallel_tool_calls = true;
     const include = new Set(Array.isArray(body.include) ? body.include.map(String) : []);
     include.add('reasoning.encrypted_content');
     body.include = [...include];
     const effort = normalizeEffort(opts.effort || body.reasoning?.effort) || 'medium';
     const summary = normalizeReasoningSummary(opts.reasoningSummary ?? body.reasoning?.summary);
-    body.reasoning = { effort, summary };
+    const reasoningContext = typeof body.reasoning?.context === 'string' && body.reasoning.context.trim()
+        ? body.reasoning.context.trim()
+        : '';
+    body.reasoning = { effort, summary, ...(reasoningContext ? { context: reasoningContext } : {}) };
     const serviceTier = normalizeServiceTier(opts.serviceTier ?? body.service_tier);
     if (serviceTier)
         body.service_tier = serviceTier;

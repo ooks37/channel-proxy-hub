@@ -7,6 +7,23 @@ All notable releases of **Channel Proxy Hub** follow [Semantic Versioning](https
 
 ---
 
+## [v1.39.3] — 2027-01-01
+
+### Codex 0.180.0 全链路协议保真修复（`encrypted_content` / `x-codex-turn-state` / `additional_tools` / 上下文目录）
+
+- **全链路透传 `reasoning.encrypted_content`、`message.phase` 与工具 `namespace` (`stream-translator.js`)**：
+  - 修复 `parseOpenAiResponsesSseStream` / `formatCanonicalToResponsesSse` / `aggregateCanonicalStreamToJson` 此前丢弃 `reasoning` 项 `encrypted_content`（以及当 `summary: []` 时整条 `reasoning` 项被丢弃）的问题，恢复 Codex CLI 多轮工具调用间的加密推理连续性与前缀缓存命中。
+  - 同步透传 `message.phase`（`commentary` / `final_answer`）与 `function_call` / `custom_tool_call` 的 `namespace` 字段，并支持 `openGatedCanonicalStream` 识别纯加密推理事件。
+- **透传 `x-codex-turn-state` 轮次粘性与 `reasoning.context` / `parallel_tool_calls` (`proxy-gateway.js`, `codex/index.js`, `codex/body.js`)**：
+  - 双向透传 `X-Codex-Turn-State` 响应/请求头（跨账号故障转移时自动剥离，避免串号）与 `x-codex-beta-features`，保留 `reasoning.context`（如 `all_turns`）和客户端显式 `parallel_tool_calls: false`。
+  - 修复 Cloudflare 403 质询页被误判为 `fatal` 永久封禁账号的问题，改为 `transient` 允许重试。
+- **兼容 Codex 0.180.0 `additional_tools` 与 `namespace` 工具转译 (`canonical.js`)**：
+  - `extractResponsesCustomToolNames` 与 `responsesBodyToOpenAiChat` 支持递归解析 `input` 中的 `additional_tools` 项及嵌套 `namespace` 工具，修复 Codex CLI 访问非 Codex 聊天模型时工具与 MCP 被静默丢弃的问题。
+- **补全 Codex 模型目录与 `syncModels` 上下文元数据 (`codex/index.js`)**：
+  - `normalizeRemoteModel` 正确保留上游返回的 `context_window`（`272000` / `500000`）、`max_output_tokens` 及 `persistent` 档位；内置目录补充 `gpt-6.3-astra`、`gpt-6.2-astra`、`gpt-6.2-sol` 与 `max` 档位。
+
+---
+
 ## [v1.39.2] — 2027-01-01
 
 ### Codex / Responses 深度流式加速、保留 `max` 思考档位与精准解码速率统计

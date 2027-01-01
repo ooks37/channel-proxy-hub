@@ -139,12 +139,39 @@ function wrapCustomToolCallArgs(rawInput) {
     }
     return JSON.stringify({ input: rawInput == null ? '' : JSON.stringify(rawInput) });
 }
+function collectResponsesToolSpecs(rawBody) {
+    const specs = [];
+    if (!rawBody || typeof rawBody !== 'object')
+        return specs;
+    const walk = (list) => {
+        if (!Array.isArray(list))
+            return;
+        for (const t of list) {
+            if (!t || typeof t !== 'object')
+                continue;
+            const rawType = String(t.type || '').trim().toLowerCase();
+            if (rawType === 'namespace' && Array.isArray(t.tools)) {
+                walk(t.tools);
+                continue;
+            }
+            specs.push(t);
+        }
+    };
+    if (Array.isArray(rawBody.tools))
+        walk(rawBody.tools);
+    if (Array.isArray(rawBody.input)) {
+        for (const item of rawBody.input) {
+            if (item && typeof item === 'object' && item.type === 'additional_tools' && Array.isArray(item.tools)) {
+                walk(item.tools);
+            }
+        }
+    }
+    return specs;
+}
 export function extractResponsesCustomToolNames(rawBody) {
     const names = new Set();
-    if (!rawBody || typeof rawBody !== 'object' || !Array.isArray(rawBody.tools))
-        return names;
-    for (const t of rawBody.tools) {
-        if (t && typeof t === 'object' && String(t.type || '').trim().toLowerCase() === 'custom' && typeof t.name === 'string' && t.name.trim()) {
+    for (const t of collectResponsesToolSpecs(rawBody)) {
+        if (String(t.type || '').trim().toLowerCase() === 'custom' && typeof t.name === 'string' && t.name.trim()) {
             names.add(t.name.trim());
         }
     }
@@ -913,7 +940,7 @@ export function responsesBodyToOpenAiChat(body) {
         for (const item of input) {
             if (!item || typeof item !== 'object')
                 continue;
-            if (item.type === 'compaction_trigger' || item.type === 'context_compaction')
+            if (item.type === 'compaction_trigger' || item.type === 'context_compaction' || item.type === 'additional_tools')
                 continue;
             if (item.type === 'reasoning')
                 continue;
@@ -1158,18 +1185,28 @@ export function responsesBodyToOpenAiChat(body) {
     else if (typeof body.reasoning_effort === 'string' && body.reasoning_effort.trim()) {
         out.reasoning_effort = body.reasoning_effort.trim();
     }
-    if (!isCompactionRequest && Array.isArray(body.tools) && body.tools.length > 0) {
+    const allToolSpecs = collectResponsesToolSpecs(body);
+    if (!isCompactionRequest && allToolSpecs.length > 0) {
         const mappedTools = [];
-        for (const t of body.tools) {
+        const seenToolNames = new Set();
+        const pushTool = (spec) => {
+            const name = spec?.function?.name || spec?.name || '';
+            if (name && seenToolNames.has(name))
+                return;
+            if (name)
+                seenToolNames.add(name);
+            mappedTools.push(spec);
+        };
+        for (const t of allToolSpecs) {
             if (!t || typeof t !== 'object')
                 continue;
             const rawType = String(t.type || '').trim().toLowerCase();
             if (t.function && typeof t.function === 'object') {
-                mappedTools.push(t);
+                pushTool(t);
                 continue;
             }
             if (rawType === 'function' && t.name) {
-                mappedTools.push({
+                pushTool({
                     type: 'function',
                     function: {
                         name: String(t.name),
@@ -1181,14 +1218,14 @@ export function responsesBodyToOpenAiChat(body) {
                 continue;
             }
             if (rawType === 'custom' && t.name) {
-                mappedTools.push(buildCustomToolFunctionSpec(t));
+                pushTool(buildCustomToolFunctionSpec(t));
                 continue;
             }
             if (RESPONSES_UNSUPPORTED_CHAT_TOOL_TYPES.has(rawType)) {
                 continue;
             }
             if (t.name && t.parameters) {
-                mappedTools.push({
+                pushTool({
                     type: 'function',
                     function: {
                         name: String(t.name),

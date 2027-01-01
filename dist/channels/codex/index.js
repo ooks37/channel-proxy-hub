@@ -56,16 +56,19 @@ export const CODEX_IMAGE_MODEL = {
 
 export const CODEX_DEFAULT_MODELS = [
     ...[
-        ['gpt-5.5', 'GPT-5.5 (ChatGPT)', true],
-        ['gpt-5.6-luna', 'GPT-5.6 Luna', true],
-        ['gpt-5.6-sol', 'GPT-5.6 Sol', true],
-        ['gpt-5.6-terra', 'GPT-5.6 Terra', true],
-        ['gpt-6-astra', 'GPT-6 Astra', true],
-        ['gpt-6-luna', 'GPT-6 Luna', true],
-        ['gpt-6-sol', 'GPT-6 Sol', true],
-        ['gpt-6.1-sol', 'GPT-6.1 Sol', true],
-        ['gpt-6.1-terra', 'GPT-6.1 Terra', true],
-    ].map(([id, displayName, reasoning]) => ({
+        ['gpt-6.3-astra', 'GPT-6.3 Astra', true, 272000, ['low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent']],
+        ['gpt-6.2-astra', 'GPT-6.2 Astra', true, 272000, ['low', 'medium', 'high', 'xhigh', 'max']],
+        ['gpt-6.2-sol', 'GPT-6.2 Sol', true, 500000, ['low', 'medium', 'high', 'xhigh', 'max']],
+        ['gpt-5.5', 'GPT-5.5 (ChatGPT)', true, 272000, ['low', 'medium', 'high', 'xhigh', 'max']],
+        ['gpt-5.6-luna', 'GPT-5.6 Luna', true, 272000, ['low', 'medium', 'high', 'xhigh', 'max']],
+        ['gpt-5.6-sol', 'GPT-5.6 Sol', true, 272000, ['low', 'medium', 'high', 'xhigh', 'max']],
+        ['gpt-5.6-terra', 'GPT-5.6 Terra', true, 272000, ['low', 'medium', 'high', 'xhigh', 'max']],
+        ['gpt-6-astra', 'GPT-6 Astra', true, 272000, ['low', 'medium', 'high', 'xhigh', 'max']],
+        ['gpt-6-luna', 'GPT-6 Luna', true, 272000, ['low', 'medium', 'high', 'xhigh', 'max']],
+        ['gpt-6-sol', 'GPT-6 Sol', true, 272000, ['low', 'medium', 'high', 'xhigh', 'max']],
+        ['gpt-6.1-sol', 'GPT-6.1 Sol', true, 272000, ['low', 'medium', 'high', 'xhigh', 'max']],
+        ['gpt-6.1-terra', 'GPT-6.1 Terra', true, 272000, ['low', 'medium', 'high', 'xhigh', 'max']],
+    ].map(([id, displayName, reasoning, maxInputTokens, reasoningEfforts]) => ({
         modelId: id,
         upstreamId: id,
         displayName,
@@ -76,9 +79,9 @@ export const CODEX_DEFAULT_MODELS = [
             tools: true,
             reasoning,
             protocols: ['chat', 'responses', 'messages'],
-            maxInputTokens: 272000,
+            maxInputTokens,
             maxOutputTokens: 128000,
-            reasoningEfforts: ['low', 'medium', 'high', 'xhigh'],
+            reasoningEfforts,
         },
     })),
     CODEX_IMAGE_MODEL,
@@ -112,6 +115,8 @@ function classifyCodexUpstreamError(status, body) {
     const lower = text.toLowerCase();
     if (status === 401 || /unauthorized|invalid.?token|token.*(?:expired|invalid)|authorization.*failed/.test(lower))
         return 'token_expired';
+    if (status === 403 && /just a moment|cloudflare|attention required|challenge-platform|cf-chl/.test(lower))
+        return 'transient';
     if (status === 403 || /access_program_not_enabled|account.*(?:disabled|deactivated)|forbidden/.test(lower))
         return 'fatal';
     if (/cyber_policy|bio_policy|invalid_prompt|misalignment_policy_violation|content.?policy|content.?filter|safety/.test(lower))
@@ -167,11 +172,13 @@ function normalizeRemoteModel(raw) {
     const efforts = Array.isArray(raw.supported_reasoning_levels)
         ? raw.supported_reasoning_levels
             .map((x) => (x && typeof x === 'object' ? String(x.effort || x.level || '') : String(x || '')))
-            .filter((x) => ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'].includes(x))
+            .filter((x) => ['low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent'].includes(x))
         : undefined;
     const vision = Array.isArray(raw.input_modalities) && raw.input_modalities.length > 0
         ? raw.input_modalities.some((x) => String(x || '').toLowerCase().includes('image'))
         : true;
+    const ctxWin = Number(raw.context_window ?? raw.contextWindow ?? raw.max_input_tokens ?? 0);
+    const maxOut = Number(raw.max_output_tokens ?? raw.maxOutputTokens ?? 0);
     return {
         modelId: slug,
         upstreamId: slug,
@@ -183,6 +190,8 @@ function normalizeRemoteModel(raw) {
             tools: true,
             reasoning: true,
             protocols: ['chat', 'responses', 'messages'],
+            maxInputTokens: Number.isFinite(ctxWin) && ctxWin > 0 ? Math.trunc(ctxWin) : 272000,
+            maxOutputTokens: Number.isFinite(maxOut) && maxOut > 0 ? Math.trunc(maxOut) : 128000,
             ...(efforts && efforts.length > 0 ? { reasoningEfforts: efforts } : {}),
         },
     };
@@ -398,11 +407,19 @@ export function createCodexChannel(transport) {
             const sessionId = codexStableUuid(`codex-session:${account?.id || ''}:${sticky}`);
             const threadId = codexStableUuid(`codex-thread:${account?.id || ''}:${sticky}`);
             const base = resolveCodexEndpoint(creds);
+            const turnState = !req.isFailoverAttempt && typeof req.clientHeaders?.['x-codex-turn-state'] === 'string'
+                ? req.clientHeaders['x-codex-turn-state'].trim()
+                : '';
+            const betaFeatures = typeof req.clientHeaders?.['x-codex-beta-features'] === 'string'
+                ? req.clientHeaders['x-codex-beta-features'].trim()
+                : '';
             const headers = buildCodexHeaders(creds, creds.accessToken, {
                 'session-id': sessionId,
                 'thread-id': threadId,
                 'x-client-request-id': threadId,
                 'x-codex-window-id': `${threadId}:0`,
+                ...(turnState ? { 'x-codex-turn-state': turnState } : {}),
+                ...(betaFeatures ? { 'x-codex-beta-features': betaFeatures } : {}),
             });
             if (!headers['chatgpt-account-id'])
                 delete headers['chatgpt-account-id'];
