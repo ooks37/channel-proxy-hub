@@ -7,6 +7,21 @@ All notable releases of **Channel Proxy Hub** follow [Semantic Versioning](https
 
 ---
 
+## [v1.39.6] — 2027-01-01
+
+### 上游出站 HTTP/2 多路复用长连接池与 PING 保活（大幅削减建连开销）
+
+- **新增按账号严格隔离的 HTTP/2 多路复用出站连接池 (`src/core/egress/http2-pool.js`)**：
+  - 所有 HTTPS 上游（含 `socks5h://`、`http(s)://` 绑定代理及直连模式）默认通过 ALPN (`['h2', 'http/1.1']`) 协商升级至 HTTP/2 持久会话；同账号对同一上游的多路并发与连续多轮请求复用到**同一条 TCP/SOCKS5/TLS 隧道**（零额外 SOCKS5+TLS 握手，单飞拨号去重 `connectingMap` 让 N 路并发冷启动共享 1 次建连）。
+  - 实测通过家宽 SOCKS5 代理访问 `chatgpt.com`：冷建连耗时 `~1,846 ms`（其中 SOCKS5+TLS 占 `~1,044 ms`），启用 HTTP/2 多路复用 + `PING` 保活后并发与空闲后恢复请求首包响应降至 `~706–781 ms`（单次节省 `~1,065–1,140 ms`）。
+  - 内置每 `20s` 自动 `HTTP/2 PING` 保活帧（`8s` 探活超时），在长思考与工具调用空窗期持续保活家宽代理 NAT 与 Cloudflare 隧道；支持活跃窗口（`3min`）内断线主动预热、`5min` 闲置自动回收（`unref` 不阻塞退出）及 `CPH_DISABLE_HTTP2=true` 紧急开关。
+  - 自动兼容 HTTP/1.1 上游与异常回退：ALPN 协商非 `h2` 或遇到协议错误时自动写入 `10min` 负缓存并无感回退 HTTP/1.1 Keep-Alive；遇到复用会话 `GOAWAY` / `REFUSED_STREAM` 自动销毁陈旧会话并安全重试一次；完整保持 Fail-Closed 代理阻断与 `407` 检测。
+- **生命周期联动与测试覆盖 (`proxy-agent-factory.js`, `account-transport.js`, `tests/core/http2-pool.test.ts`)**：
+  - `ProxyAgentFactory` 托管 `http2Pool`，所有账号驱逐（`evictAccount`）、换绑代理、定时 `pruneIdle` 与 `getPoolStats()` 自动同步清理与观测 HTTP/2 会话；`FastSocks5Agent` TLS 会话票据缓存键区分 ALPN 协议防止 H1/H2 恢复冲突。
+  - 新增 7 项本地 HTTPS HTTP/2 / HTTP/1.1 / SOCKS5 / HTTP CONNECT 回归测试（并发单飞多路复用、跨账号隔离、gzip 解压、SSE 流透传、`AbortSignal` 取消、`PING` 保活与闲置回收、ALPN 自动降级、GOAWAY 恢复、代理 407 阻断）。
+
+---
+
 ## [v1.39.5] — 2027-01-01
 
 ### 401 自动隔断手动开关（全局监控栏 + 系统设置）

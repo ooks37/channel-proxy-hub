@@ -1,4 +1,5 @@
 import { assertSafeProxyHost, isAllowLocalProxy, isAllowLocalUpstream, isResolvedIpSafe } from './ssrf-guard.js';
+import { Http2SessionPool } from './http2-pool.js';
 import http from 'node:http';
 import https from 'node:https';
 import dns from 'node:dns';
@@ -494,7 +495,8 @@ class FastSocks5Agent extends SocksProxyAgent {
             const servername = opts.servername !== undefined
                 ? opts.servername
                 : (host && !net.isIP(host) ? host : undefined);
-            const sessionKey = `${servername || host}:${destPort}`;
+            const alpnKey = Array.isArray(opts.ALPNProtocols) ? opts.ALPNProtocols.join(',') : 'h1';
+            const sessionKey = `${servername || host}:${destPort}:${alpnKey}`;
             const cachedSession = this._tlsSessionCache.get(sessionKey);
             const tlsOpts = { ...opts, socket };
             delete tlsOpts.host;
@@ -572,6 +574,21 @@ export function buildAgentForProxyUrl(proxyUrl, targetProtocol = 'https:') {
 }
 export class ProxyAgentFactory {
     accountPool = new Map();
+    http2Pool;
+    constructor(opts = {}) {
+        this.http2Pool = opts.http2Pool ?? new Http2SessionPool({
+            lookupFactory: () => createSafeDnsLookup(),
+            onInvalidateDns: (hostname) => invalidateDnsCache(hostname),
+            proxyErrorCtor: EgressProxyUnreachableError,
+            ...(opts.http2PoolOptions || {}),
+        });
+    }
+    getAccountCacheKey(account, proxy) {
+        if (account?.proxyMode === 'bound') {
+            return proxy ? `${proxy.id}|${proxy.url}` : `bound|${account.proxyId ?? 'missing'}`;
+        }
+        return 'direct';
+    }
     getAgentForAccount(account, proxy, targetProtocol = 'https:') {
         const now = Date.now();
         if (account.proxyMode === 'bound') {
@@ -586,6 +603,7 @@ export class ProxyAgentFactory {
             }
             if (existing) {
                 this.destroyEntry(existing);
+                this.http2Pool?.evictAccount?.(account.id);
             }
             const httpsAgent = buildAgentForProxyUrl(proxy.url, 'https:');
             const httpAgent = proxy.protocol === 'http' || proxy.protocol === 'https'
@@ -651,7 +669,8 @@ export class ProxyAgentFactory {
             this.accountPool.delete(k);
             evicted++;
         }
-        return { evicted, remaining: this.accountPool.size };
+        const h2Pruned = this.http2Pool?.pruneIdle?.(undefined, now);
+        return { evicted, remaining: this.accountPool.size, h2Evicted: h2Pruned?.evicted ?? 0 };
     }
     getPoolStats() {
         let activeSocketEntries = 0;
@@ -660,9 +679,14 @@ export class ProxyAgentFactory {
                 activeSocketEntries++;
             }
         }
-        return { totalEntries: this.accountPool.size, activeSocketEntries };
+        return {
+            totalEntries: this.accountPool.size,
+            activeSocketEntries,
+            h2: this.http2Pool?.getStats?.() ?? null,
+        };
     }
     evictAccount(accountId) {
+        this.http2Pool?.evictAccount?.(accountId);
         const prefix = `${accountId}::key:`;
         for (const [k, entry] of Array.from(this.accountPool.entries())) {
             if (k === accountId || k.startsWith(prefix)) {
@@ -672,6 +696,7 @@ export class ProxyAgentFactory {
         }
     }
     evictAll() {
+        this.http2Pool?.evictAll?.();
         for (const entry of this.accountPool.values()) {
             this.destroyEntry(entry);
         }

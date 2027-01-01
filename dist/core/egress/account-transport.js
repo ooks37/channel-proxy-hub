@@ -249,11 +249,14 @@ async function readAllUtf8(res, maxBytes = DEFAULT_MAX_RESPONSE_BYTES) {
         throw err;
     }
 }
-const STALE_SOCKET_ERR_RE = /socket hang up|econnreset|epipe|econnaborted|unexpected eof|ssl routines/i;
+const STALE_SOCKET_ERR_RE = /socket hang up|econnreset|epipe|econnaborted|unexpected eof|ssl routines|goaway|err_http2|nghttp2|stream closed before headers|session closed/i;
 const PRE_CONNECT_RETRY_RE = /econnreset|etimedout|eai_again|enetunreach|ehostunreach|epipe|socket hang up|ssl routines/i;
+const H2_PROTOCOL_FALLBACK_RE = /err_http2_session_error|err_http2_stream_error|protocol_error|enhance_your_calm|http_1_1_required|rstcode=13|rstcode=1\b/i;
 function isRetryableStaleKeepAliveError(err, signal) {
     if (!err || signal?.aborted || err.name === 'AbortError')
         return false;
+    if (err._h2RefusedStream)
+        return true;
     const rawMsg = `${String(err.message || '')} ${String(err.causeError?.message || '')} ${String(err.code || '')} ${String(err.causeError?.code || '')}`;
     if (err._reusedSocket) {
         return STALE_SOCKET_ERR_RE.test(rawMsg);
@@ -263,6 +266,12 @@ function isRetryableStaleKeepAliveError(err, signal) {
         return PRE_CONNECT_RETRY_RE.test(rawMsg);
     }
     return false;
+}
+function isH2ProtocolFallbackError(err, signal) {
+    if (!err || signal?.aborted || err.name === 'AbortError')
+        return false;
+    const rawMsg = `${String(err.message || '')} ${String(err.causeError?.message || '')} ${String(err.code || '')} ${String(err.causeError?.code || '')}`;
+    return H2_PROTOCOL_FALLBACK_RE.test(rawMsg);
 }
 export class AccountTransport {
     agentFactory;
@@ -276,10 +285,15 @@ export class AccountTransport {
         const targetProto = parsed.protocol === 'http:' ? 'http:' : 'https:';
         const proxy = account.proxyMode === 'bound' ? this.resolveProxy(account) : null;
         const agent = this.agentFactory.getAgentForAccount(account, proxy, targetProto);
+        const proxyCacheKey = typeof this.agentFactory.getAccountCacheKey === 'function'
+            ? this.agentFactory.getAccountCacheKey(account, proxy)
+            : (proxy ? `${proxy.id}|${proxy.url}` : 'direct');
         return {
             agent,
             isBound: account.proxyMode === 'bound',
             proxyLabel: proxy ? `${proxy.label} (${proxy.protocol}://${proxy.host}:${proxy.port})` : 'direct',
+            proxyCacheKey,
+            parsed,
         };
     }
     async sendWithStaleSocketRetry(account, options) {
@@ -305,7 +319,45 @@ export class AccountTransport {
                 };
             }
         }
-        const { agent, isBound, proxyLabel } = this.resolveAgentForAccount(account, effectiveOptions.url);
+        const { agent, isBound, proxyLabel, proxyCacheKey, parsed } = this.resolveAgentForAccount(account, effectiveOptions.url);
+        const h2Pool = this.agentFactory?.http2Pool;
+        if (h2Pool && h2Pool.shouldTryH2(account?.id, proxyCacheKey, parsed, effectiveOptions)) {
+            try {
+                const h2Out = await h2Pool.request(account?.id, proxyCacheKey, effectiveOptions, agent, isBound, proxyLabel);
+                if (!h2Out.fallbackHttp1 && h2Out.res) {
+                    return h2Out.res;
+                }
+            }
+            catch (err) {
+                if (isH2ProtocolFallbackError(err, effectiveOptions.signal)) {
+                    h2Pool.markH1Only(h2Pool.makePoolKey(account?.id, proxyCacheKey, parsed.origin));
+                    h2Pool.evictBucketSessions(account?.id, proxyCacheKey, parsed.origin);
+                    // Fall through to HTTP/1.1 keep-alive below
+                }
+                else if (isRetryableStaleKeepAliveError(err, effectiveOptions.signal)) {
+                    h2Pool.evictBucketSessions(account?.id, proxyCacheKey, parsed.origin);
+                    try {
+                        const retryOut = await h2Pool.request(account?.id, proxyCacheKey, effectiveOptions, agent, isBound, proxyLabel);
+                        if (!retryOut.fallbackHttp1 && retryOut.res) {
+                            return retryOut.res;
+                        }
+                    }
+                    catch (retryErr) {
+                        if (isH2ProtocolFallbackError(retryErr, effectiveOptions.signal)) {
+                            h2Pool.markH1Only(h2Pool.makePoolKey(account?.id, proxyCacheKey, parsed.origin));
+                            h2Pool.evictBucketSessions(account?.id, proxyCacheKey, parsed.origin);
+                            // Fall through to HTTP/1.1 keep-alive below
+                        }
+                        else {
+                            throw retryErr;
+                        }
+                    }
+                }
+                else {
+                    throw err;
+                }
+            }
+        }
         try {
             return await sendRawHttp(effectiveOptions.url, effectiveOptions, agent, isBound, proxyLabel);
         }
