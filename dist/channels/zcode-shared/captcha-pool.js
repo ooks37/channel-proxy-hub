@@ -1,6 +1,7 @@
 const TOKEN_TTL_MS = 120_000;
 const POOL_MAX = 500;
 const PENDING_CLAIM_TTL_MS = 6 * 3600_000;
+const PENDING_CLAIMS_META_KEY = 'zcode_pending_claims_v1';
 function normalizeBucket(region) {
     const r = String(region || '').trim().toLowerCase();
     if (r === 'intl' || r === 'ga' || r === 'sgp' || r === 'global')
@@ -25,20 +26,84 @@ function createBucket() {
     };
 }
 class ZCodeCaptchaPool {
+    db = null;
     buckets = {
         cn: createBucket(),
         intl: createBucket(),
     };
+    attachDb(db) {
+        this.db = db || null;
+        if (!this.db?.prepare) return;
+        try {
+            const row = this.db.prepare('SELECT value FROM app_meta WHERE key = ?').get(PENDING_CLAIMS_META_KEY);
+            if (!row?.value) return;
+            const arr = JSON.parse(row.value);
+            if (!Array.isArray(arr)) return;
+            const now = Date.now();
+            for (const item of arr) {
+                if (!item?.planId || !item?.channelId) continue;
+                if (now - Number(item.lastSeenAt || 0) > PENDING_CLAIM_TTL_MS) continue;
+                const bucket = item.region === 'intl' || item.channelId === 'zcode-intl' ? 'intl' : 'cn';
+                const accs = Array.isArray(item.accountIds) ? item.accountIds.map(String).filter(Boolean) : [];
+                if (accs.length === 0) continue;
+                const key = `${item.channelId}:${item.planId}`;
+                this.buckets[bucket].pendingClaims.set(key, {
+                    channelId: String(item.channelId),
+                    region: bucket,
+                    planId: String(item.planId),
+                    planName: String(item.planName || item.planId),
+                    activityId: item.activityId === 'weekly_claim' ? 'weekly_claim' : 'daily_claim',
+                    campaignId: String(item.campaignId || ''),
+                    accountIds: new Set(accs),
+                    discoveredAt: Number(item.discoveredAt || now),
+                    lastSeenAt: Number(item.lastSeenAt || now),
+                });
+            }
+        } catch {
+            // best-effort hydration
+        }
+    }
+    _persistPendingClaims() {
+        if (!this.db?.prepare) return;
+        try {
+            const list = [];
+            for (const b of [this.buckets.cn, this.buckets.intl]) {
+                for (const entry of b.pendingClaims.values()) {
+                    if (entry.accountIds.size === 0) continue;
+                    list.push({
+                        channelId: entry.channelId,
+                        region: entry.region,
+                        planId: entry.planId,
+                        planName: entry.planName,
+                        activityId: entry.activityId || 'daily_claim',
+                        campaignId: entry.campaignId || '',
+                        accountIds: Array.from(entry.accountIds),
+                        discoveredAt: entry.discoveredAt,
+                        lastSeenAt: entry.lastSeenAt,
+                    });
+                }
+            }
+            this.db.prepare('INSERT OR REPLACE INTO app_meta (key, value) VALUES (?, ?)').run(
+                PENDING_CLAIMS_META_KEY,
+                JSON.stringify(list),
+            );
+        } catch {
+            // best-effort persistence
+        }
+    }
     pruneExpired(b, now = Date.now()) {
         while (b.queue.length > 0 && now - b.queue[0].mintedAt > TOKEN_TTL_MS) {
             b.queue.shift();
             b.stale++;
         }
+        let prunedPending = false;
         for (const [k, entry] of b.pendingClaims.entries()) {
             if (now - entry.lastSeenAt > PENDING_CLAIM_TTL_MS || entry.accountIds.size === 0) {
                 b.pendingClaims.delete(k);
+                prunedPending = true;
             }
         }
+        if (prunedPending) this._persistPendingClaims();
     }
     isRequired(region = 'cn') {
         if (['1', 'true', 'yes', 'on'].includes(String(process.env.ZCODE_REQUIRE_CAPTCHA || '').toLowerCase())) {
@@ -117,6 +182,7 @@ class ZCodeCaptchaPool {
             entry.accountIds.add(String(info.accountId));
         }
         entry.lastSeenAt = now;
+        this._persistPendingClaims();
     }
     clearPendingClaims(region) {
         const targets = region ? [this.buckets[region]] : [this.buckets.cn, this.buckets.intl];
@@ -126,6 +192,7 @@ class ZCodeCaptchaPool {
             cleared += b.pendingClaims.size;
             b.pendingClaims.clear();
         }
+        if (cleared > 0) this._persistPendingClaims();
         return cleared;
     }
     resolvePendingClaim(channelId, planId, accountId) {
@@ -144,6 +211,7 @@ class ZCodeCaptchaPool {
         if (entry.accountIds.size === 0) {
             b.pendingClaims.delete(key);
         }
+        this._persistPendingClaims();
     }
     getPendingClaims(region) {
         const now = Date.now();

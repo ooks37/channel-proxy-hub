@@ -42,6 +42,7 @@ import { ProtocolSyncManager } from './core/disguise/protocol-sync-manager.js';
 import { GatewayResponseCache } from './core/cache/response-cache.js';
 import { ChannelScheduler } from './core/scheduler/channel-scheduler.js';
 import { AccountQuarantineManager } from './core/scheduler/account-quarantine.js';
+import { zcodeCaptchaPool } from './channels/zcode-shared/captcha-pool.js';
 import { RemoteLoginManager } from './core/auth/remote-login-manager.js';
 import { initAdminAuthSalt, registerAdminAuthRoutes, verifyAdminRequest } from './core/auth/admin-auth.js';
 import { createChannelRegistry } from './channels/registry.js';
@@ -173,6 +174,33 @@ export async function buildApp(options = {}) {
         }
         setMetaSentinel('media_models_backfill_v1290');
         setMetaSentinel('media_models_backfill_v1310');
+    }
+    // Persist/hydrate ZCode pending 3007 gift claims across PM2 restarts (non-memory DBs)
+    if (dbPath && dbPath !== ':memory:') {
+        zcodeCaptchaPool.attachDb(db);
+    }
+    // One-time idempotent migration (v1.38.0): unify legacy split ZCode check-in & gift-claim crons
+    // so both zcode-cn & zcode-intl run unified multi-window checkin+gift-claim schedules automatically
+    if (!hasMetaSentinel('zcode_unified_checkin_claim_v1380')) {
+        const zcDefaults = {
+            'zcode-cn': { oldCheckins: ['58 18 * * *', '1 19 * * *'], nextCron: '1,31 10,19,20 * * *', oldClaims: ['1,31 10,19 * * *', '5 10,19 * * *'] },
+            'zcode-intl': { oldCheckins: ['1 19 * * *', '3 19 * * *'], nextCron: '5,35 10,19,20 * * *', oldClaims: ['6 19 * * *', '5,35 10,19 * * *'] },
+        };
+        for (const [cid, spec] of Object.entries(zcDefaults)) {
+            const cfg = configRepo.getOrCreate(cid);
+            if (!cfg) continue;
+            const patch = {};
+            if (spec.oldCheckins.includes(String(cfg.checkinCron || '').trim())) {
+                patch.checkinCron = spec.nextCron;
+            }
+            if (spec.oldClaims.includes(String(cfg.claimCron || '').trim())) {
+                patch.claimCron = spec.nextCron;
+            }
+            if (Object.keys(patch).length > 0) {
+                configRepo.update(cid, patch);
+            }
+        }
+        setMetaSentinel('zcode_unified_checkin_claim_v1380');
     }
     // Seed a starter DeepSeek V4.1 Flash cross-channel route once on initial install
     if (!hasMetaSentinel('initial_global_route_seeded')) {

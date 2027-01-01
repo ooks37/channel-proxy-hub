@@ -169,6 +169,20 @@ export function registerAdminChannelActivityRoutes(app, deps, helpers) {
         activityPreviewCache.delete(channelId);
         return { channelId, steps };
     });
+    app.post('/api/channels/:channelId/activities/run-daily-all', async (req, reply) => {
+        const channelId = assertChannelId(req, reply);
+        if (!channelId) return;
+        const body = req.body || {};
+        const onlyPending = body.onlyPending !== false && !body.force;
+        const accountIds = Array.isArray(body.accountIds) ? body.accountIds.map((x) => String(x || '').trim()).filter(Boolean) : undefined;
+        const steps = await deps.scheduler.runChannelDailyAll(channelId, {
+            isScheduled: false,
+            onlyPending,
+            ...(accountIds && accountIds.length > 0 ? { onlyAccountIds: accountIds } : {}),
+        });
+        activityPreviewCache.delete(channelId);
+        return { channelId, onlyPending, steps };
+    });
     app.post('/api/channels/:channelId/activities/:activityId/run', async (req, reply) => {
         const channelId = assertChannelId(req, reply);
         if (!channelId)
@@ -298,7 +312,7 @@ export function registerAdminChannelActivityRoutes(app, deps, helpers) {
             if (res.success && !res.data?.skipped) {
                 deps.quarantineManager?.recordLiveGatewaySuccess?.(account.id);
             }
-            if (actSpec?.category === 'checkin' || activityId.includes('checkin')) {
+            if (actSpec?.category === 'checkin' || activityId.includes('checkin') || (channelId.startsWith('zcode-') && activityId === 'daily_claim')) {
                 deps.accountRepo.update(channelId, account.id, {
                     checkinState: {
                         ...account.checkinState,
@@ -383,7 +397,7 @@ export function registerAdminChannelActivityRoutes(app, deps, helpers) {
                     activityId,
                 });
             }
-            if (actSpec?.category === 'checkin' || activityId.includes('checkin')) {
+            if (actSpec?.category === 'checkin' || activityId.includes('checkin') || (channelId.startsWith('zcode-') && activityId === 'daily_claim')) {
                 deps.accountRepo.update(channelId, account.id, {
                     checkinState: {
                         ...account.checkinState,

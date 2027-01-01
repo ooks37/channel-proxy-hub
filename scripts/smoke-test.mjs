@@ -2279,12 +2279,12 @@ test('4-Track Activity Lifecycle: separate task policies for daily / recurring-w
         assert.equal(racBody.scheduleStatus.taskPlan.oneTime.length, 1);
         assert.equal(racBody.scheduleStatus.taskPlan.oneTime[0].activityId, 'first_login_grant');
 
-        // 2. ZCode CN: daily report_activation + daily_claim + independent weekly_claim cron
+        // 2. ZCode CN: unified daily_claim primary checkin (includes report_activation) + independent weekly_claim cron
         const zcRec = await app.inject({ method: 'POST', url: '/api/channels/zcode-cn/activities/apply-recommended', payload: {} });
         assert.equal(zcRec.statusCode, 200);
         const zcBody = zcRec.json();
         assert.equal(zcBody.config.autoCheckinEnabled, true);
-        assert.equal(zcBody.config.autoClaimEnabled, true);
+        assert.equal(zcBody.scheduleStatus.jobs.find((j) => j.kind === 'checkin')?.activityId, 'daily_claim');
         assert.ok((zcBody.config.extraSchedules || []).some((x) => x.activityId === 'weekly_claim' && x.enabled === true));
         assert.ok(zcBody.scheduleStatus.taskPlan.recurring.some((x) => x.activityId === 'weekly_claim' && x.boundJob));
 
@@ -11837,4 +11837,80 @@ test("Test 121: v1.37.0 unified 401/risk/proxy account diagnosis, HTML 401 quara
     assert.ok(proViews.includes("风控 / 401 隔断池与异常账号监控"), "cph-pro-views.js missing v1.37.0 monitor banner");
     assert.ok(proViews.includes("401 / 风控"), "cph-pro-views.js missing 401/风控 filter chip");
     assert.ok(mainBundle.includes("401/风控"), "index-BFEKiyvp.js missing 401/风控 badge/filter");
+});
+
+test("Test 122: v1.38.0 unified ZCode checkin+gift-claim primary task, persistent 3007 pending queue, cron migration & unified run-daily-all / run-checkins", async () => {
+    const fsMod = await import("node:fs");
+    const { default: Database } = await import("better-sqlite3");
+    const { classifyActivity, getPrimaryCheckinActivity } = await import("../dist/core/scheduler/activity-catalog.js");
+    const { zcodeCaptchaPool } = await import("../dist/channels/zcode-shared/captcha-pool.js");
+
+    // 1. ZCode CN & Intl unify daily_claim as primary checkin & fold report_activation into it
+    for (const cid of ["zcode-cn", "zcode-intl"]) {
+        const dc = classifyActivity(cid, { id: "daily_claim", category: "claim" });
+        const ra = classifyActivity(cid, { id: "report_activation", category: "checkin" });
+        assert.equal(dc.scheduleKind, "daily_checkin");
+        assert.equal(dc.isPrimaryCheckin, true);
+        assert.equal(ra.includedInPrimaryCheckin, true);
+    }
+
+    // 2. Boot migration upgrades legacy split ZCode crons & persists/hydrates 3007 pending claims across restarts
+    const tmpDir = fsMod.mkdtempSync(path.join(os.tmpdir(), "cph-smoke-v138-"));
+    const dbPath = path.join(tmpDir, "hub.db");
+    let app1 = null;
+    let app2 = null;
+    try {
+        // Seed legacy split config before booting v1.38.0
+        app1 = await buildApp({ dbPath, disableScheduler: true });
+        await app1.close();
+        app1 = null;
+        const rawDb = new Database(dbPath);
+        rawDb.prepare("DELETE FROM app_meta WHERE key = 'zcode_unified_checkin_claim_v1380'").run();
+        rawDb.prepare("UPDATE channel_configs SET checkin_cron = '58 18 * * *', claim_cron = '1,31 10,19 * * *' WHERE channel_id = 'zcode-cn'").run();
+        rawDb.prepare("UPDATE channel_configs SET checkin_cron = '1 19 * * *', claim_cron = '6 19 * * *' WHERE channel_id = 'zcode-intl'").run();
+        rawDb.close();
+
+        app2 = await buildApp({ dbPath, disableScheduler: true });
+        const cnCfg = (await app2.inject({ method: "GET", url: "/api/channels/zcode-cn" })).json();
+        const intlCfg = (await app2.inject({ method: "GET", url: "/api/channels/zcode-intl" })).json();
+        assert.equal(cnCfg.config.checkinCron, "1,31 10,19,20 * * *");
+        assert.equal(intlCfg.config.checkinCron, "5,35 10,19,20 * * *");
+        assert.equal(intlCfg.config.claimCron, "5,35 10,19,20 * * *");
+
+        // Primary checkin activity for zcode-cn is daily_claim
+        const cnActs = (await app2.inject({ method: "GET", url: "/api/channels/zcode-cn/activities" })).json();
+        assert.equal(cnActs.scheduleStatus.jobs.find((j) => j.kind === "checkin")?.activityId, "daily_claim");
+
+        // Pending 3007 claim persists to SQLite and rehydrates on attachDb
+        zcodeCaptchaPool.clearPendingClaims();
+        zcodeCaptchaPool.recordPendingClaim({
+            channelId: "zcode-cn",
+            region: "cn",
+            planId: "zcode-persist-plan",
+            planName: "持久化测试礼包",
+            activityId: "daily_claim",
+            accountId: "acc-p1",
+        });
+        const checkDb = new Database(dbPath, { readonly: true });
+        const metaRow = checkDb.prepare("SELECT value FROM app_meta WHERE key = 'zcode_pending_claims_v1'").get();
+        assert.ok(metaRow && metaRow.value.includes("zcode-persist-plan"), "pending claims must persist in SQLite app_meta");
+        checkDb.close();
+        zcodeCaptchaPool.clearPendingClaims();
+
+        // Unified channel endpoint POST /api/channels/workbuddy-cn/activities/run-daily-all exists and returns 200
+        const dailyAllRes = await app2.inject({ method: "POST", url: "/api/channels/workbuddy-cn/activities/run-daily-all", payload: { onlyPending: true } });
+        assert.equal(dailyAllRes.statusCode, 200);
+        assert.ok(Array.isArray(dailyAllRes.json().steps));
+    } finally {
+        zcodeCaptchaPool.attachDb(null);
+        if (app1) await app1.close();
+        if (app2) await app2.close();
+        fsMod.rmSync(tmpDir, { recursive: true, force: true });
+    }
+
+    // 3. UI markers in cph-activities-v2.js and cph-pro-views.js
+    const actV2 = fsMod.readFileSync(new URL("../dist/web/assets/cph-activities-v2.js", import.meta.url), "utf8");
+    const proViews = fsMod.readFileSync(new URL("../dist/web/assets/cph-pro-views.js", import.meta.url), "utf8");
+    assert.ok(actV2.includes("一键签到领礼包") && actV2.includes("签到日活 + 每日/活动/周末礼包已合一"));
+    assert.ok(proViews.includes("一键签到领礼包"));
 });

@@ -1,4 +1,5 @@
-import { buildGlobalActivityCatalog, getPrimaryCheckinActivity, isSkippedActivity } from '../core/scheduler/activity-catalog.js';
+import { classifyActivity, buildGlobalActivityCatalog, getPrimaryCheckinActivity, isSkippedActivity, isWithinScheduleWindow } from '../core/scheduler/activity-catalog.js';
+import { getDailySuiteActivities } from '../core/scheduler/channel-scheduler.js';
 import { diagnoseAccountStatus, summarizeDiagnoses } from '../core/scheduler/account-diagnosis.js';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -1053,6 +1054,7 @@ export function registerAdminGlobalResourceRoutes(app, deps) {
             ? new Set(body.channelIds.map(String))
             : null;
         const onlyPending = body.onlyPending !== false && !body.force;
+        const includeDailySuite = body.includeDailySuite !== false;
         const results = [];
         let triggeredChannels = 0;
         let totalSucceeded = 0;
@@ -1060,55 +1062,84 @@ export function registerAdminGlobalResourceRoutes(app, deps) {
         let skippedAlreadyDone = 0;
         let totalSkipped = 0;
         let totalDeferred = 0;
+        const now = Date.now();
         for (const cid of CHANNEL_IDS) {
             if (filterCids && !filterCids.has(cid))
                 continue;
             const pod = deps.registry[cid];
+            if (!pod)
+                continue;
             const checkinAct = getPrimaryCheckinActivity(pod);
-            if (!checkinAct)
+            const suiteActs = includeDailySuite ? getDailySuiteActivities(pod) : [];
+            const cfg = includeDailySuite && deps.configRepo?.getOrCreate ? deps.configRepo.getOrCreate(cid) : null;
+            const extraDailyActs = includeDailySuite && cfg?.extraSchedules?.length
+                ? cfg.extraSchedules
+                    .filter((ex) => ex?.enabled && ex.activityId && isWithinScheduleWindow(ex, now))
+                    .map((ex) => (pod.meta.activities || []).find((a) => a.id === ex.activityId))
+                    .filter((a) => {
+                        if (!a) return false;
+                        const m = classifyActivity(cid, a);
+                        return m.scheduleKind === 'daily_checkin' || (m.scheduleKind === 'scheduled_recurring' && m.frequency === 'daily');
+                    })
+                : [];
+            const orderedActs = [];
+            const seenActIds = new Set();
+            for (const a of [checkinAct, ...suiteActs, ...extraDailyActs]) {
+                if (!a || !a.id || seenActIds.has(a.id)) continue;
+                seenActIds.add(a.id);
+                orderedActs.push(a);
+            }
+            if (orderedActs.length === 0)
                 continue;
             const enabledAccounts = deps.accountRepo.listByChannel(cid).filter((a) => a.enabled);
             if (!enabledAccounts.length)
                 continue;
             const latestByAcc = onlyPending ? (deps.statsRepo.getLatestActivitiesByChannel?.(cid) || {}) : {};
-            const targetIds = enabledAccounts
-                .filter((a) => {
-                    if (!onlyPending)
+            let channelTriggered = false;
+            for (const act of orderedActs) {
+                const targetIds = enabledAccounts
+                    .filter((a) => {
+                        if (!onlyPending)
+                            return true;
+                        const last = latestByAcc[a.id]?.[act.id];
+                        if (last?.isToday && isSkippedActivity(last) && !last?.rawDetail?.windowNotOpen) { totalSkipped++; return false; }
+                        if (last && (last.isTodaySuccess || (last.isToday && last.success))) {
+                            skippedAlreadyDone++;
+                            return false;
+                        }
                         return true;
-                    const last = latestByAcc[a.id]?.[checkinAct.id];
-                    if (last?.isToday && isSkippedActivity(last)) { totalSkipped++; return false; }
-                    if (last && (last.isTodaySuccess || (last.isToday && last.success))) {
-                        skippedAlreadyDone++;
-                        return false;
-                    }
-                    return true;
-                })
-                .map((a) => a.id);
-            if (!targetIds.length)
-                continue;
-            triggeredChannels++;
-            if (deps.scheduler?.runBatchActivity) {
-                const batchRes = await deps.scheduler.runBatchActivity(cid, checkinAct.id, {}, {
-                    onlyAccountIds: targetIds,
-                    onlyPending,
-                    isScheduled: false,
-                });
-                const okCnt = batchRes.filter(r => r.success && !r.skipped).length;
-                const skipped = batchRes.filter(r => r.skipped).length;
-                const deferred = Math.max(0, targetIds.length - batchRes.length);
-                const failCnt = batchRes.length - okCnt - skipped;
-                totalSkipped += skipped;
-                totalDeferred += deferred;
-                totalSucceeded += okCnt;
-                totalFailed += failCnt;
-                results.push({
-                    channelId: cid,
-                    channelName: pod.meta.name,
-                    activityId: checkinAct.id,
-                    total: batchRes.length, skipped, deferred,
-                    succeeded: okCnt,
-                    failed: failCnt,
-                });
+                    })
+                    .map((a) => a.id);
+                if (!targetIds.length)
+                    continue;
+                if (!channelTriggered) {
+                    channelTriggered = true;
+                    triggeredChannels++;
+                }
+                if (deps.scheduler?.runBatchActivity) {
+                    const batchRes = await deps.scheduler.runBatchActivity(cid, act.id, {}, {
+                        onlyAccountIds: targetIds,
+                        onlyPending,
+                        isScheduled: false,
+                    });
+                    const okCnt = batchRes.filter(r => r.success && !r.skipped).length;
+                    const skipped = batchRes.filter(r => r.skipped).length;
+                    const deferred = Math.max(0, targetIds.length - batchRes.length);
+                    const failCnt = batchRes.length - okCnt - skipped;
+                    totalSkipped += skipped;
+                    totalDeferred += deferred;
+                    totalSucceeded += okCnt;
+                    totalFailed += failCnt;
+                    results.push({
+                        channelId: cid,
+                        channelName: pod.meta.name,
+                        activityId: act.id,
+                        activityName: act.name,
+                        total: batchRes.length, skipped, deferred,
+                        succeeded: okCnt,
+                        failed: failCnt,
+                    });
+                }
             }
         }
         return {

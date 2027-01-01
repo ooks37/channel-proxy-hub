@@ -60,6 +60,15 @@ export function describeCronZh(expr) {
       if (step > 0) return `每隔 ${step} 分钟`;
     }
     if (hrNum !== null && minNum !== null) return `每天 ${pad2(hrNum)}:${pad2(minNum)}`;
+    if (/^\d+(,\d+)*$/.test(hr) && /^\d+(,\d+)*$/.test(min)) {
+      const hrs = hr.split(',').map((h) => pad2(Number(h)));
+      const mins = min.split(',').map((m) => pad2(Number(m)));
+      const slots = [];
+      for (const hh of hrs) {
+        for (const mm of mins) slots.push(`${hh}:${mm}`);
+      }
+      if (slots.length <= 8) return `每天 ${slots.join(' / ')}`;
+    }
   }
   if (dom === '*' && mon === '*' && dow !== '*' && hrNum !== null && minNum !== null) {
     const names = dow.split(',').map((d) => {
@@ -706,6 +715,29 @@ export function create_ActivitiesTabProV2() {
         }
       }
 
+      async function runDailyAllNow() {
+        if (runningKey.value) return;
+        runningKey.value = '__daily_all__';
+        try {
+          const res = await api(`/api/channels/${props.channelMeta.id}/activities/run-daily-all`, {
+            method: 'POST',
+            body: JSON.stringify({ onlyPending: true }),
+            timeoutMs: 180000,
+          });
+          const steps = res.steps || [];
+          const totalRuns = steps.reduce((s, x) => s + (x.results?.length || 0), 0);
+          const okRuns = steps.reduce((s, x) => s + (x.results || []).filter((r) => r.success).length, 0);
+          const skippedRuns = steps.reduce((s, x) => s + (x.results || []).filter((r) => r.skipped).length, 0);
+          emit('notify', `一站式签到领礼包完成：${steps.length} 项任务，成功 ${okRuns}/${totalRuns}${skippedRuns ? `（跳过 ${skippedRuns}）` : ''}`);
+          await loadActivities();
+          emit('refresh');
+        } catch (err) {
+          emit('notify', err?.message || '一键签到领礼包失败', 'error');
+        } finally {
+          runningKey.value = '';
+        }
+      }
+
       async function runDailySuiteNow() {
         if (runningKey.value) return;
         runningKey.value = '__daily_suite__';
@@ -914,9 +946,11 @@ export function create_ActivitiesTabProV2() {
               uncfgCount > 0
                 ? h('button', { type: 'button', class: 'btn primary sm', disabled: applyingRec.value, onClick: applyRecommendedPlan }, [h(Icon, { name: 'zap', size: 13 }), applyingRec.value ? ' 配置中...' : ` 一键按类型配齐推荐定时 (${uncfgCount})`])
                 : null,
-              pAct && pSum.pending > 0
-                ? h('button', { type: 'button', class: uncfgCount > 0 ? 'btn sm' : 'btn primary sm', disabled: Boolean(runningKey.value) || pSum.total === 0, onClick: () => runActivity(pAct, { onlyPending: true }) }, [h(Icon, { name: 'check', size: 13 }), runningKey.value === `${pAct.id}:pending` ? ' 补签中...' : ` 补签今日 (${pSum.pending})`])
-                : null,
+              pAct && !isZCode.value && suiteJob.value
+                ? h('button', { type: 'button', class: uncfgCount > 0 ? 'btn sm' : 'btn primary sm', disabled: Boolean(runningKey.value) || pSum.total === 0, onClick: runDailyAllNow }, [h(Icon, { name: 'check', size: 13 }), runningKey.value === '__daily_all__' ? ' 签到领礼包中...' : ' 一键签到领礼包'])
+                : (pAct && pSum.pending > 0
+                    ? h('button', { type: 'button', class: uncfgCount > 0 ? 'btn sm' : 'btn primary sm', disabled: Boolean(runningKey.value) || pSum.total === 0, onClick: () => runActivity(pAct, { onlyPending: true }) }, [h(Icon, { name: 'check', size: 13 }), runningKey.value === `${pAct.id}:pending` ? ' 执行中...' : (isZCode.value ? ` 一键签到领礼包 (${pSum.pending})` : ` 补签今日 (${pSum.pending})`)])
+                    : null),
               pAct && pSum.failedIds.length > 0
                 ? h('button', { type: 'button', class: 'btn danger sm', disabled: Boolean(runningKey.value), onClick: () => runActivity(pAct, { accountIds: pSum.failedIds }) }, `重试失败 (${pSum.failedIds.length})`)
                 : null,
@@ -955,7 +989,7 @@ export function create_ActivitiesTabProV2() {
                       h('span', { class: wt(['pill', readyCnt > 0 ? 'green' : 'slate']), style: { 'font-size': '11px' } }, `验证池 ${readyCnt} 枚 · ${cfgRegion}`),
                       pending.length > 0
                         ? h('span', { class: 'pill red', style: { 'font-size': '11px' } }, `待验证礼包：${pending.map((p) => `${p.planName || p.planId} (${p.accountCount}号)`).join('、')}`)
-                        : h('span', { class: 'text-muted', style: { 'font-size': '11.5px' } }, '支持无痕优先验证 + 多号连续补领；未开窗不锁当天后续定时'),
+                        : h('span', { class: 'text-muted', style: { 'font-size': '11.5px' } }, '签到日活 + 每日/活动/周末礼包已合一，按多窗口自动探测领取；待领队列持久化防重启丢失'),
                       zcodeClaimProgress.value
                         ? h('span', { class: 'pill blue', style: { 'font-size': '11px' } }, zcodeClaimProgress.value)
                         : null,

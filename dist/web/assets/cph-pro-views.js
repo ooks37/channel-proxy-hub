@@ -1,10 +1,10 @@
-import { quotaLines, quotaWindow } from './cph-quota-windows.js?v=1.37.0';
-import { AddRoute } from './cph-add-route.js?v=1.37.0';
-import { healthPanel } from './cph-update-health.js?v=1.37.0';
-import { createVisibility } from './cph-visibility.js?v=1.37.0';
+import { quotaLines, quotaWindow } from './cph-quota-windows.js?v=1.38.0';
+import { AddRoute } from './cph-add-route.js?v=1.38.0';
+import { healthPanel } from './cph-update-health.js?v=1.38.0';
+import { createVisibility } from './cph-visibility.js?v=1.38.0';
 /* Auto-compiled via @vue/compiler-sfc 3.5.46 */
-import { create_CreditTokenRatioTab } from './cph-ratio-calc.js?v=1.37.0';
-export { create_GlobalRouterView } from './cph-router-pro.js?v=1.37.0';
+import { create_CreditTokenRatioTab } from './cph-ratio-calc.js?v=1.38.0';
+export { create_GlobalRouterView } from './cph-router-pro.js?v=1.38.0';
 // ── Shared UX helpers (single source for version / units / danger confirms / skeleton / pager) ──
 function checkinOutcome(res) {
   return `本次成功 ${res.totalSucceeded || 0} · 今日已完成 ${res.skippedAlreadyDone || 0} · 无活动或不适用 ${res.totalSkipped || 0} · 暂缓 ${res.totalDeferred || 0} · 失败 ${res.totalFailed || 0}`;
@@ -2080,7 +2080,7 @@ function __render__(_ctx, _cache, $props, $setup, $data, $options) {
                 name: "check",
                 size: 14
               }),
-              _createTextVNode(" " + _toDisplayString($setup.runningCheckins ? ' 补签中...' : ' 一键补签'), 1)
+              _createTextVNode(" " + _toDisplayString($setup.runningCheckins ? ' 签到领礼包中...' : ' 一键签到领礼包'), 1)
             ]),
             _createElementVNode("button", {
               type: "button",
@@ -2639,7 +2639,7 @@ function __render__(_ctx, _cache, $props, $setup, $data, $options) {
                           _createElementVNode("div", { class: "panel-header" }, [
                             _createElementVNode("div", null, [
                               _createElementVNode("div", { class: "panel-title" }, "定时签到与续航调度 (" + _toDisplayString($setup.automationChannels.length) + " 个有号专区)", 1),
-                              _createElementVNode("div", { class: "panel-subtitle" }, "可直接在首页开启专区定时签到或一键补签今日待办")
+                              _createElementVNode("div", { class: "panel-subtitle" }, "一键联动执行全渠道每日主签到与日常礼包套件（含 ZCode 签到领礼包、WorkBuddy 成长/连登等）")
                             ]),
                             _createElementVNode("button", {
                               type: "button",

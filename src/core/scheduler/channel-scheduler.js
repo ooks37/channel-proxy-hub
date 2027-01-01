@@ -9,6 +9,7 @@ import { CHANNEL_IDS } from '../../types/channel.js';
 import { redactProxyUrl } from '../egress/proxy-agent-factory.js';
 import { classifyActivity, getPrimaryCheckinActivity, isWithinScheduleWindow, isSkippedActivity } from './activity-catalog.js';
 import { sanitizeDiagnosticMessage } from './account-diagnosis.js';
+import { zcodeCaptchaPool } from '../../channels/zcode-shared/captcha-pool.js';
 const TRAE_IAT_REFRESH_AGE_MS = 15 * 86400_000; // 15 days
 const TRAE_EXPIRY_LEAD_MS = 24 * 3600_000; // 24 hours
 const WORKBUDDY_EXPIRY_LEAD_MS = 5 * 86400_000; // 5 days (protect AT & RT before simultaneous expiry)
@@ -95,7 +96,7 @@ export function isRetryableScheduledFailure(msg) {
         return false;
     return /\b5\d\d\b|\b429\b|HTTP 5\d\d|temporarily unavailable|service unavailable|bad gateway|gateway timeout|请求超时|超时|请稍后重试|timeout|timed\s*out|ETIMEDOUT|ECONNRESET|ECONNREFUSED|ECONNABORTED|EHOSTUNREACH|ENETUNREACH|ENOTFOUND|EAI_AGAIN|EPIPE|socket hang up|fetch failed|出站失败|network|aborted|繁忙|稍后|TLS|socket|connection closed/i.test(s);
 }
-function getDailySuiteActivities(pod) {
+export function getDailySuiteActivities(pod) {
     const cid = pod?.meta?.id || '';
     const acts = (pod?.meta?.activities || []).filter((a) => {
         const c = classifyActivity(cid, a);
@@ -515,7 +516,7 @@ export class ChannelScheduler {
                         const meta = classifyActivity(channelId, act);
                         const isDailyCatchupTarget = meta.scheduleKind === 'daily_checkin'
                             || (meta.scheduleKind === 'scheduled_recurring' && meta.frequency === 'daily');
-                        if (!isDailyCatchupTarget || (recoveryOnly && meta.scheduleKind !== 'daily_checkin')) continue;
+                        if (!isDailyCatchupTarget) continue;
 
                         const journalRows = this.journal.entries(channelId, now);
                         const eligibleIds = [];
@@ -1120,6 +1121,55 @@ export class ChannelScheduler {
         }
         return allResults;
     }
+    /**
+     * Unified one-stop daily check-in + gift/reward execution for a channel:
+     * runs primaryCheckin (e.g. ZCode unified daily_claim, WorkBuddy checkin) followed by
+     * daily gift suite + enabled daily extraSchedules (e.g. WorkBuddy growth/cat_travel/streak_manager).
+     */
+    async runChannelDailyAll(channelId, opts = {}) {
+        const pod = this.registry[channelId];
+        if (!pod) return [];
+        const cfg = this.configRepo.getOrCreate(channelId, {
+            checkinCron: pod.meta.defaultCheckinCron,
+            claimCron: pod.meta.defaultClaimCron,
+            defaultMaxConcurrency: pod.meta.defaultMaxConcurrency,
+        });
+        const onlyPending = opts.onlyPending !== false;
+        const primary = getPrimaryCheckinActivity(pod);
+        const suite = getDailySuiteActivities(pod);
+        const now = Date.now();
+        const extraDaily = (cfg.extraSchedules || [])
+            .filter((ex) => ex?.enabled && ex.activityId && isWithinScheduleWindow(ex, now))
+            .map((ex) => (pod.meta.activities || []).find((a) => a.id === ex.activityId))
+            .filter((a) => {
+                if (!a) return false;
+                const m = classifyActivity(channelId, a);
+                return m.scheduleKind === 'daily_checkin' || (m.scheduleKind === 'scheduled_recurring' && m.frequency === 'daily');
+            });
+
+        const ordered = [];
+        const seen = new Set();
+        for (const a of [primary, ...suite, ...extraDaily]) {
+            if (!a || !a.id || seen.has(a.id)) continue;
+            seen.add(a.id);
+            ordered.push(a);
+        }
+        const steps = [];
+        for (let i = 0; i < ordered.length; i++) {
+            const act = ordered[i];
+            if (i > 0 && !isTestEnv()) {
+                await sleep(1_200 + crypto.randomInt(0, 1_500));
+            }
+            const res = await this.runBatchActivity(channelId, act.id, undefined, {
+                isScheduled: Boolean(opts.isScheduled),
+                onlyPending,
+                ...(Array.isArray(opts.onlyAccountIds) && opts.onlyAccountIds.length > 0 ? { onlyAccountIds: opts.onlyAccountIds } : {}),
+                retryRound: 0,
+            });
+            steps.push({ activityId: act.id, activityName: act.name, results: res });
+        }
+        return steps;
+    }
     async refreshAccountLocked(channelId, pod, acc, opts) {
         if (!pod?.refreshCredentials)
             return null;
@@ -1304,7 +1354,10 @@ export class ChannelScheduler {
                 if (!acc?.enabled) continue;
                 const prior = this.journal.entries(channelId).find(e => e.activityId === activityId && e.accountId === acc.id);
                 if (opts?.retryDueAt && (prior?.state !== 'retry' || prior.dueAt !== opts.retryDueAt)) continue;
-                const allowCaptchaResume = Boolean(params?.captchaVerifyParam || params?.planId || opts?.includeCaptchaPending);
+                const zcodePoolReady = channelId.startsWith('zcode-')
+                    ? Number(zcodeCaptchaPool.getStats(channelId === 'zcode-intl' ? 'intl' : 'cn')?.ready || 0) > 0
+                    : false;
+                const allowCaptchaResume = Boolean(params?.captchaVerifyParam || params?.planId || opts?.includeCaptchaPending || zcodePoolReady);
                 if ((opts?.isScheduled || opts?.onlyPending) && prior && (['running','uncertain'].includes(prior.state) || (prior.state === 'captcha_required' && !allowCaptchaResume) || (prior.state === 'retry' && !opts.retryDueAt))) continue;
                 this.journal.set(channelId,activityId,[acc.id],{state:'running'});
                 const proxy = acc.proxyMode === 'bound' && acc.proxyId ? this.proxyRepo.getById(acc.proxyId) : null;
@@ -1404,7 +1457,7 @@ export class ChannelScheduler {
                             });
                         }
                     }
-                    const isCheckinAct = (actSpec?.category === 'checkin' && activityId !== 'get_activity_status') || activityId.includes('checkin');
+                    const isCheckinAct = (actSpec?.category === 'checkin' && activityId !== 'get_activity_status') || activityId.includes('checkin') || (channelId.startsWith('zcode-') && activityId === 'daily_claim');
                     if (isCheckinAct) {
                         this.accountRepo.update(channelId, acc.id, {
                             checkinState: {
@@ -1471,7 +1524,7 @@ export class ChannelScheduler {
                             activityId,
                         });
                     }
-                    const isCheckinActErr = (actSpec?.category === 'checkin' && activityId !== 'get_activity_status') || activityId.includes('checkin');
+                    const isCheckinActErr = (actSpec?.category === 'checkin' && activityId !== 'get_activity_status') || activityId.includes('checkin') || (channelId.startsWith('zcode-') && activityId === 'daily_claim');
                     if (isCheckinActErr) {
                         this.accountRepo.update(channelId, acc.id, {
                             checkinState: {

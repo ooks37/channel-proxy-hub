@@ -734,8 +734,10 @@ export class ZCodeActivityRunner {
         const appVer = await this.resolveAppVersion(account, params?.appVersion);
         const hasInlineCaptcha = Boolean((params?.captchaVerifyParam || '').trim());
         // Skip redundant activation report during immediate 3007 captcha retry (preserves single-use token TTL & avoids 429)
+        let activationOk = false;
         if (!hasInlineCaptcha) {
-            await this.reportActivation(account, appVer);
+            const actRes = await this.reportActivation(account, appVer);
+            activationOk = Boolean(actRes?.ok);
         }
         const explicitPlanId = (params?.planId || '').trim();
         const explicitCampaignId = (params?.campaignId || '').trim();
@@ -751,8 +753,8 @@ export class ZCodeActivityRunner {
             if (preview.notDeployed) {
                 return {
                     success: false,
-                    message: `上游当前未开放活动领取窗口（ZCode/${appVer}，HTTP 404）；如有专属活动码可在参数中手动指定 planId`,
-                    data: { windowNotOpen: true, skipped: true, notDeployed: true, appVersion: appVer },
+                    message: `${activationOk ? '每日日活已上报；' : ''}上游当前未开放活动领取窗口（ZCode/${appVer}，HTTP 404）；如有专属活动码可在参数中手动指定 planId`,
+                    data: { windowNotOpen: true, skipped: true, notDeployed: true, activationOk, appVersion: appVer },
                 };
             }
             const sortedAll = [...preview.plans].sort((a, b) => b.priority - a.priority);
@@ -780,7 +782,7 @@ export class ZCodeActivityRunner {
                     return {
                         success: true,
                         alreadyCompleted: true,
-                        message: `当前暂无新的可领活动套餐（已拥有 ${activeOwned.length} 个生效中套餐：${names}）`,
+                        message: `${activationOk ? '每日日活已上报；' : ''}当前暂无新的可领活动套餐（已拥有 ${activeOwned.length} 个生效中套餐：${names}）`,
                     };
                 }
                 const touchNote = preview.marketingError
@@ -789,9 +791,9 @@ export class ZCodeActivityRunner {
                 return {
                     success: false,
                     message: params?.periodFilter === 'weekly'
-                        ? `智谱上游当前未开放新的每周活动套餐（已按 ZCode/${appVer} 探测：${touchNote}；如有活动 planId 可手动填写）`
-                        : `智谱上游当前未开放新的免费/活动领取套餐（已按 ZCode/${appVer} 探测：${touchNote}，账号生效套餐 0 个；待官方 19:00/19:30 等活动开窗后自动探测领取）`,
-                    data: { windowNotOpen: true, skipped: true, plans: preview.plans, ownedPlans: preview.ownedPlans, appVersion: appVer, ...(preview.marketingError ? { marketingError: preview.marketingError } : {}) },
+                        ? `${activationOk ? '每日日活已上报；' : ''}智谱上游当前未开放新的每周活动套餐（已按 ZCode/${appVer} 探测：${touchNote}；如有活动 planId 可手动填写）`
+                        : `${activationOk ? '每日日活已上报；' : ''}智谱上游当前未开放新的免费/活动领取套餐（已按 ZCode/${appVer} 探测：${touchNote}，账号生效套餐 0 个；待官方 19:00/19:30/20:00 等活动开窗后自动探测领取）`,
+                    data: { windowNotOpen: true, skipped: true, activationOk, plans: preview.plans, ownedPlans: preview.ownedPlans, appVersion: appVer, ...(preview.marketingError ? { marketingError: preview.marketingError } : {}) },
                 };
             }
         }

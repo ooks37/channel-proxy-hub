@@ -26,8 +26,8 @@ export function createZCodeCnChannel(transport) {
             description: 'ZCode / 智谱国内版独立专区：zcode.z.ai 统一控制面、coding-plan / start-plan 双通道 1:1 伪装、阿里云滑块验证码池、动态端点映射与 Start Plan / 活动套餐领取',
             defaultEndpoint: ZCODE_REGIONS.cn.openaiBase,
             defaultMaxConcurrency: 1,
-            defaultCheckinCron: '58 18 * * *',
-            defaultClaimCron: '1,31 10,19 * * *',
+            defaultCheckinCron: '1,31 10,19,20 * * *',
+            defaultClaimCron: '1,31 10,19,20 * * *',
             loginModes: [
                 { id: 'poll', label: '国内版网页 CLI 轮询登录（走代理）', description: 'Linux 后端走所选代理调 zcode.z.ai/oauth/cli/init（自动补 redirect 中转页），并自动换取 bigmodel coding_key + JWT' },
                 { id: 'token', label: '手动填写 API Key / JWT', description: '同时支持 coding-plan API Key 与 start-plan/领套餐 JWT' },
@@ -49,8 +49,8 @@ export function createZCodeCnChannel(transport) {
             activities: [
                 {
                     id: 'daily_claim',
-                    name: '每日领取（Start Plan / 免费体验套餐）',
-                    description: '自动上报设备日活并探测/领取 Start Plan 或当日活动套餐（支持阿里云滑块验证码自动弹窗重试）',
+                    name: '每日签到领礼包（日活 + Start Plan / 活动 / 周末礼包）',
+                    description: '一站式执行：先上报设备日活，再探测并自动领取 Start Plan、营销弹窗与已开窗周末礼包，领完自动核对额度（遇 3007 自动落盘待领池）',
                     category: 'claim',
                     supportsBatch: true,
                     parameters: [
@@ -84,7 +84,7 @@ export function createZCodeCnChannel(transport) {
                         { key: 'appVersion', label: '客户端版本号（可选，留空自动拉取最新官方版）', type: 'text' },
                     ],
                 },
-                { id: 'report_activation', name: '上报设备日活', description: '向 zcode.z.ai 上报 app_launch + app_daily_active 设备活跃事件', category: 'checkin', supportsBatch: true },
+                { id: 'report_activation', name: '上报设备日活（已合入主签到）', description: '向 zcode.z.ai 上报 app_launch + app_daily_active（已随「每日签到领礼包」自动执行）', category: 'checkin', supportsBatch: true },
                 { id: 'rewards_summary', name: '查询奖励中心与邀请任务', description: '查询 ZCode 4.2.4 奖励中心（/api/v1/incentive/referral/summary 与奖励记录）', category: 'quota', supportsBatch: false },
                 { id: 'get_captcha_config', name: '获取阿里云验证码配置', description: '拉取国内版滑块/无痕验证码场景 ID 并同步验证码池要求状态', category: 'maintenance', supportsBatch: false },
             ],
