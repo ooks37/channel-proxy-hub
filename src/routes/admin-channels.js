@@ -41,14 +41,12 @@ import {
     getCustomApiLatencySnapshot,
     getCustomApiKeyPoolStatus,
     recordCustomApiKeyResult,
-    markCustomApiKeyFailed,
     clearCustomApiKeyCooldowns,
     clearSingleCustomApiKeyCooldown,
     extractCustomApiSeedModels,
     matchCustomApiAccountModel,
     customApiModelCatalog,
     buildCustomApiUrl,
-    buildCustomApiHeaders,
     parseCustomHeaders,
     resolveCustomApiMappedModel,
     hashCustomApiKey,
@@ -812,7 +810,7 @@ export function registerAdminChannelRoutes(app, deps) {
             todayOkTotal += todayOk;
             todayTokensTotal += todayTokens;
             totalKeys += Math.max(0, keyCount);
-            healthyKeysTotal += healthyKeys;
+            if (acc.enabled) healthyKeysTotal += healthyKeys;
             cooledKeysTotal += cooledKeys;
             if (latencyMs != null)
                 latencies.push(latencyMs);
@@ -1046,6 +1044,40 @@ export function registerAdminChannelRoutes(app, deps) {
             ...(capSkipped > 0 ? { capSkipped, warning: `有 ${capSkipped} 个账号因所有代理已达单 IP 上限而跳过` } : {}),
         };
     };
+    // All entry points accept the same Key | Label | Proxy | Weight | DailyLimit
+    // rows. Only the first field may become part of an authentication header.
+    const parseKeyInput = (raw, existing, preserveProfiles = false) => {
+        const entries = parseCustomApiStructuredKeys(raw);
+        const previous = getCustomApiKeyProfiles(existing);
+        const profiles = preserveProfiles ? { ...previous } : {};
+        let proxies;
+        for (const entry of entries) {
+            const fp = hashCustomApiKey(entry.key);
+            const profile = previous[fp] ? { ...previous[fp] } : {};
+            if (entry.label) profile.label = entry.label;
+            if (entry.weight != null) profile.weight = entry.weight;
+            if (entry.dailyReqLimit != null) profile.dailyReqLimit = entry.dailyReqLimit;
+            if (entry.proxySpec) {
+                const spec = entry.proxySpec.toLowerCase();
+                profile.proxyId = null;
+                if (['direct', '直连', '强制直连'].includes(spec)) profile.proxyMode = 'direct';
+                else if (['inherit', '继承'].includes(spec)) profile.proxyMode = 'inherit';
+                else {
+                    proxies ??= deps.proxyRepo.listAll();
+                    const byId = proxies.find(p => p.id === entry.proxySpec);
+                    const label = p => String(p.label || '').trim().toLowerCase();
+                    const exact = byId ? [byId] : proxies.filter(p => label(p) === spec);
+                    const options = exact.length ? exact : proxies.filter(p => label(p).includes(spec));
+                    if (options.length !== 1)
+                        return { error: options.length ? '匹配到多个代理节点，请指定代理 ID' : '找不到指定的代理节点，请核对代理 ID 或名称' };
+                    profile.proxyMode = 'bound';
+                    profile.proxyId = options[0].id;
+                }
+            }
+            if (Object.keys(profile).length) profiles[fp] = normalizeKeyProfile(profile);
+        }
+        return { keys: entries.map(e => e.key), profiles };
+    };
     app.post('/api/channels/custom-api/accounts/batch', async (req, reply) => {
         const body = req.body || {};
         // Support generic batch operations (enable/disable/bind-proxy/delete/clear-cooldown) without being shadowed!
@@ -1150,7 +1182,8 @@ export function registerAdminChannelRoutes(app, deps) {
             if (!baseUrl) {
                 return reply.code(400).send({ error: '请填写 Base URL / 接口地址' });
             }
-            const keys = parseCustomApiKeys(body.apiKeysText || body.apiKey || '');
+            const { keys, profiles, error } = parseKeyInput(body.apiKeysText || body.apiKey || '');
+            if (error) return reply.code(400).send({ error });
             if (keys.length === 0) {
                 return reply.code(400).send({ error: '请至少输入一个 API Key' });
             }
@@ -1173,11 +1206,12 @@ export function registerAdminChannelRoutes(app, deps) {
                     enabled: true,
                     proxyMode: itemPx.proxyMode,
                     proxyId: itemPx.proxyId,
-                    maxConcurrency: Math.max(maxConcurrency, keys.length * 2),
+                    maxConcurrency: body.maxConcurrency == null ? Math.max(maxConcurrency, keys.length * 2) : maxConcurrency,
                     priority: basePriority,
                     credentials: {
                         baseUrl,
                         apiKey: keys.join('\n'),
+                        _keyProfiles: profiles,
                         upstreamProtocol,
                         authStyle,
                         supportedModels,
@@ -1197,6 +1231,7 @@ export function registerAdminChannelRoutes(app, deps) {
                         errors.push(`Key #${i + 1}: ${itemPx.error}`);
                         continue;
                     }
+                    const fp = hashCustomApiKey(keys[i]);
                     const acc = deps.accountRepo.create('custom-api', {
                         name: keys.length === 1 ? prefix : `${prefix}-#${i + 1}`,
                         enabled: true,
@@ -1207,6 +1242,7 @@ export function registerAdminChannelRoutes(app, deps) {
                         credentials: {
                             baseUrl,
                             apiKey: keys[i],
+                            _keyProfiles: profiles[fp] ? { [fp]: profiles[fp] } : {},
                             upstreamProtocol,
                             authStyle,
                             supportedModels,
@@ -1269,15 +1305,17 @@ export function registerAdminChannelRoutes(app, deps) {
                             usedCredits: res.quotaUpdate.used ?? nextDetail?.used ?? null,
                         });
                     }
-                    else {
+                    else if (!res.data?.catalogOnly && !res.data?.modelsEndpointUnsupported) {
                         deps.accountRepo.update('custom-api', acc.id, {
                             lastError: res.success ? null : res.message,
                         });
                     }
+                    const unverified = Boolean(res.data?.catalogOnly || res.data?.modelsEndpointUnsupported);
                     results.push({
                         accountId: acc.id,
                         name: acc.name,
-                        success: Boolean(res.success),
+                        unverified,
+                        success: Boolean(res.success) && !unverified,
                         latencyMs: res.data?.latencyMs ?? getCustomApiLatencyMs(acc.id),
                         modelsCount: res.data?.modelsCount ?? null,
                         remainCredits: res.quotaUpdate?.remainCredits ?? acc.remainCredits,
@@ -1301,13 +1339,15 @@ export function registerAdminChannelRoutes(app, deps) {
         };
         await Promise.all(Array.from({ length: Math.min(concurrency, Math.max(1, targets.length)) }, () => worker()));
         const okResults = results.filter((r) => r.success);
+        const unverifiedCount = results.filter(r => r.unverified).length;
         const latList = okResults.map((r) => r.latencyMs).filter((x) => typeof x === 'number' && x > 0);
         const avgLatencyMs = latList.length > 0 ? Math.round(latList.reduce((a, b) => a + b, 0) / latList.length) : null;
         return {
             ok: true,
             total: targets.length,
             okCount: okResults.length,
-            failCount: targets.length - okResults.length,
+            unverifiedCount,
+            failCount: targets.length - okResults.length - unverifiedCount,
             avgLatencyMs,
             results,
         };
@@ -1366,10 +1406,10 @@ export function registerAdminChannelRoutes(app, deps) {
             }
         }
         const pod = deps.registry['custom-api'];
-        let keys = parseCustomApiKeys(body.apiKey || body.apiKeysText || '');
-        if (keys.length === 0 && existingAcc) {
-            keys = parseCustomApiKeys(existingAcc.credentials?.apiKey || existingAcc.credentials?.accessToken || '');
-        }
+        const input = parseKeyInput(body.apiKey || body.apiKeysText || '', existingAcc);
+        if (input.error) return reply.code(400).send({ error: input.error });
+        const reuseKeys = !input.keys.length && existingAcc;
+        const keys = reuseKeys ? parseCustomApiKeys(existingAcc.credentials?.apiKey || existingAcc.credentials?.accessToken) : input.keys;
         const reqProto = ['auto', 'openai-chat', 'anthropic-messages', 'openai-responses', 'google-gemini'].includes(body.upstreamProtocol)
             ? body.upstreamProtocol
             : (/\/messages\b|anthropic/i.test(baseUrl) ? 'anthropic-messages' : /\/responses\b/i.test(baseUrl) ? 'openai-responses' : /generativelanguage\.googleapis\.com|generateContent/i.test(baseUrl) ? 'google-gemini' : 'openai-chat');
@@ -1387,6 +1427,7 @@ export function registerAdminChannelRoutes(app, deps) {
             credentials: {
                 baseUrl,
                 apiKey: keys.join('\n'),
+                _keyProfiles: reuseKeys ? getCustomApiKeyProfiles(existingAcc) : input.profiles,
                 upstreamProtocol: reqProto,
                 authStyle: reqAuth,
                 customHeaders: effectiveHeaders,
@@ -1417,6 +1458,8 @@ export function registerAdminChannelRoutes(app, deps) {
             };
             return {
                 ok: Boolean(probeRes.success),
+                catalogOnly: Boolean(probeRes.data?.catalogOnly),
+                modelsEndpointUnsupported: Boolean(probeRes.data?.modelsEndpointUnsupported),
                 latencyMs,
                 modelsCount: Number(probeRes.data?.modelsCount ?? allModels.length ?? 0),
                 modelsStatus: probeRes.data?.modelsStatus ?? null,
@@ -1446,11 +1489,22 @@ export function registerAdminChannelRoutes(app, deps) {
                 message: err?.message || String(err),
             };
         } finally {
-            deps.transport.agentFactory.evictAccount(virtualAcc.id);
+            deps.transport.agentFactory?.evictAccount?.(virtualAcc.id);
+            for (const key of keys) {
+                const effAcc = resolveCustomApiTransportAccount(virtualAcc, key);
+                if (effAcc.id !== virtualAcc.id) deps.transport.agentFactory?.evictAccount?.(effAcc.id);
+            }
             clearCustomApiKeyCooldowns(virtualAcc.id, true);
         }
     });
 
+    const probeCustomKey = async (acc, rawKey, index, proxyMap) => {
+        const eff = resolveCustomApiTransportAccount(acc, rawKey);
+        const px = eff.proxyId && proxyMap.get(eff.proxyId);
+        const proxyLabel = eff.proxyMode === 'bound' ? (px ? `${px.label} (${px.protocol})` : 'missing-proxy') : 'direct';
+        const result = await deps.registry['custom-api'].probeModelKey(acc, rawKey);
+        return { index, proxyLabel, ...result };
+    };
     app.post('/api/channels/custom-api/accounts/:accountId/probe-keys', async (req, reply) => {
         const accountId = String(req.params.accountId || '').trim();
         const acc = deps.accountRepo.getById('custom-api', accountId);
@@ -1460,76 +1514,27 @@ export function registerAdminChannelRoutes(app, deps) {
         if (keys.length === 0) {
             return reply.code(400).send({ error: '该端点尚未配置任何 API Key' });
         }
-        const rawProto = String(acc.credentials?.upstreamProtocol || 'openai-chat').trim();
-        const upstreamProto = rawProto === 'anthropic-messages' || rawProto === 'openai-responses' || rawProto === 'google-gemini' ? rawProto : 'openai-chat';
-        const baseRaw = String(acc.credentials?.baseUrl || acc.credentials?.endpoint || '').trim();
-        const modelsUrl = buildCustomApiUrl(upstreamProto === 'google-gemini' && !/\/v\d/i.test(baseRaw) ? `${baseRaw.replace(/\/+$/, '')}/v1beta` : baseRaw, 'models');
         const proxyMap = new Map((deps.proxyRepo?.listAll?.() || []).map((p) => [p.id, p]));
         const results = new Array(keys.length);
         let cursor = 0;
         const worker = async () => {
             while (cursor < keys.length) {
                 const idx = cursor++;
-                const rawKey = keys[idx];
-                const effAcc = resolveCustomApiTransportAccount(acc, rawKey);
-                const effPx = effAcc.proxyMode === 'bound' && effAcc.proxyId ? proxyMap.get(effAcc.proxyId) : null;
-                const proxyLabel = effAcc.proxyMode === 'bound' ? (effPx ? `${effPx.label} (${effPx.protocol})` : 'missing-proxy') : 'direct';
-                const t0 = Date.now();
-                try {
-                    const authStyle = String(acc.credentials?.authStyle || 'auto').trim().toLowerCase();
-                    let headers = buildCustomApiHeaders(acc, upstreamProto, undefined, rawKey);
-                    let res = await deps.transport.requestJson(effAcc, {
-                        method: 'GET',
-                        url: modelsUrl,
-                        headers,
-                        timeoutMs: 12_000,
-                    });
-                    if ((res.status === 401 || res.status === 403) && authStyle === 'auto' && upstreamProto === 'anthropic-messages' && rawKey) {
-                        const bearerHeaders = buildCustomApiHeaders({ ...acc, credentials: { ...(acc.credentials || {}), authStyle: 'bearer' } }, 'openai-chat', undefined, rawKey);
-                        const retryRes = await deps.transport.requestJson(effAcc, {
-                            method: 'GET',
-                            url: modelsUrl,
-                            headers: bearerHeaders,
-                            timeoutMs: 12_000,
-                        });
-                        if (retryRes.status !== 401 && retryRes.status !== 403) {
-                            res = retryRes;
-                        }
-                    }
-                    const lat = Math.max(1, Date.now() - t0);
-                    const modelsEndpointUnsupported = res.status === 404 || res.status === 405;
-                    const ok = (res.status >= 200 && res.status < 300) || modelsEndpointUnsupported;
-                    const errText = ok ? '' : String(res.data?.error?.message || res.data?.message || `HTTP ${res.status}`).slice(0, 140);
-                    if (ok) {
-                        recordCustomApiKeyResult(acc, rawKey, { ok: true, latencyMs: lat, statusCode: res.status, countUsage: false });
-                    } else if (res.status === 401 || res.status === 403 || res.status === 402 || res.status === 429) {
-                        markCustomApiKeyFailed(acc, rawKey, res.status === 429 ? 60_000 : 300_000, errText, res.status);
-                    } else {
-                        recordCustomApiKeyResult(acc, rawKey, { ok: false, latencyMs: lat, statusCode: res.status, errorMsg: errText, countUsage: false });
-                    }
-                    results[idx] = { index: idx, ok, statusCode: res.status, latencyMs: lat, proxyLabel, modelsEndpointUnsupported, error: errText || null };
-                } catch (err) {
-                    const lat = Math.max(1, Date.now() - t0);
-                    const msg = String(err?.message || err).slice(0, 140);
-                    if (err?.name === 'EgressProxyUnreachableError' || err?.name === 'EgressProxyMissingError') {
-                        markCustomApiKeyFailed(acc, rawKey, 90_000, msg, 502);
-                    } else {
-                        recordCustomApiKeyResult(acc, rawKey, { ok: false, latencyMs: lat, statusCode: 502, errorMsg: msg, countUsage: false });
-                    }
-                    results[idx] = { index: idx, ok: false, statusCode: 502, latencyMs: lat, proxyLabel, error: msg };
-                }
+                results[idx] = await probeCustomKey(acc, keys[idx], idx, proxyMap);
             }
         };
         await Promise.all(Array.from({ length: Math.min(4, keys.length) }, () => worker()));
         const keyStatuses = getCustomApiKeyPoolStatus(acc, proxyMap);
-        const healthyKeys = keyStatuses.filter((k) => k.healthy).length;
+        const healthyKeys = results.filter(r => r.ok && keyStatuses[r.index]?.healthy).length;
         return {
             ok: healthyKeys > 0,
+            unverifiedKeys: results.filter(r => r.catalogOnly).length,
+            skippedKeys: results.filter(r => r.skipped).length,
             accountId,
             accountName: acc.name,
             totalKeys: keys.length,
             healthyKeys,
-            invalidKeys: results.filter((r) => r && (r.statusCode === 401 || r.statusCode === 403)).length,
+            invalidKeys: results.filter(r => r.statusCode === 401).length,
             results,
             keyStatuses,
         };
@@ -1545,57 +1550,14 @@ export function registerAdminChannelRoutes(app, deps) {
         const curKeys = parseCustomApiKeys(acc.credentials?.apiKey || acc.credentials?.accessToken || '');
         const allProxies = deps.proxyRepo?.listAll?.() || [];
         const proxyMap = new Map(allProxies.map((p) => [p.id, p]));
-        const findProxyBySpec = (spec) => {
-            const s = String(spec || '').trim();
-            if (!s) return null;
-            if (proxyMap.has(s)) return proxyMap.get(s);
-            const low = s.toLowerCase();
-            return allProxies.find((p) => String(p.label || '').trim().toLowerCase() === low) ||
-                allProxies.find((p) => String(p.label || '').trim().toLowerCase().includes(low)) ||
-                null;
-        };
 
         if (action === 'append') {
-            const parsedEntries = parseCustomApiStructuredKeys(body.apiKeysText || body.apiKey || '');
-            if (parsedEntries.length === 0)
-                return reply.code(400).send({ error: '请输入至少 1 把要追加的 API Key' });
+            const input = parseKeyInput(body.apiKeysText || body.apiKey || '', acc, true);
+            if (input.error) return reply.code(400).send({ error: input.error });
+            if (!input.keys.length) return reply.code(400).send({ error: '请输入至少 1 把要追加的 API Key' });
             const curSet = new Set(curKeys);
-            const nextProfiles = { ...getCustomApiKeyProfiles(acc) };
-            const added = [];
-            for (const entry of parsedEntries) {
-                let pMode = 'inherit';
-                let pId = null;
-                if (entry.proxySpec) {
-                    const lowSpec = entry.proxySpec.toLowerCase();
-                    if (lowSpec === 'direct' || lowSpec === '直连' || lowSpec === '强制直连') {
-                        pMode = 'direct';
-                    } else if (lowSpec === 'inherit' || lowSpec === '继承') {
-                        pMode = 'inherit';
-                    } else {
-                        const hitPx = findProxyBySpec(entry.proxySpec);
-                        if (!hitPx) {
-                            return reply.code(400).send({ error: `找不到指定的代理节点「${entry.proxySpec}」（Fail-Closed 拒绝静默回退直连）` });
-                        }
-                        pMode = 'bound';
-                        pId = hitPx.id;
-                    }
-                }
-                const fp = hashCustomApiKey(entry.key);
-                if (!curSet.has(entry.key)) {
-                    curSet.add(entry.key);
-                    added.push(entry.key);
-                }
-                if (entry.label || entry.proxySpec || entry.weight != null || entry.dailyReqLimit != null) {
-                    const prev = nextProfiles[fp] || normalizeKeyProfile(null);
-                    nextProfiles[fp] = normalizeKeyProfile({
-                        ...prev,
-                        ...(entry.label ? { label: entry.label } : {}),
-                        ...(entry.proxySpec ? { proxyMode: pMode, proxyId: pId } : {}),
-                        ...(entry.weight != null ? { weight: entry.weight } : {}),
-                        ...(entry.dailyReqLimit != null ? { dailyReqLimit: entry.dailyReqLimit } : {}),
-                    });
-                }
-            }
+            const added = input.keys.filter(key => !curSet.has(key));
+            const nextProfiles = input.profiles;
             const nextKeys = [...curKeys, ...added];
             const updated = deps.accountRepo.update('custom-api', accountId, {
                 credentials: { ...(acc.credentials || {}), apiKey: nextKeys.join('\n'), _keyProfiles: nextProfiles },
@@ -1605,7 +1567,7 @@ export function registerAdminChannelRoutes(app, deps) {
                 ok: true,
                 action,
                 addedCount: added.length,
-                duplicateCount: parsedEntries.length - added.length,
+                duplicateCount: input.keys.length - added.length,
                 totalKeys: nextKeys.length,
                 account: deps.accountRepo.toPublicAccount(updated),
                 keyStatuses: getCustomApiKeyPoolStatus(updated, proxyMap),
@@ -1616,7 +1578,7 @@ export function registerAdminChannelRoutes(app, deps) {
             const statuses = getCustomApiKeyPoolStatus(acc, proxyMap);
             const targetFp = typeof body.fingerprint === 'string' ? body.fingerprint.trim().toLowerCase() : '';
             const targetIdx = Number.isInteger(Number(body.index)) && body.index !== '' && body.index != null ? Number(body.index) : -1;
-            const hit = statuses.find((s) => (targetFp && s.fingerprint === targetFp) || (targetIdx >= 0 && s.index === targetIdx));
+            const hit = statuses.find(s => targetFp ? s.fingerprint === targetFp : s.index === targetIdx);
             if (!hit)
                 return reply.code(404).send({ error: '未找到要配置的目标密钥' });
             const nextProfiles = { ...getCustomApiKeyProfiles(acc) };
@@ -1701,7 +1663,7 @@ export function registerAdminChannelRoutes(app, deps) {
             const statuses = getCustomApiKeyPoolStatus(acc, proxyMap);
             const targetFp = typeof body.fingerprint === 'string' ? body.fingerprint.trim().toLowerCase() : '';
             const targetIdx = Number.isInteger(Number(body.index)) && body.index !== '' && body.index != null ? Number(body.index) : -1;
-            const hit = statuses.find((s) => (targetFp && s.fingerprint === targetFp) || (targetIdx >= 0 && s.index === targetIdx));
+            const hit = statuses.find(s => targetFp ? s.fingerprint === targetFp : s.index === targetIdx);
             if (!hit)
                 return reply.code(404).send({ error: '未找到要移除的目标密钥' });
             if (curKeys.length <= 1)
@@ -1741,57 +1703,11 @@ export function registerAdminChannelRoutes(app, deps) {
             const statuses = getCustomApiKeyPoolStatus(acc, proxyMap);
             const targetFp = typeof body.fingerprint === 'string' ? body.fingerprint.trim().toLowerCase() : '';
             const targetIdx = Number.isInteger(Number(body.index)) && body.index !== '' && body.index != null ? Number(body.index) : -1;
-            const hit = statuses.find((s) => (targetFp && s.fingerprint === targetFp) || (targetIdx >= 0 && s.index === targetIdx));
+            const hit = statuses.find(s => targetFp ? s.fingerprint === targetFp : s.index === targetIdx);
             if (!hit || !curKeys[hit.index])
                 return reply.code(404).send({ error: '未找到要探测的目标密钥' });
-            const rawKey = curKeys[hit.index];
-            const effAcc = resolveCustomApiTransportAccount(acc, rawKey);
-            const effPx = effAcc.proxyMode === 'bound' && effAcc.proxyId ? proxyMap.get(effAcc.proxyId) : null;
-            const proxyLabel = effAcc.proxyMode === 'bound' ? (effPx ? `${effPx.label} (${effPx.protocol})` : 'missing-proxy') : 'direct';
-            const rawProto = String(acc.credentials?.upstreamProtocol || 'openai-chat').trim();
-            const upstreamProto = rawProto === 'anthropic-messages' || rawProto === 'openai-responses' || rawProto === 'google-gemini' ? rawProto : 'openai-chat';
-            const authStyle = String(acc.credentials?.authStyle || 'auto').trim().toLowerCase();
-            const baseRaw = String(acc.credentials?.baseUrl || acc.credentials?.endpoint || '').trim();
-            const modelsUrl = buildCustomApiUrl(upstreamProto === 'google-gemini' && !/\/v\d/i.test(baseRaw) ? `${baseRaw.replace(/\/+$/, '')}/v1beta` : baseRaw, 'models');
-            const t0 = Date.now();
-            try {
-                let res = await deps.transport.requestJson(effAcc, {
-                    method: 'GET',
-                    url: modelsUrl,
-                    headers: buildCustomApiHeaders(acc, upstreamProto, undefined, rawKey),
-                    timeoutMs: 12_000,
-                });
-                if ((res.status === 401 || res.status === 403) && authStyle === 'auto' && upstreamProto === 'anthropic-messages' && rawKey) {
-                    const retryRes = await deps.transport.requestJson(effAcc, {
-                        method: 'GET',
-                        url: modelsUrl,
-                        headers: buildCustomApiHeaders({ ...acc, credentials: { ...(acc.credentials || {}), authStyle: 'bearer' } }, 'openai-chat', undefined, rawKey),
-                        timeoutMs: 12_000,
-                    });
-                    if (retryRes.status !== 401 && retryRes.status !== 403) res = retryRes;
-                }
-                const lat = Math.max(1, Date.now() - t0);
-                const modelsEndpointUnsupported = res.status === 404 || res.status === 405;
-                const ok = (res.status >= 200 && res.status < 300) || modelsEndpointUnsupported;
-                const errText = ok ? '' : String(res.data?.error?.message || res.data?.message || `HTTP ${res.status}`).slice(0, 140);
-                if (ok) {
-                    recordCustomApiKeyResult(acc, rawKey, { ok: true, latencyMs: lat, statusCode: res.status, countUsage: false });
-                } else if (res.status === 401 || res.status === 403 || res.status === 402 || res.status === 429) {
-                    markCustomApiKeyFailed(acc, rawKey, res.status === 429 ? 60_000 : 300_000, errText, res.status);
-                } else {
-                    recordCustomApiKeyResult(acc, rawKey, { ok: false, latencyMs: lat, statusCode: res.status, errorMsg: errText, countUsage: false });
-                }
-                return { ok, action, index: hit.index, statusCode: res.status, latencyMs: lat, proxyLabel, modelsEndpointUnsupported, error: errText || null, keyStatuses: getCustomApiKeyPoolStatus(acc, proxyMap) };
-            } catch (err) {
-                const lat = Math.max(1, Date.now() - t0);
-                const msg = String(err?.message || err).slice(0, 140);
-                if (err?.name === 'EgressProxyUnreachableError' || err?.name === 'EgressProxyMissingError') {
-                    markCustomApiKeyFailed(acc, rawKey, 90_000, msg, 502);
-                } else {
-                    recordCustomApiKeyResult(acc, rawKey, { ok: false, latencyMs: lat, statusCode: 502, errorMsg: msg, countUsage: false });
-                }
-                return { ok: false, action, index: hit.index, statusCode: 502, latencyMs: lat, proxyLabel, error: msg, keyStatuses: getCustomApiKeyPoolStatus(acc, proxyMap) };
-            }
+            const result = await probeCustomKey(acc, curKeys[hit.index], hit.index, proxyMap);
+            return { ...result, action, keyStatuses: getCustomApiKeyPoolStatus(acc, proxyMap) };
         }
         return reply.code(400).send({ error: `不支持的密钥池操作: ${action || '(空)'}` });
     });
@@ -1981,11 +1897,8 @@ export function registerAdminChannelRoutes(app, deps) {
             : null;
         const removeIdxSet = new Set();
         for (const st of statuses) {
-            if (reqFps) {
-                if (reqFps.has(st.fingerprint)) removeIdxSet.add(st.index);
-            } else if (st.lastStatus === 401 || st.lastStatus === 403 || (st.failCount > 0 && st.successCount === 0 && st.inCooldown)) {
+            if (st.lastStatus === 401 && (!reqFps || reqFps.has(st.fingerprint)))
                 removeIdxSet.add(st.index);
-            }
         }
         if (removeIdxSet.size === 0) {
             return { ok: true, removedCount: 0, remainingKeys: keys.length, keyStatuses: statuses, message: '暂无已确认失效的密钥可清理' };
@@ -1994,10 +1907,13 @@ export function registerAdminChannelRoutes(app, deps) {
         if (remaining.length === 0) {
             return reply.code(400).send({ error: '所有密钥均已失效，为防止端点变空，建议直接替换新 Key 或删除/停用该端点' });
         }
+        const profiles = getCustomApiKeyProfiles(acc);
+        for (const idx of removeIdxSet) delete profiles[statuses[idx].fingerprint];
         const updated = deps.accountRepo.update('custom-api', accountId, {
-            credentials: { ...(acc.credentials || {}), apiKey: remaining.join('\n') },
+            credentials: { ...(acc.credentials || {}), apiKey: remaining.join('\n'), _keyProfiles: profiles },
         }) || acc;
-        clearCustomApiKeyCooldowns(accountId);
+        for (const idx of removeIdxSet) clearSingleCustomApiKeyCooldown(accountId, statuses[idx].fingerprint);
+        deps.transport.agentFactory.evictAccount(accountId);
         return {
             ok: true,
             removedCount: removeIdxSet.size,
@@ -2129,7 +2045,9 @@ export function registerAdminChannelRoutes(app, deps) {
                 };
             } catch (err) {
                 const latencyMs = Math.max(1, Date.now() - t0);
-                recordCustomApiKeyResult(acc, specificKeyIndex, { ok: false, latencyMs, statusCode: 502, errorMsg: String(err?.message || err) });
+                if (err?.code === 'CUSTOM_KEY_UNAVAILABLE')
+                    return reply.code(err.statusCode).send({ error: err.message });
+                recordCustomApiKeyResult(acc, specificKeyIndex, { ok: false, latencyMs, statusCode: 502, errorMsg: String(err?.message || err), countUsage: false });
                 return {
                     ok: false,
                     accountId,
@@ -2648,39 +2566,11 @@ export function registerAdminChannelRoutes(app, deps) {
                 return reply.code(400).send({ error: err?.message || `${channelId} 凭据解析失败` });
             }
         }
-        if (channelId === 'custom-api' && typeof rawCreds.apiKey === 'string' && (rawCreds.apiKey.includes('|') || rawCreds.apiKey.includes('\t'))) {
-            const allPx = deps.proxyRepo?.listAll?.() || [];
-            const pxMap = new Map(allPx.map((p) => [p.id, p]));
-            const parsed = parseCustomApiStructuredKeys(rawCreds.apiKey);
-            if (parsed.length > 0) {
-                const profiles = { ...(rawCreds._keyProfiles && typeof rawCreds._keyProfiles === 'object' ? rawCreds._keyProfiles : {}) };
-                for (const entry of parsed) {
-                    let pMode = 'inherit';
-                    let pId = null;
-                    if (entry.proxySpec) {
-                        const low = entry.proxySpec.toLowerCase();
-                        if (low === 'direct' || low === '直连' || low === '强制直连') pMode = 'direct';
-                        else if (low !== 'inherit' && low !== '继承') {
-                            const hitPx = pxMap.get(entry.proxySpec) || allPx.find((p) => String(p.label || '').trim().toLowerCase() === low) || allPx.find((p) => String(p.label || '').trim().toLowerCase().includes(low));
-                            if (!hitPx) return reply.code(400).send({ error: `找不到指定的代理节点「${entry.proxySpec}」（Fail-Closed 拒绝静默回退直连）` });
-                            pMode = 'bound';
-                            pId = hitPx.id;
-                        }
-                    }
-                    if (entry.label || entry.proxySpec || entry.weight != null || entry.dailyReqLimit != null) {
-                        profiles[hashCustomApiKey(entry.key)] = normalizeKeyProfile({
-                            label: entry.label,
-                            enabled: true,
-                            proxyMode: pMode,
-                            proxyId: pId,
-                            weight: entry.weight ?? 10,
-                            dailyReqLimit: entry.dailyReqLimit ?? null,
-                        });
-                    }
-                }
-                rawCreds.apiKey = parsed.map((e) => e.key).join('\n');
-                rawCreds._keyProfiles = profiles;
-            }
+        if (channelId === 'custom-api' && typeof rawCreds.apiKey === 'string' && rawCreds.apiKey.trim()) {
+            const input = parseKeyInput(rawCreds.apiKey, { credentials: rawCreds }, true);
+            if (input.error || !input.keys.length) return reply.code(400).send({ error: input.error || '请输入有效的 API Key' });
+            rawCreds.apiKey = input.keys.join('\n');
+            rawCreds._keyProfiles = input.profiles;
         }
         const created = deps.accountRepo.create(channelId, {
             name: cleanName,
@@ -2819,6 +2709,12 @@ export function registerAdminChannelRoutes(app, deps) {
                 }
             }
         }
+        if (channelId === 'custom-api' && typeof body.credentials?.apiKey === 'string' && nextCreds?.apiKey && body.credentials.apiKey.trim()) {
+            const input = parseKeyInput(nextCreds.apiKey, existing);
+            if (input.error || !input.keys.length) return reply.code(400).send({ error: input.error || '请输入有效的 API Key' });
+            nextCreds.apiKey = input.keys.join('\n');
+            nextCreds._keyProfiles = input.profiles;
+        }
         if (channelId === 'custom-api' && nextCreds && (nextCreds.baseUrl !== existing.credentials?.baseUrl || nextCreds.apiKey !== existing.credentials?.apiKey)) {
             delete nextCreds._discoveredModels;
         }
@@ -2870,6 +2766,11 @@ export function registerAdminChannelRoutes(app, deps) {
             }
         }
         const credsChanged = Boolean(nextCreds && JSON.stringify(nextCreds) !== JSON.stringify(existing.credentials));
+        // Scheduling edits do not refresh credentials or lift a failed key's cooldown.
+        const schedulingEdit = channelId === 'custom-api' && nextCreds &&
+            ['baseUrl', 'apiKey', 'accessToken', 'customHeaders', 'upstreamProtocol', 'authStyle'].every(
+                key => nextCreds[key] === existing.credentials?.[key]);
+        const refreshCredentials = credsChanged && !schedulingEdit;
         const parsedMaxConc = parseOptionalNumber(body.maxConcurrency);
         const parsedPrio = parseOptionalNumber(body.priority);
         const parsedWeight = parseOptionalNumber(body.weight);
@@ -2889,10 +2790,10 @@ export function registerAdminChannelRoutes(app, deps) {
             remainCredits: parsedRemain,
             nearestExpiryAt: parsedExpiry,
             credentials: nextCreds,
-            cooldownUntil: credsChanged ? null : undefined,
-            lastError: body.lastError !== undefined ? body.lastError : (credsChanged || shouldClearStaleProxyErr) ? null : undefined,
+            cooldownUntil: refreshCredentials ? null : undefined,
+            lastError: body.lastError !== undefined ? body.lastError : (refreshCredentials || shouldClearStaleProxyErr) ? null : undefined,
         });
-        if (credsChanged) {
+        if (refreshCredentials) {
             deps.cooldownRepo?.clearAccountCooldowns(accountId);
             deps.quarantineManager?.clearAccountQuarantine?.(accountId, 'credentials_updated');
             if (channelId === 'custom-api') {
@@ -2904,6 +2805,8 @@ export function registerAdminChannelRoutes(app, deps) {
             }
             triggerBestEffortQuotaProbe(channelId, updated.id);
         }
+        if (credsChanged && schedulingEdit)
+            materializeCustomApiSeedModels(updated);
         if (body.enabled === true) {
             deps.quarantineManager?.clearAccountQuarantine?.(accountId, 'manual_enable');
         }

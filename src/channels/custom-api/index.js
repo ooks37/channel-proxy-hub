@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import { openCodePlan, isOpenCodeFreeModel, readCustomCatalog } from './providers.js';
 import { isOfficialAnthropicEndpoint, openAiChatToAnthropicBody, openAiChatToGeminiBody, sanitizeNativeResponsesBody, sanitizeThirdPartyAnthropicBeta, sanitizeThirdPartyAnthropicBody } from '../../core/protocol/canonical.js';
 import { buildGeminiVeoRequest, buildMultipartFormData, decodeVeoVideoId, openAiQualityToGeminiImageSize, openAiSizeToGeminiAspectRatio, parseBase64DataUrl } from '../../core/protocol/multipart.js';
 import { sanitizeToolHistory } from '../../core/disguise/history-sanitizer.js';
@@ -61,7 +62,10 @@ function getKeyCooldownUntil(accId, fp, model = '') {
     const modelUntil = Number(multiKeyCooldowns.get(`${accId}::${fp}::${m}`) ?? 0);
     return Math.max(globalUntil, modelUntil);
 }
+let lastPrune = 0;
 function pruneCustomApiRuntimeMaps(now = Date.now()) {
+    if (now >= lastPrune && now - lastPrune < 60_000) return;
+    lastPrune = now;
     if (multiKeyCooldowns.size > 256) {
         for (const [k, until] of multiKeyCooldowns.entries()) {
             if (until <= now)
@@ -80,8 +84,9 @@ function pruneCustomApiRuntimeMaps(now = Date.now()) {
         }
     }
     if (multiKeyMetrics.size > 2048) {
+        const today = bjDayKey(now);
         for (const [k, m] of multiKeyMetrics.entries()) {
-            if (!m || now - (m.lastUsedAt || 0) > LATENCY_PRUNE_TTL_MS) {
+            if (!m || (m.todayDay !== today && now - (m.lastUsedAt || 0) > LATENCY_PRUNE_TTL_MS)) {
                 multiKeyMetrics.delete(k);
             }
             if (multiKeyMetrics.size <= 1536) break;
@@ -167,18 +172,16 @@ export function getCustomApiKeyProfiles(account) {
 export function getCustomApiKeyProfile(account, keyOrFp) {
     const s = String(keyOrFp || '').trim();
     if (!s) return normalizeKeyProfile(null);
-    const profiles = getCustomApiKeyProfiles(account);
-    const low = s.toLowerCase();
-    if (profiles[low]) return profiles[low];
-    const fp = hashApiKey(s);
-    return profiles[fp] || normalizeKeyProfile(null);
+    const profiles = account?.credentials?._keyProfiles;
+    const fp = /^[a-f0-9]{12}$/i.test(s) && profiles?.[s.toLowerCase()] ? s.toLowerCase() : hashApiKey(s);
+    return normalizeKeyProfile(profiles?.[fp] ?? profiles?.[fp.toUpperCase()]);
 }
 export function resolveCustomApiTransportAccount(account, keyOrFp) {
     if (!account) return account;
     const s = String(keyOrFp || '').trim();
     if (!s) return account;
     const fp = /^[a-f0-9]{12}$/i.test(s) && account?.credentials?._keyProfiles?.[s.toLowerCase()] ? s.toLowerCase() : hashApiKey(s);
-    const profile = getCustomApiKeyProfile(account, s);
+    const profile = normalizeKeyProfile(account.credentials?._keyProfiles?.[fp] ?? account.credentials?._keyProfiles?.[fp.toUpperCase()]);
     if (profile.proxyMode === 'bound') {
         return {
             ...account,
@@ -207,7 +210,7 @@ export function parseCustomApiStructuredKeys(rawText) {
     const seen = new Set();
     for (const line of lines) {
         if (line.includes('|') || line.includes('\t')) {
-            const cols = line.split(/\s*[|\t]\s*/).map((c) => c.trim());
+            const cols = line.split(/[|\t]/).map((c) => c.trim());
             const key = cols[0] || '';
             if (!key || seen.has(key)) continue;
             seen.add(key);
@@ -217,7 +220,7 @@ export function parseCustomApiStructuredKeys(rawText) {
             const dailyReqLimit = cols[4] && Number.isFinite(Number(cols[4])) && Number(cols[4]) > 0 ? Math.round(Number(cols[4])) : null;
             out.push({ key, label, proxySpec, weight, dailyReqLimit });
         } else {
-            for (const part of line.split(/[,;]+/).map((x) => x.trim()).filter(Boolean)) {
+            for (const part of line.split(/[,，;；]+/).map((x) => x.trim()).filter(Boolean)) {
                 if (seen.has(part)) continue;
                 seen.add(part);
                 out.push({ key: part, label: '', proxySpec: '', weight: null, dailyReqLimit: null });
@@ -242,50 +245,56 @@ export function getCustomApiLatencySnapshot(accountId) {
 }
 
 const multiKeySwrr = new Map();
-function isKeyDailyLimited(accId, fp, profile, today) {
-    if (!profile.dailyReqLimit) return false;
-    const m = multiKeyMetrics.get(`${accId}::${fp}`);
-    if (!m || m.todayDay !== today) return false;
-    return Number(m.todayRequests || 0) >= profile.dailyReqLimit;
-}
-export function pickCustomApiKey(account, opts = {}) {
+// One eligibility calculation for routing, rotation, explicit selection and the
+// admin panel. Parse the profile map once per pool instead of once per key.
+function customApiKeyPool(account, model = '', now = Date.now()) {
     const keys = parseCustomApiKeys(account?.credentials?.apiKey || account?.credentials?.accessToken);
-    if (keys.length === 0) {
-        return { key: '', index: 0, fingerprint: '', label: '', total: 0, enabledCount: 0, healthyRemaining: 0, profile: normalizeKeyProfile(null) };
-    }
-    const now = Date.now();
-    const today = bjDayKey(now);
+    const profiles = getCustomApiKeyProfiles(account);
     const accId = String(account?.id || 'default');
-    const modelHint = normCustomKeyModel(opts?.model);
-    const items = keys.map((key, index) => {
+    const today = bjDayKey(now);
+    return keys.map((key, index) => {
         const fp = hashApiKey(key);
-        const profile = getCustomApiKeyProfile(account, fp);
+        const profile = profiles[fp] || normalizeKeyProfile(null);
         const mapKey = `${accId}::${fp}`;
-        const until = getKeyCooldownUntil(accId, fp, modelHint);
-        const inCooldown = until > now;
-        const dailyLimited = isKeyDailyLimited(accId, fp, profile, today);
+        const metrics = multiKeyMetrics.get(mapKey);
+        const todayRequests = metrics?.todayDay === today ? metrics.todayRequests : 0;
         const inFlight = multiKeyInFlight.get(mapKey) ?? 0;
-        const m = multiKeyMetrics.get(mapKey);
-        return { key, index, fp, profile, mapKey, until, inCooldown, dailyLimited, inFlight, lastLatencyMs: m?.lastLatencyMs ?? null };
+        const dailyLimited = Boolean(profile.dailyReqLimit && todayRequests + inFlight >= profile.dailyReqLimit);
+        const until = getKeyCooldownUntil(accId, fp, model);
+        const inCooldown = until > now;
+        const healthy = profile.enabled && !inCooldown && !dailyLimited;
+        return { key, index, fp, profile, until, inCooldown, dailyLimited, healthy, inFlight,
+            metrics, todayRequests, lastLatencyMs: metrics?.lastLatencyMs ?? null };
     });
-    const enabledItems = items.filter((it) => it.profile.enabled);
-    const pool = enabledItems.length > 0 ? enabledItems : items;
-    if (pool.length === 1) {
-        const only = pool[0];
-        return {
-            key: only.key, index: only.index, fingerprint: only.fp, label: only.profile.label,
-            total: keys.length, enabledCount: enabledItems.length, healthyRemaining: 0, profile: only.profile,
-        };
-    }
-    const healthyItems = pool.filter((it) => !it.inCooldown && !it.dailyLimited);
+}
+
+export function pickCustomApiKey(account, opts = {}) {
+    const items = customApiKeyPool(account, opts.model);
+    const total = items.length;
+    if (!total && opts.keyIndex == null && !opts.keyFingerprint)
+        return { key: '', index: 0, fingerprint: '', label: '', total: 0, enabledCount: 0, healthyRemaining: 0, profile: normalizeKeyProfile(null) };
+    const accId = String(account?.id || 'default');
+    const healthyItems = items.filter(it => it.healthy);
+    const enabledCount = items.filter(it => it.profile.enabled).length;
     const strategy = String(account?.credentials?.keyStrategy || 'round-robin').trim().toLowerCase();
-    let chosen = pool[0];
-    if (healthyItems.length > 0) {
-        const minInFlight = Math.min(...healthyItems.map((it) => it.inFlight));
-        const candidateItems = healthyItems.filter((it) => it.inFlight === minInFlight);
-        if (strategy === 'priority') {
-            chosen = candidateItems[0];
-        } else if (strategy === 'random') {
+    let chosen;
+    if (opts.keyFingerprint || opts.keyIndex != null) {
+        // A resource must follow its creating key even if the pool is reordered.
+        chosen = opts.keyFingerprint ? items.find(it => it.fp === opts.keyFingerprint)
+            : Number.isInteger(opts.keyIndex) ? items[opts.keyIndex] : null;
+        if (!chosen)
+            throw Object.assign(new Error('指定的 API Key 不存在'), { statusCode: 400, code: 'CUSTOM_KEY_UNAVAILABLE' });
+        if (!chosen.healthy)
+            throw Object.assign(new Error('指定的 API Key 已停用、处于冷却或达到日限'), { statusCode: 429, code: 'CUSTOM_KEY_UNAVAILABLE' });
+    } else if (!healthyItems.length) {
+        throw Object.assign(new Error('该端点没有可用的 API Key，请检查停用、冷却和日限状态'), { statusCode: 429, code: 'CUSTOM_KEY_UNAVAILABLE' });
+    } else if (strategy === 'priority') {
+        // Primary/standby explicitly prefers the first eligible key.
+        chosen = healthyItems[0];
+    } else {
+        const minInFlight = healthyItems.reduce((n, it) => Math.min(n, it.inFlight), Infinity);
+        const candidateItems = healthyItems.filter(it => it.inFlight === minInFlight);
+        if (strategy === 'random') {
             chosen = candidateItems[Math.floor(Math.random() * candidateItems.length)];
         } else if (strategy === 'least-latency') {
             const unprobed = candidateItems.find((it) => it.lastLatencyMs == null);
@@ -311,45 +320,31 @@ export function pickCustomApiKey(account, opts = {}) {
             chosen = best;
         } else {
             const cursor = multiKeyCursors.get(accId) ?? 0;
-            const start = cursor % keys.length;
+            const start = cursor % total;
             chosen = candidateItems.find((it) => it.index >= start) ?? candidateItems[0];
-            multiKeyCursors.set(accId, (chosen.index + 1) % keys.length);
+            multiKeyCursors.set(accId, (chosen.index + 1) % total);
         }
-        return {
-            key: chosen.key, index: chosen.index, fingerprint: chosen.fp, label: chosen.profile.label,
-            total: keys.length, enabledCount: enabledItems.length,
-            healthyRemaining: Math.max(0, healthyItems.length - 1), profile: chosen.profile,
-        };
     }
-    // All enabled keys cooled or daily-limited: prefer non-daily-limited with earliest cooldown expiry
-    const nonLimited = pool.filter((it) => !it.dailyLimited);
-    const fallbackPool = nonLimited.length > 0 ? nonLimited : pool;
-    chosen = fallbackPool.reduce((best, cur) => (cur.until < best.until ? cur : best), fallbackPool[0]);
-    multiKeyCursors.set(accId, (chosen.index + 1) % keys.length);
     return {
         key: chosen.key, index: chosen.index, fingerprint: chosen.fp, label: chosen.profile.label,
-        total: keys.length, enabledCount: enabledItems.length, healthyRemaining: 0, profile: chosen.profile,
+        total, enabledCount, healthyRemaining: healthyItems.length - 1, profile: chosen.profile,
     };
 }
 
-export function countHealthyCustomApiKeys(account, model = '') {
-    const keys = parseCustomApiKeys(account?.credentials?.apiKey || account?.credentials?.accessToken);
-    if (keys.length <= 1)
-        return 0;
-    const now = Date.now();
-    const today = bjDayKey(now);
-    const accId = String(account?.id || 'default');
-    let count = 0;
-    for (const k of keys) {
-        const fp = hashApiKey(k);
-        const profile = getCustomApiKeyProfile(account, fp);
-        if (!profile.enabled) continue;
-        if (isKeyDailyLimited(accId, fp, profile, today)) continue;
-        const until = getKeyCooldownUntil(accId, fp, model);
-        if (until <= now)
-            count++;
+export function customApiKeyReadyAt(account, upstreamModel, now = Date.now()) {
+    const model = resolveCustomApiMappedModel(account, upstreamModel);
+    const pool = customApiKeyPool(account, model, now);
+    if (!pool.length) return openCodePlan(account?.credentials?.baseUrl) ? Infinity : 0;
+    let earliest = Infinity;
+    for (const item of pool) {
+        if (item.healthy) return 0;
+        if (item.profile.enabled && !item.dailyLimited) earliest = Math.min(earliest, item.until);
     }
-    return count;
+    return earliest;
+}
+
+export function countHealthyCustomApiKeys(account, model = '') {
+    return customApiKeyPool(account, model).filter(it => it.healthy).length;
 }
 
 function maskSingleCustomKey(key) {
@@ -370,24 +365,8 @@ function resolveRawKeyArg(accountOrId, keyOrIndex) {
     return '';
 }
 
-export function pickSpecificCustomApiKey(account, keyIndex = 0) {
-    const keys = parseCustomApiKeys(account?.credentials?.apiKey || account?.credentials?.accessToken);
-    if (keys.length === 0) {
-        return { key: '', index: 0, fingerprint: '', label: '', total: 0, enabledCount: 0, healthyRemaining: 0, profile: normalizeKeyProfile(null) };
-    }
-    const idx = Math.max(0, Math.min(keys.length - 1, Math.round(Number(keyIndex) || 0)));
-    const fp = hashApiKey(keys[idx]);
-    const profile = getCustomApiKeyProfile(account, fp);
-    return {
-        key: keys[idx],
-        index: idx,
-        fingerprint: fp,
-        label: profile.label,
-        total: keys.length,
-        enabledCount: keys.length,
-        healthyRemaining: Math.max(0, keys.length - 1),
-        profile,
-    };
+export function pickSpecificCustomApiKey(account, keyIndex = 0, model = '') {
+    return pickCustomApiKey(account, { keyIndex: Number(keyIndex), model });
 }
 
 export function recordCustomApiKeyResult(accountOrId, keyOrIndex, info = {}) {
@@ -439,14 +418,14 @@ export function recordCustomApiKeyResult(accountOrId, keyOrIndex, info = {}) {
     } else {
         prev.failCount += 1;
         if (info.statusCode != null) prev.lastStatus = Number(info.statusCode);
-        if (info.errorMsg) prev.lastError = String(info.errorMsg).slice(0, 180);
+        if (info.errorMsg) prev.lastError = String(info.errorMsg).replaceAll(rawKey, '***').slice(0, 180);
         if (Number.isFinite(lat) && lat > 0) prev.lastLatencyMs = Math.round(lat);
     }
     prev.lastUsedAt = now;
     multiKeyMetrics.set(mapKey, prev);
 }
 
-export function markCustomApiKeyFailed(accountOrId, keyOrIndex, cooldownMs = 60_000, reason = '', statusCode = null, model = '') {
+export function markCustomApiKeyFailed(accountOrId, keyOrIndex, cooldownMs = 60_000, reason = '', statusCode = null, model = '', countUsage = true) {
     const accId = typeof accountOrId === 'string' ? accountOrId.trim() : String(accountOrId?.id || '').trim();
     if (!accId)
         return;
@@ -459,7 +438,7 @@ export function markCustomApiKeyFailed(accountOrId, keyOrIndex, cooldownMs = 60_
     const isModelScopedRateLimit = Boolean(mNorm && (Number(statusCode) === 429 || Number(statusCode) === 529));
     const mapKey = isModelScopedRateLimit ? `${accId}::${fp}::${mNorm}` : `${accId}::${fp}`;
     multiKeyCooldowns.set(mapKey, Date.now() + Math.max(3_000, cooldownMs));
-    recordCustomApiKeyResult(accId, rawKey, { ok: false, statusCode, errorMsg: reason });
+    recordCustomApiKeyResult(accId, rawKey, { ok: false, statusCode, errorMsg: reason, countUsage });
 }
 
 export function clearCustomApiKeyCooldowns(accountId, removeAccount = false) {
@@ -470,6 +449,7 @@ export function clearCustomApiKeyCooldowns(accountId, removeAccount = false) {
     }
     if (removeAccount) {
         multiKeyCursors.delete(accountId);
+        multiKeySwrr.delete(accountId);
         endpointLatencyMap.delete(accountId);
         for (const k of multiKeyInFlight.keys()) {
             if (k.startsWith(prefix))
@@ -511,22 +491,13 @@ export function clearSingleCustomApiKeyCooldown(accountOrId, fpOrKeyOrIndex) {
 }
 
 export function getCustomApiKeyPoolStatus(account, proxyMap = null) {
-    const keys = parseCustomApiKeys(account?.credentials?.apiKey || account?.credentials?.accessToken);
-    const accId = String(account?.id || '').trim();
     const now = Date.now();
     const today = bjDayKey(now);
     const epProxyObj = account?.proxyMode === 'bound' && account?.proxyId && proxyMap ? proxyMap.get(account.proxyId) : null;
     const epProxyLabel = account?.proxyMode === 'bound' ? (epProxyObj ? epProxyObj.label : '已删代理') : '直连';
-    return keys.map((key, index) => {
-        const fp = hashApiKey(key);
-        const profile = getCustomApiKeyProfile(account, fp);
-        const mapKey = `${accId}::${fp}`;
-        const until = Number(multiKeyCooldowns.get(mapKey) ?? 0);
-        const inCooldown = until > now;
-        const m = multiKeyMetrics.get(mapKey);
-        const todayRequests = m && m.todayDay === today ? Number(m.todayRequests || 0) : 0;
-        const todayTokens = m && m.todayDay === today ? Number(m.todayTokens || 0) : 0;
-        const dailyLimited = Boolean(profile.dailyReqLimit && todayRequests >= profile.dailyReqLimit);
+    return customApiKeyPool(account, '', now).map(item => {
+        const { key, index, fp, profile, until, inCooldown, dailyLimited, inFlight, healthy, todayRequests, metrics: m } = item;
+        const todayTokens = m?.todayDay === today ? m.todayTokens : 0;
         const effectiveProxyMode = profile.proxyMode === 'inherit' ? (account?.proxyMode === 'bound' ? 'bound' : 'direct') : profile.proxyMode;
         const effectiveProxyId = profile.proxyMode === 'inherit' ? (account?.proxyId || null) : (profile.proxyMode === 'bound' ? profile.proxyId : null);
         let proxyLabel = `继承 (${epProxyLabel})`;
@@ -548,7 +519,8 @@ export function getCustomApiKeyPoolStatus(account, proxyMap = null) {
             effectiveProxyMode,
             effectiveProxyId,
             proxyLabel,
-            healthy: profile.enabled && !inCooldown && !dailyLimited,
+            healthy,
+            inFlight,
             inCooldown,
             dailyLimited,
             cooldownUntil: inCooldown ? until : null,
@@ -644,6 +616,8 @@ export function matchCustomApiAccountModel(account, modelName) {
     const target = String(modelName || '').trim();
     if (!target)
         return 'wildcard';
+    if (openCodePlan(account?.credentials?.baseUrl) && isOpenCodeFreeModel(resolveCustomApiMappedModel(account, target)))
+        return false;
     const lowTarget = target.toLowerCase();
     const supported = parseSupportedModels(account?.credentials?.supportedModels);
     const mapping = parseModelMapping(account?.credentials?.modelMapping);
@@ -727,10 +701,11 @@ export function extractCustomApiSeedModels(account) {
 
 export function customApiModelCatalog(a) {
     const filter = parseSupportedModels(a.credentials?.supportedModels);
+    const check = filter.length || openCodePlan(a.credentials?.baseUrl);
     return [...new Set([
         ...extractCustomApiSeedModels(a).map(m => m.modelId),
         ...(Array.isArray(a.credentials?._discoveredModels) ? a.credentials._discoveredModels : []),
-    ])].filter(id => typeof id === 'string' && id.trim() && !id.includes('*') && (!filter.length || matchCustomApiAccountModel(a, id)))
+    ])].filter(id => typeof id === 'string' && id.trim() && !id.includes('*') && (!check || matchCustomApiAccountModel(a, id)))
         .map(id => ({ modelId: id, mappedModel: resolveCustomApiMappedModel(a, id) }));
 }
 
@@ -1168,10 +1143,11 @@ function inferCapabilitiesFromRemoteModel(m) {
 }
 
 export function createCustomApiChannel(transport) {
-    /** Queries /models while rotating through multi-key pools if earlier keys return 401/403 */
-    const fetchModelsWithKeyRotation = async (account, upstreamProto, baseUrl, timeoutMs) => {
-        const poolKeys = parseCustomApiKeys(account?.credentials?.apiKey || account?.credentials?.accessToken);
-        const probeKeys = poolKeys.length > 0 ? poolKeys : [''];
+    // An explicit key probe can recheck a cooled key. Background discovery uses eligible keys only.
+    const fetchModelsWithKeyRotation = async (account, upstreamProto, baseUrl, timeoutMs, probeKey) => {
+        const pool = probeKey ? null : customApiKeyPool(account);
+        const probeKeys = probeKey ? [probeKey] : pool.length ? pool.filter(item => item.healthy).map(item => item.key) : [''];
+        if (!probeKeys.length) throw new Error('所有 Key 已停用、处于冷却或达到日限');
         const modelsBase = upstreamProto === 'google-gemini' && !/\/v\d/i.test(String(baseUrl || '')) ? `${String(baseUrl || '').replace(/\/+$/, '')}/v1beta` : baseUrl;
         const candidateUrls = [buildCustomApiUrl(modelsBase, 'models')];
         if (String(baseUrl || '').trim().endsWith('#')) {
@@ -1185,14 +1161,18 @@ export function createCustomApiChannel(transport) {
             }
         }
         const authStyle = String(account?.credentials?.authStyle || 'auto').trim().toLowerCase();
-        let headers = buildCustomApiHeaders(account, upstreamProto, undefined, probeKeys[0]);
-        let detectedAuthStyle = authStyle === 'auto'
-            ? (upstreamProto === 'anthropic-messages' ? 'x-api-key' : 'bearer')
+        let headers;
+        let transportAccount;
+        const defaultAuthStyle = authStyle === 'auto'
+            ? (upstreamProto === 'anthropic-messages' ? 'x-api-key' : upstreamProto === 'google-gemini' ? 'x-goog-api-key' : 'bearer')
             : authStyle;
+        let detectedAuthStyle;
         let res = null;
         for (const modelsUrl of candidateUrls) {
             for (let ki = 0; ki < probeKeys.length; ki++) {
+                detectedAuthStyle = defaultAuthStyle;
                 const effAcc = resolveCustomApiTransportAccount(account, probeKeys[ki]);
+                transportAccount = effAcc;
                 const candidateHeaders = buildCustomApiHeaders(account, upstreamProto, undefined, probeKeys[ki]);
                 res = await transport.requestJson(effAcc, {
                     method: 'GET',
@@ -1215,15 +1195,57 @@ export function createCustomApiChannel(transport) {
                         detectedAuthStyle = 'bearer';
                     }
                 }
-                if (res.status !== 401 && res.status !== 403)
+                if (res.status === 429 && isCustomApiPoolSaturationError(res.status, res.data?.error?.message || res.rawText))
+                    break;
+                if (res.status !== 401 && res.status !== 403 && res.status !== 429)
                     break;
             }
             if (res && res.status >= 200 && res.status < 300)
                 break;
         }
-        return { res, headers, detectedAuthStyle };
+        return { res, headers, detectedAuthStyle, transportAccount };
     };
     return {
+        // Key diagnostics share URL building, per-key egress, auth fallback
+        // and response validation with normal endpoint discovery.
+        async probeModelKey(account, key) {
+            if (!getCustomApiKeyProfile(account, key).enabled)
+                return { ok: false, skipped: true, error: '已停用，跳过探测' };
+            const { baseUrl, endpoint, upstreamProtocol } = account.credentials;
+            const url = baseUrl || endpoint;
+            const proto = upstreamProtocol === 'auto' ? 'openai-chat' : upstreamProtocol || 'openai-chat';
+            const start = Date.now();
+            let statusCode;
+            let error;
+            let proxyFailed = false;
+            try {
+                const { res } = await fetchModelsWithKeyRotation(account, proto, url, 12_000, key);
+                statusCode = res.status;
+                const latencyMs = Math.max(1, Date.now() - start);
+                if (statusCode === 404 || statusCode === 405 || (openCodePlan(url) && statusCode >= 200 && statusCode < 300)) {
+                    const modelsEndpointUnsupported = statusCode === 404 || statusCode === 405;
+                    if (!modelsEndpointUnsupported) readCustomCatalog(res.data, url);
+                    return { ok: false, catalogOnly: true, modelsEndpointUnsupported, statusCode, latencyMs,
+                        error: (modelsEndpointUnsupported ? '上游没有模型目录' : 'OpenCode 目录无需鉴权') + '，请用对话验证 Key' };
+                }
+                if (statusCode >= 200 && statusCode < 300) {
+                    readCustomCatalog(res.data, url);
+                    recordCustomApiKeyResult(account, key, { ok: true, latencyMs, statusCode, countUsage: false });
+                    return { ok: true, latencyMs, statusCode, error: null };
+                }
+                error = String(res.data?.error?.message || res.data?.message || 'HTTP ' + statusCode);
+            } catch (err) {
+                statusCode ??= 502;
+                proxyFailed = ['EgressProxyUnreachableError', 'EgressProxyMissingError'].includes(err?.name);
+                error = String(err?.message || err);
+            }
+            error = error.replaceAll(key, '***').slice(0, 140);
+            const latencyMs = Math.max(1, Date.now() - start);
+            const cooldown = proxyFailed ? 90_000 : statusCode === 429 ? 60_000 : [401, 402].includes(statusCode) ? 300_000 : 0;
+            if (cooldown) markCustomApiKeyFailed(account, key, cooldown, error, statusCode, '', false);
+            else recordCustomApiKeyResult(account, key, { ok: false, statusCode, latencyMs, errorMsg: error, countUsage: false });
+            return { ok: false, statusCode, latencyMs, error };
+        },
         meta: {
             id: 'custom-api',
             name: '自定义 API 直连',
@@ -1305,13 +1327,20 @@ export function createCustomApiChannel(transport) {
                     ? rawProto
                     : 'openai-chat');
             const mappedModel = req.upstreamModel ? resolveCustomApiMappedModel(account, req.upstreamModel) : '';
+            const plan = openCodePlan(baseUrl);
+            if (plan && isOpenCodeFreeModel(mappedModel))
+                throw Object.assign(new Error('该免费模型仅限 OpenCode 官方客户端'), { statusCode: 403, code: 'CUSTOM_KEY_UNAVAILABLE' });
+            if (plan && !getCustomApiKeyCount(account))
+                throw Object.assign(new Error('请为 OpenCode ' + plan + ' 配置 Console API Key'), { statusCode: 400, code: 'CUSTOM_KEY_UNAVAILABLE' });
             const isNonChat = CUSTOM_API_NON_CHAT_PROTOCOLS.has(req.protocol);
             const isImg = req.protocol === 'images' || req.protocol === 'images-edits' || req.protocol === 'images-variations';
             const isVid = req.protocol === 'videos' || req.protocol === 'videos-generations';
             const kind = isNonChat ? req.protocol : upstreamProto;
-            const pickedKey = req?.keyIndex != null && Number.isInteger(Number(req.keyIndex))
-                ? pickSpecificCustomApiKey(account, Number(req.keyIndex))
-                : pickCustomApiKey(account, { model: mappedModel });
+            const pickedKey = pickCustomApiKey(account, {
+                model: mappedModel,
+                keyIndex: req.keyIndex == null ? undefined : Number(req.keyIndex),
+                keyFingerprint: req.keyFingerprint,
+            });
             const transportAccount = resolveCustomApiTransportAccount(account, pickedKey.key);
             const rawExtraBody = String(account.credentials?.extraBodyJson || '').trim();
             const extraBodyMode = String(account.credentials?.extraBodyMode || 'default').trim().toLowerCase();
@@ -1735,7 +1764,8 @@ export function createCustomApiChannel(transport) {
                 if (txt.includes('insufficient') || txt.includes('quota') || txt.includes('balance') || txt.includes('余额') || txt.includes('额度') || txt.includes('credit')) {
                     return 'quota_limited';
                 }
-                return 'token_expired';
+                // A permissions or plan refusal does not invalidate a key.
+                return /invalid[_ ]api[_ ]key|api[_ ]key[_ ](?:expired|invalid)|key suspended/.test(txt) ? 'token_expired' : 'fatal';
             }
             if (status === 400 || status === 404 || status === 413 || status === 422) {
                 if (txt.includes('api_key_invalid') || txt.includes('api key not valid') || txt.includes('invalid api key') || txt.includes('invalid_api_key') || txt.includes('api key expired') || txt.includes('api_key_expired') || txt.includes('expired api key') || txt.includes('key suspended')) {
@@ -1776,7 +1806,9 @@ export function createCustomApiChannel(transport) {
             }
             const rawProto = String(account.credentials?.upstreamProtocol || 'openai-chat').trim();
             const upstreamProto = rawProto === 'anthropic-messages' || rawProto === 'openai-responses' || rawProto === 'google-gemini' ? rawProto : 'openai-chat';
-            let headers = buildCustomApiHeaders(account, upstreamProto);
+            let headers;
+            let transportAccount;
+            let catalog;
             const t0 = Date.now();
             // 1. Check /models connectivity & latency (rotate keys if pool has multiple keys and one hits 401/403)
             let modelsOk = false;
@@ -1788,19 +1820,20 @@ export function createCustomApiChannel(transport) {
             try {
                 const rotated = await fetchModelsWithKeyRotation(account, upstreamProto, baseUrl, 15_000);
                 headers = rotated.headers;
+                transportAccount = rotated.transportAccount;
                 if (rotated.detectedAuthStyle) detectedAuthStyle = rotated.detectedAuthStyle;
                 const mRes = rotated.res;
                 modelsStatus = mRes.status;
                 if (mRes.status >= 200 && mRes.status < 300) {
+                    catalog = readCustomCatalog(mRes.data, baseUrl);
                     modelsOk = true;
-                    const arr = Array.isArray(mRes.data?.data) ? mRes.data.data : Array.isArray(mRes.data?.models) ? mRes.data.models : Array.isArray(mRes.data) ? mRes.data : [];
-                    modelsCount = arr.length;
-                    rotatedModelsList = arr.map((m) => String(m?.id || m?.model || m?.name || '').trim().replace(/^models\//i, '')).filter(Boolean);
+                    rotatedModelsList = catalog.models.map(m => m.id);
+                    modelsCount = rotatedModelsList.length;
                 }
                 else if (mRes.status === 401 || mRes.status === 403) {
                     return {
                         success: false,
-                        message: `鉴权失败 (HTTP ${mRes.status}): ${mRes.data?.error?.message || mRes.data?.message || mRes.rawText.slice(0, 120)}`,
+                        message: `鉴权失败 (HTTP ${mRes.status}): ${mRes.data?.error?.message || mRes.data?.message || String(mRes.rawText || '').slice(0, 120)}`,
                     };
                 }
                 else {
@@ -1808,7 +1841,7 @@ export function createCustomApiChannel(transport) {
                 }
             }
             catch (err) {
-                return { success: false, message: `接口连通失败: ${err?.message || String(err)}` };
+                return { success: false, message: `模型目录探测失败：${err?.message || String(err)}`, data: { modelsStatus } };
             }
             const latencyMs = Math.max(1, Date.now() - t0);
             let sampleModels = [];
@@ -1820,7 +1853,17 @@ export function createCustomApiChannel(transport) {
                 } catch {}
             }
 
-            // 2. Best-effort balance auto-detection
+            if (catalog?.plan) {
+                const hasKey = Boolean(getCustomApiKeyCount(account));
+                const note = hasKey ? '尚未验证密钥与推理权限，请在端点内测试对话' : '请填写 Console API Key 后测试对话';
+                return {
+                    success: hasKey,
+                    message: `OpenCode ${catalog.plan} 公开目录可读，已排除 ${catalog.excluded} 个仅限官方客户端的免费模型。${note}。`,
+                    data: { latencyMs, modelsCount, modelsStatus, sampleModels, allModels: rotatedModelsList.slice(0, 300), detectedAuthStyle, catalogOnly: true },
+                };
+            }
+
+            // 2. Keep billing queries on the same per-key egress as /models.
             let originRoot = baseUrl.replace(/#$/, '').split('?')[0].replace(/\/+$/, '');
             try {
                 const u = new URL(originRoot);
@@ -1859,7 +1902,7 @@ export function createCustomApiChannel(transport) {
 
             for (const c of candidates) {
                 try {
-                    const bRes = await transport.requestJson(account, {
+                    const bRes = await transport.requestJson(transportAccount, {
                         method: 'GET',
                         url: c.url,
                         headers,
@@ -1898,7 +1941,7 @@ export function createCustomApiChannel(transport) {
                             const startD = new Date(endD.getTime() - 99 * 86400_000);
                             const fmt = (dt) => dt.toISOString().slice(0, 10);
                             const usageUrl = `${originRoot}/v1/dashboard/billing/usage?start_date=${fmt(startD)}&end_date=${fmt(endD)}`;
-                            const uRes = await transport.requestJson(account, {
+                            const uRes = await transport.requestJson(transportAccount, {
                                 method: 'GET',
                                 url: usageUrl,
                                 headers,
@@ -1960,7 +2003,7 @@ export function createCustomApiChannel(transport) {
             if (modelsOk) {
                 return {
                     success: true,
-                    message: `接口连通正常 (${latencyMs}ms · 探测到 ${modelsCount} 个模型；上游未公开余额接口)`,
+                    message: `模型目录可读 (${latencyMs}ms · 探测到 ${modelsCount} 个模型；上游未公开余额接口)`,
                     rewardSummary: `${modelsCount} 模型 · ${latencyMs}ms`,
                     data: { latencyMs, modelsCount, modelsStatus, sampleModels, allModels: rotatedModelsList.slice(0, 300), detectedAuthStyle },
                 };
@@ -1991,6 +2034,9 @@ export function createCustomApiChannel(transport) {
             const upstreamProto = rawProto === 'anthropic-messages' || rawProto === 'openai-responses' || rawProto === 'google-gemini' ? rawProto : 'openai-chat';
             const supportedFilter = parseSupportedModels(account.credentials?.supportedModels);
             const mapping = parseModelMapping(account.credentials?.modelMapping);
+            const plan = openCodePlan(baseUrl);
+            if (plan && !getCustomApiKeyCount(account)) throw new Error('OpenCode 公开目录不能验证权限，请先配置 Console API Key');
+            const restricted = id => plan && isOpenCodeFreeModel(resolveCustomApiMappedModel(account, id));
 
             let list = [];
             try {
@@ -2023,7 +2069,7 @@ export function createCustomApiChannel(transport) {
                 if (upstreamProto === 'google-gemini' && Array.isArray(m?.supportedGenerationMethods) && !m.supportedGenerationMethods.includes('generateContent') && !m.supportedGenerationMethods.includes('predict'))
                     continue;
                 const id = String(typeof m === 'string' ? m : m?.id || m?.model || m?.name || '').trim().replace(/^models\//i, '');
-                if (!id || seen.has(id.toLowerCase()))
+                if (!id || restricted(id) || seen.has(id.toLowerCase()))
                     continue;
                 if (supportedFilter.length > 0 && !supportedFilter.some((pat) => globMatch(pat, id)))
                     continue;
@@ -2041,7 +2087,7 @@ export function createCustomApiChannel(transport) {
             // Also materialize explicit non-wildcard supportedModels & mapping keys so users can click-test them immediately
             // Keep upstreamId equal to modelId so per-account modelMapping runs inside prepareChatRequest without breaking multi-endpoint routing
             for (const pat of supportedFilter) {
-                if (pat.includes('*') || seen.has(pat.toLowerCase()))
+                if (pat.includes('*') || restricted(pat) || seen.has(pat.toLowerCase()))
                     continue;
                 seen.add(pat.toLowerCase());
                 out.push({
@@ -2054,7 +2100,7 @@ export function createCustomApiChannel(transport) {
                 });
             }
             for (const [aliasKey, targetId] of mapping.entries()) {
-                if (aliasKey.includes('*') || seen.has(aliasKey))
+                if (aliasKey.includes('*') || restricted(aliasKey) || seen.has(aliasKey))
                     continue;
                 seen.add(aliasKey);
                 out.push({

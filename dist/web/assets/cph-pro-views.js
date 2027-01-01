@@ -1,10 +1,10 @@
-import { quotaLines, quotaWindow } from './cph-quota-windows.js?v=1.39.7';
-import { AddRoute } from './cph-add-route.js?v=1.39.7';
-import { healthPanel } from './cph-update-health.js?v=1.39.7';
-import { createVisibility } from './cph-visibility.js?v=1.39.7';
+import { quotaLines, quotaWindow } from './cph-quota-windows.js?v=1.39.8';
+import { AddRoute } from './cph-add-route.js?v=1.39.8';
+import { healthPanel } from './cph-update-health.js?v=1.39.8';
+import { createVisibility } from './cph-visibility.js?v=1.39.8';
 /* Auto-compiled via @vue/compiler-sfc 3.5.46 */
-import { create_CreditTokenRatioTab } from './cph-ratio-calc.js?v=1.39.7';
-export { create_GlobalRouterView } from './cph-router-pro.js?v=1.39.7';
+import { create_CreditTokenRatioTab } from './cph-ratio-calc.js?v=1.39.8';
+export { create_GlobalRouterView } from './cph-router-pro.js?v=1.39.8';
 // ── Shared UX helpers (single source for version / units / danger confirms / skeleton / pager) ──
 function checkinOutcome(res) {
   return `本次成功 ${res.totalSucceeded || 0} · 今日已完成 ${res.skippedAlreadyDone || 0} · 无活动或不适用 ${res.totalSkipped || 0} · 暂缓 ${res.totalDeferred || 0} · 失败 ${res.totalFailed || 0}`;
@@ -4208,8 +4208,17 @@ return defineComponent({
     });
 
     const parsedStudioKeys = computed(() => {
-      const raw = String(studioForm.value.apiKeysText || '').trim();
-      return raw ? Array.from(new Set(raw.split(/[\r\n,;]+/).map((x) => x.trim()).filter(Boolean))) : [];
+      const rows = new Map();
+      for (const raw of String(studioForm.value.apiKeysText || '').split(/[\r\n]+/)) {
+        const line = raw.trim();
+        if (!line || line.startsWith('#')) continue;
+        const structured = /[|\t]/.test(line);
+        for (const item of structured ? [line] : line.split(/[,，;；]+/)) {
+          const key = item.split(/[|\t]/, 1)[0].trim();
+          if (key && !rows.has(key)) rows.set(key, item.trim());
+        }
+      }
+      return [...rows.values()];
     });
     const studioExtraBodyValidation = computed(() => {
       const s = String(studioForm.value.extraBodyJson || '').trim();
@@ -4552,7 +4561,7 @@ return defineComponent({
         });
         if (seq !== detectionId) return;
         preDetectResult.value = res;
-        emit('notify', res.ok ? `探测连通 (${res.latencyMs}ms · 发现 ${res.modelsCount} 个模型)` : `探测异常：${res.message}`);
+        emit('notify', res.catalogOnly || res.modelsEndpointUnsupported ? res.message : res.ok ? `目录可读 (${res.latencyMs}ms · 发现 ${res.modelsCount} 个模型)` : `探测异常：${res.message}`);
       } catch (err) {
         if (seq !== detectionId) return;
         preDetectResult.value = { ok: false, message: err.message || '探测失败' };
@@ -4796,7 +4805,7 @@ return defineComponent({
       probingAll.value = true;
       try {
         const res = await zt('/api/channels/custom-api/probe-all', { method: 'POST', body: '{}' });
-        emit('notify', `全端点测速完成：可用 ${res.okCount}/${res.total}${res.avgLatencyMs ? ` · 均延迟 ${res.avgLatencyMs}ms` : ''}`);
+        emit('notify', `端点探测通过 ${res.okCount}/${res.total}${res.unverifiedCount ? ` · ${res.unverifiedCount} 个待验证` : ''}${res.avgLatencyMs ? ` · 均延迟 ${res.avgLatencyMs}ms` : ''}`);
         await loadAll();
       } catch (err) {
         emit('notify', `测速失败：${err.message}`);
@@ -4960,7 +4969,7 @@ return defineComponent({
       keyPoolProbeBusy.value = true;
       try {
         const res = await zt(`/api/channels/custom-api/accounts/${accId}/probe-keys`, { method: 'POST', body: '{}' });
-        emit('notify', `密钥池检测完成：健康 ${res.healthyKeys}/${res.totalKeys} 把${res.invalidKeys ? `（${res.invalidKeys} 把鉴权失效）` : ''}`);
+        emit('notify', [`目录检测通过 ${res.healthyKeys}/${res.totalKeys}`, res.unverifiedKeys && `${res.unverifiedKeys} 把需对话验证`, res.invalidKeys && `${res.invalidKeys} 把返回 401`, res.skippedKeys && `跳过 ${res.skippedKeys} 把停用 Key`].filter(Boolean).join(' · '));
         await loadAll();
       } catch (err) {
         emit('notify', `密钥检测失败：${err.message}`);
@@ -4985,7 +4994,7 @@ return defineComponent({
     }
     async function pruneDeadKeys(accId) {
       if (!accId || keyPoolPruneBusy.value) return;
-      if (!cphConfirmDanger('确定从该端点密钥池中移除最近返回 401/403 鉴权失效的 Key 吗？')) return;
+      if (!cphConfirmDanger('确定从该端点密钥池中移除最近一次检测或请求返回 HTTP 401 的 Key 吗？')) return;
       keyPoolPruneBusy.value = true;
       try {
         const res = await zt(`/api/channels/custom-api/accounts/${accId}/prune-dead-keys`, { method: 'POST', body: '{}' });
@@ -5017,7 +5026,7 @@ return defineComponent({
       keyPoolSingleBusy.value = k.fingerprint;
       try {
         const res = await zt(`/api/channels/custom-api/accounts/${accId}/keys`, { method: 'POST', body: JSON.stringify({ action: 'probe-one', fingerprint: k.fingerprint }) });
-        emit('notify', res.ok ? `Key #${k.index + 1} 正常 (${res.latencyMs}ms · ${res.proxyLabel || 'direct'})` : `Key #${k.index + 1} 异常 [${res.proxyLabel || 'direct'}] (HTTP ${res.statusCode})：${res.error || ''}`);
+        emit('notify', res.skipped || res.catalogOnly ? res.error : res.ok ? `Key #${k.index + 1} 目录可读 (${res.latencyMs}ms · ${res.proxyLabel || 'direct'})` : `Key #${k.index + 1} 异常 [${res.proxyLabel || 'direct'}] (HTTP ${res.statusCode})：${res.error || ''}`);
         await loadAll();
       } catch (err) {
         emit('notify', err.message || '单 Key 检测失败');
@@ -5304,11 +5313,13 @@ return defineComponent({
             const hasOwnPx = k.proxyMode === 'bound' || k.proxyMode === 'direct';
             const tagName = k.label ? `#${k.index + 1} ${k.label}` : `#${k.index + 1}`;
             const pxIcon = k.proxyMode === 'bound' ? '🌐' : k.proxyMode === 'direct' ? '⚡' : '';
-            const stateTxt = !k.enabled ? '⏸' : k.dailyLimited ? '限' : k.inCooldown ? `❄${k.cooldownRemainingSec}s` : (k.lastStatus === 401 || k.lastStatus === 403) ? `✗${k.lastStatus}` : `✓${k.lastLatencyMs ? k.lastLatencyMs + 'ms' : ''}`;
+            const stateTxt = !k.enabled ? '停用' : k.dailyLimited ? '日限' : k.inCooldown ? k.cooldownRemainingSec + 's'
+              : !k.lastStatus ? '待验证' : k.lastError ? '异常' : k.lastStatus >= 400 ? 'HTTP ' + k.lastStatus
+              : k.lastLatencyMs ? k.lastLatencyMs + 'ms' : '正常';
             return h('button', {
               key: k.fingerprint,
               type: 'button',
-              class: wt(['cph-key-chip mono', !k.enabled ? 'muted' : k.dailyLimited || k.inCooldown ? 'cool' : (k.lastStatus === 401 || k.lastStatus === 403 ? 'bad' : 'ok')]),
+              class: wt(['cph-key-chip mono', !k.enabled || !k.lastStatus ? 'muted' : k.dailyLimited || k.inCooldown ? 'cool' : (k.lastStatus >= 400 || k.lastError ? 'bad' : 'ok')]),
               title: `${tagName} (${k.maskedKey}) · 出口: ${k.proxyLabel || '继承'} · 权重 ${k.weight || 10}${k.dailyReqLimit ? ` · 今日 ${k.todayRequests}/${k.dailyReqLimit}` : ''} · 成功 ${k.successCount}/失败 ${k.failCount}${k.lastError ? ' · ' + k.lastError : ''}`,
               onClick: () => openKeyPoolDrawer(ep.id, false),
             }, `${tagName}${pxIcon ? ' ' + pxIcon : ''} ${stateTxt}`);
@@ -5456,13 +5467,13 @@ return defineComponent({
                     h('div', { class: 'text-muted tabular', style: { 'font-size': '11.5px' } }, `绑代理 ${boundProxyCount.value} · 异常/冷却 ${errorOrCoolCount.value}`),
                   ]),
                   h('div', { class: 'kpi-card' }, [
-                    h('div', { class: 'kpi-label' }, '多 Key 密钥池健康'),
+                    h('div', { class: 'kpi-label' }, '可调度 Key'),
                     h('div', { class: 'kpi-value tabular text-emerald' }, [
                       h('span', null, String(healthyKeys.value)),
                       h('span', { class: 'kpi-sub', style: { 'margin-left': '4px' } }, `/ ${totalKeys.value} 把`),
                       cooledKeys.value > 0 ? h('span', { class: 'pill red', style: { 'margin-left': '6px', 'font-size': '11px' } }, `❄${cooledKeys.value}`) : null,
                     ]),
-                    h('div', { class: 'text-muted', style: { 'font-size': '11.5px' } }, '支持单池动态追加、单 Key 探活与摘除'),
+                    h('div', { class: 'text-muted', style: { 'font-size': '11.5px' } }, '已排除停用、冷却及达到日限的 Key'),
                   ]),
                   h('div', { class: 'kpi-card' }, [
                     h('div', { class: 'kpi-label' }, '全池延迟 & 今日流量'),
@@ -5805,13 +5816,13 @@ return defineComponent({
 
                 h('div', { class: 'cph-capi-detect-bar' }, [
                   h('div', { class: 'row', style: { 'justify-content': 'space-between', gap: '8px', 'flex-wrap': 'wrap' } }, [
-                    h('span', { style: { 'font-size': '12px', color: 'var(--ink-secondary)' } }, '保存前验证接口连通性、自动识别协议/鉴权并拉取上游可用模型'),
+                    h('span', { style: { 'font-size': '12px', color: 'var(--ink-secondary)' } }, '探测模型目录和鉴权方式。实际调用权限请用「测试对话」确认。'),
                     h('button', { type: 'button', class: 'btn success sm', disabled: detectingPre.value, onClick: runPrecheckDetect }, [h(St, { name: 'zap', size: 12 }), detectingPre.value ? ' 智能探测中…' : ' 一键智能探测']),
                   ]),
                   preDetectResult.value ? h('div', { class: wt(['cph-capi-detect-res', preDetectResult.value.ok ? 'ok' : 'fail']) }, [
                     h('div', { class: 'row', style: { gap: '6px', 'flex-wrap': 'wrap', 'justify-content': 'space-between' } }, [
                       h('div', { class: 'row', style: { gap: '6px', 'flex-wrap': 'wrap' } }, [
-                        h('span', { class: wt(['pill', preDetectResult.value.ok ? 'green' : 'red']) }, preDetectResult.value.ok ? '连通正常' : '探测失败'),
+                        h('span', { class: wt(['pill', preDetectResult.value.catalogOnly || preDetectResult.value.modelsEndpointUnsupported ? 'amber' : preDetectResult.value.ok ? 'green' : 'red']) }, preDetectResult.value.catalogOnly ? '仅公开目录' : preDetectResult.value.modelsEndpointUnsupported ? '仅服务器可达' : preDetectResult.value.ok ? '目录可读' : '探测失败'),
                         preDetectResult.value.latencyMs ? h('span', { class: 'pill mono' }, `${preDetectResult.value.latencyMs}ms`) : null,
                         preDetectResult.value.modelsCount ? h('span', { class: 'pill blue' }, `${preDetectResult.value.modelsCount} 模型`) : null,
                         preDetectResult.value.balance ? h('span', { class: 'pill green' }, `余额 ${preDetectResult.value.balance.remain} ${preDetectResult.value.balance.unit}`) : null,
@@ -5985,7 +5996,7 @@ return defineComponent({
           h('div', { class: 'modal-header' }, [
             h('div', { class: 'row', style: { gap: '8px', 'flex-wrap': 'wrap' } }, [
               h('div', { class: 'modal-title' }, `${keyPoolEndpoint.value.name} — 密钥池与独立代理调度 (${keyPoolEndpoint.value.keyCount} 把)`),
-              h('span', { class: 'pill green' }, `健康 ${keyPoolEndpoint.value.healthyKeys}/${keyPoolEndpoint.value.enabledKeys ?? keyPoolEndpoint.value.keyCount}`),
+              h('span', { class: 'pill green' }, `可调度 ${keyPoolEndpoint.value.healthyKeys}/${keyPoolEndpoint.value.enabledKeys ?? keyPoolEndpoint.value.keyCount}`),
               keyPoolEndpoint.value.dedicatedProxyKeys > 0 ? h('span', { class: 'pill purple' }, `🌐 独享代理 ${keyPoolEndpoint.value.dedicatedProxyKeys} 把`) : null,
               keyPoolEndpoint.value.cooledKeys > 0 ? h('span', { class: 'pill red' }, `❄ 冷却 ${keyPoolEndpoint.value.cooledKeys}`) : null,
             ]),
@@ -6127,17 +6138,18 @@ return defineComponent({
                           ? h('span', { class: 'pill amber' }, '今日达限')
                           : k.inCooldown
                             ? h('span', { class: 'pill red' }, `❄ ${k.cooldownRemainingSec}s`)
-                            : (k.lastStatus === 401 || k.lastStatus === 403)
-                              ? h('span', { class: 'pill red' }, `HTTP ${k.lastStatus}`)
-                              : h('span', { class: 'pill green' }, '健康'),
+                            : !k.lastStatus ? h('span', { class: 'pill' }, '待验证')
+                              : k.lastError && k.lastStatus < 400 ? h('span', { class: 'pill amber' }, '响应异常')
+                              : k.lastStatus >= 400 ? h('span', { class: 'pill red' }, `HTTP ${k.lastStatus}`)
+                              : h('span', { class: 'pill green' }, '最近请求正常'),
                       k.lastLatencyMs != null ? h('span', { class: 'mono text-muted', style: { 'font-size': '11px' } }, `${k.lastLatencyMs}ms`) : null,
                     ]),
-                    h('div', { class: 'text-muted tabular', style: { 'font-size': '11px', 'margin-top': '2px' } }, `今 ${k.todayRequests || 0}次 · ${fmtTokCompact(k.todayTokens)} tok · ✓${k.successCount}/✗${k.failCount}`),
+                    h('div', { class: 'text-muted tabular', style: { 'font-size': '11px', 'margin-top': '2px' } }, `今日 ${k.todayRequests || 0} 次 · 进行中 ${k.inFlight || 0} · ${fmtTokCompact(k.todayTokens)} tok · ✓${k.successCount}/✗${k.failCount}`),
                     k.lastError ? h('div', { class: 'text-rose', style: { 'font-size': '10.5px', 'max-width': '190px', overflow: 'hidden', 'text-overflow': 'ellipsis', 'white-space': 'nowrap' }, title: k.lastError }, k.lastError) : null,
                   ]),
                   h('td', { style: { 'text-align': 'right', 'white-space': 'nowrap' } }, [
                     h('div', { class: 'row', style: { gap: '4px', 'justify-content': 'flex-end' } }, [
-                      h('button', { type: 'button', class: 'btn sm', style: { height: '24px', 'font-size': '11px', padding: '0 7px' }, disabled: rowBusy, title: '通过该 Key 专属代理通道探测连通性', onClick: () => probeSingleKey(keyPoolEndpoint.value.id, k) }, rowBusy ? '测中' : '单测'),
+                      h('button', { type: 'button', class: 'btn sm', style: { height: '24px', 'font-size': '11px', padding: '0 7px' }, disabled: rowBusy || !k.enabled, title: '通过该 Key 专属代理通道探测连通性', onClick: () => probeSingleKey(keyPoolEndpoint.value.id, k) }, rowBusy ? '测中' : '单测'),
                       h('button', { type: 'button', class: 'btn sm', style: { height: '24px', 'font-size': '11px', padding: '0 7px' }, onClick: () => { const ep = keyPoolEndpoint.value; keyPoolAccId.value = ''; openTestModal(ep, k.index); } }, '对话'),
                       k.inCooldown ? h('button', { type: 'button', class: 'btn sm', style: { height: '24px', 'font-size': '11px', padding: '0 7px' }, onClick: () => clearKeyPoolCooldown(keyPoolEndpoint.value.id, k.fingerprint) }, '解冻') : null,
                       (keyPoolEndpoint.value.keyCount || 0) > 1 ? h('button', { type: 'button', class: 'btn ghost sm text-rose', style: { height: '24px', padding: '0 6px' }, title: '移除该把 Key', onClick: () => removeSingleKey(keyPoolEndpoint.value.id, k) }, [h(St, { name: 'trash', size: 11 })]) : null,
@@ -6194,8 +6206,8 @@ return defineComponent({
             h('div', { class: 'field', style: { margin: 0 } }, [
               h('label', null, `指定 Key（共 ${testModalEndpoint.value.keyCount || 1} 把）`),
               h('select', { class: 'select', value: testForm.value.keyIndex, onChange: (ev) => { testForm.value.keyIndex = ev.target.value; } }, [
-                h('option', { value: '' }, '自动轮询选取健康 Key'),
-                ...(testModalEndpoint.value.keyStatuses || []).map((k) => h('option', { key: k.index, value: String(k.index) }, `Key #${k.index + 1}${k.label ? '·' + k.label : ''} (${k.maskedKey}) [${k.proxyLabel || '继承'}]${!k.enabled ? ' [停用]' : k.inCooldown ? ' [冷却中]' : ''}`)),
+                h('option', { value: '' }, '按池内策略选择可用 Key'),
+                ...(testModalEndpoint.value.keyStatuses || []).map((k) => h('option', { key: k.fingerprint, value: String(k.index), disabled: !k.healthy }, `Key #${k.index + 1}${k.label ? '·' + k.label : ''} (${k.maskedKey}) [${k.proxyLabel || '继承'}]${!k.enabled ? ' [停用]' : k.inCooldown ? ' [冷却中]' : k.dailyLimited ? ' [今日达限]' : ''}`)),
               ]),
             ]),
             testForm.value.protocol === 'images' || testForm.value.protocol === 'videos'

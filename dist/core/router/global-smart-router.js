@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 import { buildSmoothWeightedOrder, getEffectiveNearestExpiryAt, getShortTermExpiringInfo, isAccountEligible, sortEligibleAccounts } from './account-selector.js';
-import { hasCustomApiModelRules, resolveCustomApiMappedModel, matchCustomApiAccountModel, getCustomApiMatchTier, getCustomApiWeight, getCustomApiLatencyMs } from '../../channels/custom-api/index.js';
+import { customApiKeyReadyAt, hasCustomApiModelRules, resolveCustomApiMappedModel, matchCustomApiAccountModel, getCustomApiMatchTier, getCustomApiWeight, getCustomApiLatencyMs } from '../../channels/custom-api/index.js';
 import { computeSafeInputBudget, ContextLimitLearner } from './context-window.js';
 const MAX_WAITERS = 256;
 const ADAPTIVE_CAP_IDLE_RESET_MS = 5 * 60_000;
@@ -571,7 +571,7 @@ export class GlobalSmartRouter {
         if (!isAccountEligible(acc, busy, now, excludeAccountIds)) return false;
         if (dispatch && (busy >= this.getEffectiveMaxConcurrency(acc, now) || this.getPacingUnlockAt(acc.id, now) > now))
             return false;
-        if (acc.channelId === 'custom-api' && !matchCustomApiAccountModel(acc, upstreamModel)) return false;
+        if (acc.channelId === 'custom-api' && (!matchCustomApiAccountModel(acc, upstreamModel) || customApiKeyReadyAt(acc, upstreamModel, now) > now)) return false;
         const canon = this.canonicalModel(acc.channelId, upstreamModel);
         if (hasDepletedModelBucket(acc, upstreamModel, canon, now) || this.isModelBlockedByCooldown(acc, upstreamModel, now))
             return false;
@@ -588,7 +588,7 @@ export class GlobalSmartRouter {
             return false;
         if (excludeAccountIds?.has(acc.id))
             return false;
-        if (acc.channelId === 'custom-api' && !matchCustomApiAccountModel(acc, upstreamModel))
+        if (acc.channelId === 'custom-api' && (!matchCustomApiAccountModel(acc, upstreamModel) || customApiKeyReadyAt(acc, upstreamModel, now) > now))
             return false;
         if (acc.cooldownUntil && acc.cooldownUntil > now)
             return false;
@@ -863,7 +863,8 @@ export class GlobalSmartRouter {
                 if (limit?.limited) continue;
                 const matchedCooldown = this.matchedCooldown(acc.id, t.upstreamModel, canon, now);
                 const pacingUnlock = this.getPacingUnlockAt(acc.id, now);
-                const blockUntil = Math.max(acc.cooldownUntil && acc.cooldownUntil > now ? acc.cooldownUntil : 0, matchedCooldown?.cooldownUntil || 0, pacingUnlock);
+                const keyReady = t.channelId === 'custom-api' ? customApiKeyReadyAt(acc, t.upstreamModel, now) : 0;
+                const blockUntil = Math.max(acc.cooldownUntil || 0, matchedCooldown?.cooldownUntil || 0, pacingUnlock, keyReady);
                 if (blockUntil > now) {
                     if (blockUntil <= deadline)
                         return true;
@@ -901,7 +902,8 @@ export class GlobalSmartRouter {
                     continue;
                 const matchedCooldown = this.matchedCooldown(acc.id, t.upstreamModel, canon, now);
                 const pacingUnlock = this.getPacingUnlockAt(acc.id, now);
-                const blockUntil = Math.max(acc.cooldownUntil && acc.cooldownUntil > now ? acc.cooldownUntil : 0, matchedCooldown?.cooldownUntil || 0, pacingUnlock);
+                const keyReady = t.channelId === 'custom-api' ? customApiKeyReadyAt(acc, t.upstreamModel, now) : 0;
+                const blockUntil = Math.max(acc.cooldownUntil || 0, matchedCooldown?.cooldownUntil || 0, pacingUnlock, keyReady);
                 if (blockUntil > now && blockUntil - now <= maxCooldownWindowMs) {
                     if (earliest === null || blockUntil < earliest) {
                         earliest = blockUntil;
@@ -1013,6 +1015,7 @@ export class GlobalSmartRouter {
         let busyCount = 0;
         let zeroCredits = 0;
         let limiterBlocked = 0;
+        let keyBlocked = 0;
         let cooldownBlocked = 0;
         let earliestUnlockAt = null;
 
@@ -1036,9 +1039,14 @@ export class GlobalSmartRouter {
                 const canon = this.canonicalModel(t.channelId, t.upstreamModel);
                 const matchedCooldown = this.matchedCooldown(acc.id, t.upstreamModel, canon, now);
                 const accCooldown = acc.cooldownUntil && acc.cooldownUntil > now ? acc.cooldownUntil : 0;
-                if (this.isModelBlockedByCooldown(acc, t.upstreamModel, now) || accCooldown > 0) {
+                const keyReady = t.channelId === 'custom-api' ? customApiKeyReadyAt(acc, t.upstreamModel, now) : 0;
+                if (keyReady === Infinity) {
+                    keyBlocked++;
+                    continue;
+                }
+                if (this.isModelBlockedByCooldown(acc, t.upstreamModel, now) || accCooldown > 0 || keyReady > now) {
                     cooldownBlocked++;
-                    const until = Math.max(matchedCooldown?.cooldownUntil || 0, accCooldown);
+                    const until = Math.max(matchedCooldown?.cooldownUntil || 0, accCooldown, keyReady);
                     if (until > now && (earliestUnlockAt === null || until < earliestUnlockAt)) {
                         earliestUnlockAt = until;
                     }
@@ -1089,6 +1097,8 @@ export class GlobalSmartRouter {
                 parts.push(`${busyCount} 个账号并发占满`);
                 retryAfterSec = Math.min(retryAfterSec ?? 3, 3);
             }
+            if (keyBlocked > 0)
+                parts.push(`${keyBlocked} 个端点没有可用 Key，请检查密钥、停用和日限状态`);
             if (limiterBlocked > 0)
                 parts.push(`${limiterBlocked} 个账号触发本地限流配额`);
             if (zeroCredits > 0)
@@ -1478,13 +1488,16 @@ export class GlobalSmartRouter {
             const eligibleAccs = enabledAccs.filter((a) => this.isEligibleForModel(a, t.upstreamModel, now));
             if (eligibleAccs.length === 0) {
                 let unsupportedCnt = 0;
+                let unavailableKeys = 0;
                 let cdCnt = 0;
                 let zeroCnt = 0;
                 let busyCnt = 0;
                 for (const a of enabledAccs) {
                     if (t.channelId === 'custom-api' && !matchCustomApiAccountModel(a, t.upstreamModel)) { unsupportedCnt++; continue; }
+                    const keyReady = t.channelId === 'custom-api' ? customApiKeyReadyAt(a, t.upstreamModel, now) : 0;
+                    if (keyReady === Infinity) { unavailableKeys++; continue; }
                     const canon = this.canonicalModel(t.channelId, t.upstreamModel);
-                    if ((a.cooldownUntil && a.cooldownUntil > now) || this.isModelBlockedByCooldown(a, t.upstreamModel, now))
+                    if (keyReady > now || (a.cooldownUntil && a.cooldownUntil > now) || this.isModelBlockedByCooldown(a, t.upstreamModel, now))
                         cdCnt++;
                     else if ((a.remainCredits !== null && a.remainCredits <= 0 && !a.quotaDetail?.unlimited) || hasDepletedModelBucket(a, t.upstreamModel, canon, now))
                         zeroCnt++;
@@ -1493,6 +1506,7 @@ export class GlobalSmartRouter {
                 }
                 const parts = [];
                 if (unsupportedCnt) parts.push(`${unsupportedCnt} 个端点不支持此模型`);
+                if (unavailableKeys) parts.push(`${unavailableKeys} 个端点没有可用 Key`);
                 if (cdCnt > 0) parts.push(`${cdCnt}号冷却`);
                 if (zeroCnt > 0) parts.push(`${zeroCnt}号无余量/模型桶耗尽`);
                 if (busyCnt > 0) parts.push(`${busyCnt}号并发满载`);

@@ -650,6 +650,7 @@ export function registerProxyGatewayRoutes(app, deps) {
                             channelId: String(item.channelId),
                             accountId: String(item.accountId),
                             keyIndex: Number.isInteger(item.keyIndex) ? item.keyIndex : undefined,
+                            keyFingerprint: /^[a-f0-9]{12}$/.test(item.keyFingerprint) ? item.keyFingerprint : undefined,
                             model: typeof item.model === 'string' ? item.model : undefined,
                             seconds: typeof item.seconds === 'string' ? item.seconds : undefined,
                             size: typeof item.size === 'string' ? item.size : undefined,
@@ -681,6 +682,7 @@ export function registerProxyGatewayRoutes(app, deps) {
                     channelId: ev.channelId,
                     accountId: ev.accountId,
                     ...(Number.isInteger(ev.keyIndex) ? { keyIndex: ev.keyIndex } : {}),
+                    ...(ev.keyFingerprint ? { keyFingerprint: ev.keyFingerprint } : {}),
                     ...(ev.model ? { model: ev.model } : {}),
                     ...(ev.seconds ? { seconds: ev.seconds } : {}),
                     ...(ev.size ? { size: ev.size } : {}),
@@ -716,6 +718,7 @@ export function registerProxyGatewayRoutes(app, deps) {
             channelId: info.channelId,
             accountId: info.accountId,
             keyIndex: Number.isInteger(info.keyIndex) ? info.keyIndex : prev?.keyIndex,
+            keyFingerprint: info.keyFingerprint || (prev?.accountId === info.accountId ? prev.keyFingerprint : undefined),
             model: info.model || prev?.model,
             seconds: info.seconds != null ? String(info.seconds) : prev?.seconds,
             size: info.size != null ? String(info.size) : prev?.size,
@@ -954,7 +957,7 @@ export function registerProxyGatewayRoutes(app, deps) {
         }
         let forcedChannelId = rawForcedChannelId;
         let pinnedAccountId = rawPinnedAccountId;
-        let preferredKeyIndex = undefined;
+        let preferredKeyIndex, preferredKeyFingerprint;
         const apiKey = auth?.apiKey ?? null;
         const allowedChannels = apiKey && apiKey.allowedChannels.length > 0 ? new Set(apiKey.allowedChannels) : undefined;
         if (resourceKind && resourceId && !pinnedAccountId) {
@@ -965,6 +968,7 @@ export function registerProxyGatewayRoutes(app, deps) {
                     forcedChannelId = aff.channelId;
                     pinnedAccountId = aff.accountId;
                     preferredKeyIndex = aff.keyIndex;
+                    preferredKeyFingerprint = aff.keyFingerprint;
                 }
             }
         }
@@ -1304,26 +1308,21 @@ export function registerProxyGatewayRoutes(app, deps) {
             const keyCoolMs = isProxyErr
                 ? 90_000
                 : resolveUpstreamCooldownMs(deps.registry?.['custom-api'], statusCode, errPayload ?? errSnippet, errHeaders, errKind, globalSettings);
-            markCustomApiKeyFailed(failedLease.account, prepObj.selectedKey ?? prepObj.selectedKeyIndex, keyCoolMs, errSnippet, statusCode, failedLease.upstreamModel);
-            if (countHealthyCustomApiKeys(failedLease.account, failedLease.upstreamModel) <= 0)
+            const keyModel = prepObj.resolvedModel || failedLease.upstreamModel;
+            markCustomApiKeyFailed(failedLease.account, prepObj.selectedKey ?? prepObj.selectedKeyIndex, keyCoolMs, errSnippet, statusCode, keyModel);
+            if (preferredKeyFingerprint || preferredKeyIndex != null || countHealthyCustomApiKeys(failedLease.account, keyModel) <= 0)
                 return false;
-            if (!isProxyErr && hasUntriedFallbackChannel('custom-api')) {
-                if (isCustomApiPoolSaturationError(statusCode, errSnippet)) {
-                    return false;
-                }
-                if (statusCode === 429 || statusCode === 529) {
-                    const prevRetries = customKeyRetryCounts.get(failedLease.account.id) ?? 0;
-                    if (prevRetries >= 1) {
-                        return false;
-                    }
-                    customKeyRetryCounts.set(failedLease.account.id, prevRetries + 1);
-                }
+            // All keys in a shared TPM/RPM pool hit the same limit. Trying every
+            // key cannot recover capacity, including when this is the last route.
+            if (!isProxyErr && isCustomApiPoolSaturationError(statusCode, errSnippet)) return false;
+            if (!isProxyErr && statusCode === 429 && hasUntriedFallbackChannel('custom-api')) {
+                const prevRetries = customKeyRetryCounts.get(failedLease.account.id) ?? 0;
+                if (prevRetries >= 1) return false;
+                customKeyRetryCounts.set(failedLease.account.id, prevRetries + 1);
             }
             return true;
         };
-        const hasRouteFailoverCandidate = (failedLease, statusCode, errKind) => {
-            if (!failedLease || !isFatal4xxError(statusCode, errKind))
-                return false;
+        const hasAlternativeAccount = (failedLease) => {
             const now = Date.now();
             if (forcedChannelId) {
                 if (forcedChannelId === 'custom-api' && !pinnedAccountId) {
@@ -1360,6 +1359,8 @@ export function registerProxyGatewayRoutes(app, deps) {
                     isAccountSelectableForFailover(t.channelId, t.upstreamModel, a, now));
             });
         };
+        const hasRouteFailoverCandidate = (failedLease, statusCode, errKind) =>
+            Boolean(failedLease && isFatal4xxError(statusCode, errKind) && hasAlternativeAccount(failedLease));
         const buildFailureReleaseOutcome = (podRef, statusCode, errKind, errPayload, headers, errSnippet, isProxyErr = false) => {
             if (isTest)
                 return { cancelled: true };
@@ -1414,9 +1415,14 @@ export function registerProxyGatewayRoutes(app, deps) {
                 breakSticky: true,
             };
         };
-        const shouldRetryError = (statusCode, errKind, attempt, failedLease, _errSnippet = '', hasHealthyMultiKey = false) => {
+        const shouldRetryError = (statusCode, errKind, attempt, failedLease, errSnippet = '', hasHealthyMultiKey = false) => {
             if (attempt + 1 >= maxAttempts)
                 return false;
+            if (failedLease?.channelId === 'custom-api' && isCustomApiPoolSaturationError(statusCode, errSnippet)) {
+                // Do not let the generic concurrency backoff re-admit this exhausted pool.
+                concurrencyExcludedIds.delete(failedLease.account.id);
+                return retryOn429 && hasAlternativeAccount(failedLease);
+            }
             if (statusCode === 429 || errKind === 'quota_limited' || errKind === 'concurrency_limited')
                 return retryOn429;
             if (statusCode >= 500 || statusCode === 408 || errKind === 'upstream_error' || errKind === 'transient')
@@ -1749,7 +1755,10 @@ export function registerProxyGatewayRoutes(app, deps) {
                         effectiveReasoning = `client:${clientReasoningDesc}`;
                     }
                 }
-                const p = await pod.prepareChatRequest(lease.account, {
+                // Reserve a synchronous custom-key selection before yielding to
+                // another request. A preparation retry replaces its own slot.
+                if (activeCustomKeySlot) syncCustomKeySlot(null);
+                const pending = pod.prepareChatRequest(lease.account, {
                     model: requestedModel,
                     upstreamModel: lease.upstreamModel,
                     body: outboundBody,
@@ -1762,6 +1771,7 @@ export function registerProxyGatewayRoutes(app, deps) {
                     upstreamSubpath,
                     multipartParts: req._multipartParts,
                     ...(preferredKeyIndex != null ? { keyIndex: preferredKeyIndex } : {}),
+                    ...(preferredKeyFingerprint ? { keyFingerprint: preferredKeyFingerprint } : {}),
                     degraded: degradedMode,
                     modelCapabilities: modelRec?.capabilities,
                     stickyKey: sessionKey,
@@ -1769,6 +1779,8 @@ export function registerProxyGatewayRoutes(app, deps) {
                     isFailoverAttempt: attempt > 0,
                     clientHeaders: Object.keys(passthroughHeaders).length > 0 ? passthroughHeaders : undefined,
                 });
+                const p = lease.channelId === 'custom-api' && typeof pending?.then !== 'function' ? pending : await pending;
+                if (lease.channelId === 'custom-api') syncCustomKeySlot(p);
                 applyRuntimeProtocolOverrides(lease.channelId, p);
                 // Keep routing/cooldown keys stable; report the model actually sent separately.
                 if (lease.channelId === 'custom-api' || lease.channelId === 'raccoon') {
@@ -2029,7 +2041,6 @@ export function registerProxyGatewayRoutes(app, deps) {
                             }));
                             currentPrepared = cmpPrepared;
                             syncEffectiveProxyInfo(cmpPrepared);
-                            syncCustomKeySlot(cmpPrepared);
                             const cmpRes = await execStream(cmpPrepared);
                             if (cmpRes.status < 200 || cmpRes.status >= 300) {
                                 let cmpParsedErr = null;
@@ -2100,7 +2111,6 @@ export function registerProxyGatewayRoutes(app, deps) {
                     }
                 }
                 syncEffectiveProxyInfo(prepared);
-                syncCustomKeySlot(prepared);
                 const effReqTimeoutMs = prepared.timeoutMsOverride || requestTimeoutMs;
                 const upstreamProto = prepared.upstreamProtocol ?? 'openai-chat';
                 // ── Path A-MuseAi: Meta Muse Web (muse.ai) Pure-Protocol Noise Chat / Image / Video ──
@@ -2538,7 +2548,6 @@ export function registerProxyGatewayRoutes(app, deps) {
                         currentPrepared = prepared;
                     }
                     syncEffectiveProxyInfo(prepared);
-                    syncCustomKeySlot(prepared);
                     let rawRes = await deps.transport.requestRaw(getEffTransportAccount(prepared), {
                         method: prepared.method,
                         url: prepared.url,
@@ -2561,7 +2570,6 @@ export function registerProxyGatewayRoutes(app, deps) {
                             prepared = await buildPrepared(false);
                             currentPrepared = prepared;
                             syncEffectiveProxyInfo(prepared);
-                            syncCustomKeySlot(prepared);
                             rawRes = await deps.transport.requestRaw(getEffTransportAccount(prepared), {
                                 method: prepared.method,
                                 url: prepared.url,
@@ -2685,7 +2693,8 @@ export function registerProxyGatewayRoutes(app, deps) {
                             rememberResourceAffinity(affKind, extractedResId, {
                                 channelId: lease.channelId,
                                 accountId: lease.account.id,
-                                keyIndex: prepared.selectedKeyIndex,
+                                keyIndex: prepared.selectedKey ? prepared.selectedKeyIndex : undefined,
+                                keyFingerprint: prepared.selectedKeyFingerprint,
                                 model: requestedModel || undefined,
                                 seconds: rawBody?.seconds ?? rawBody?.duration,
                                 size: rawBody?.size,
@@ -2852,7 +2861,6 @@ export function registerProxyGatewayRoutes(app, deps) {
                     prepared = streamPrepared(prepared);
                     currentPrepared = prepared;
                     syncEffectiveProxyInfo(prepared);
-                    syncCustomKeySlot(prepared);
                     let upstreamRes = await execStream(prepared);
                     if (upstreamRes.status < 200 || upstreamRes.status >= 300) {
                         const parseStreamErr = (raw) => {
@@ -2872,14 +2880,12 @@ export function registerProxyGatewayRoutes(app, deps) {
                             prepared = streamPrepared(await buildPrepared(true));
                             currentPrepared = prepared;
                             syncEffectiveProxyInfo(prepared);
-                syncCustomKeySlot(prepared);
                             upstreamRes = await execStream(prepared);
                         }
                         else if (errKind === 'token_expired' && (await tryRefreshToken())) {
                             prepared = streamPrepared(await buildPrepared(false));
                             currentPrepared = prepared;
                             syncEffectiveProxyInfo(prepared);
-                syncCustomKeySlot(prepared);
                             upstreamRes = await execStream(prepared);
                         }
                         if (upstreamRes.status < 200 || upstreamRes.status >= 300) {
@@ -3026,7 +3032,6 @@ export function registerProxyGatewayRoutes(app, deps) {
                                     prepared = streamPrepared(await buildPrepared(true));
                                     currentPrepared = prepared;
                                     syncEffectiveProxyInfo(prepared);
-                                    syncCustomKeySlot(prepared);
                                     upstreamRes = await execStream(prepared);
                                     if (upstreamRes.status >= 200 && upstreamRes.status < 300)
                                         continue;
@@ -3038,7 +3043,6 @@ export function registerProxyGatewayRoutes(app, deps) {
                                     prepared = streamPrepared(await buildPrepared(degradedAttempted));
                                     currentPrepared = prepared;
                                     syncEffectiveProxyInfo(prepared);
-                                    syncCustomKeySlot(prepared);
                                     upstreamRes = await execStream(prepared);
                                     if (upstreamRes.status >= 200 && upstreamRes.status < 300)
                                         continue;
@@ -3443,7 +3447,6 @@ export function registerProxyGatewayRoutes(app, deps) {
                     currentPrepared = prepared;
                 }
                 syncEffectiveProxyInfo(prepared);
-                syncCustomKeySlot(prepared);
                 let res = await deps.transport.requestJson(getEffTransportAccount(prepared), {
                     method: prepared.method,
                     url: prepared.url,
@@ -3466,7 +3469,6 @@ export function registerProxyGatewayRoutes(app, deps) {
                         }
                         currentPrepared = prepared;
                         syncEffectiveProxyInfo(prepared);
-                syncCustomKeySlot(prepared);
                         res = await deps.transport.requestJson(getEffTransportAccount(prepared), {
                             method: prepared.method,
                             url: prepared.url,
@@ -3484,7 +3486,6 @@ export function registerProxyGatewayRoutes(app, deps) {
                         }
                         currentPrepared = prepared;
                         syncEffectiveProxyInfo(prepared);
-                syncCustomKeySlot(prepared);
                         res = await deps.transport.requestJson(getEffTransportAccount(prepared), {
                             method: prepared.method,
                             url: prepared.url,
@@ -3812,7 +3813,8 @@ export function registerProxyGatewayRoutes(app, deps) {
                     rememberResourceAffinity('videos', adaptedResData.id, {
                         channelId: lease.channelId,
                         accountId: lease.account.id,
-                        keyIndex: prepared.selectedKeyIndex,
+                        keyIndex: prepared.selectedKey ? prepared.selectedKeyIndex : undefined,
+                        keyFingerprint: prepared.selectedKeyFingerprint,
                         model: adaptedResData.model || requestedModel || undefined,
                         seconds: adaptedResData.seconds,
                         size: adaptedResData.size,
@@ -3919,6 +3921,12 @@ export function registerProxyGatewayRoutes(app, deps) {
                         ? err.statusCode
                         : 502;
                 const attemptLatencyMs = Date.now() - startMs;
+                if (lease.channelId === 'custom-api' && err?.code === 'CUSTOM_KEY_UNAVAILABLE') {
+                    releaseOutcome = { cancelled: true, breakSticky: true };
+                    reply.code(err.statusCode).send(formatProtocolError(protocol, err.message,
+                        err.statusCode === 429 ? 'rate_limit_error' : 'invalid_request_error'));
+                    return;
+                }
                 const catchErrKind = isIdleStall
                     ? 'transient'
                     : err instanceof UpstreamStreamError
@@ -3937,7 +3945,7 @@ export function registerProxyGatewayRoutes(app, deps) {
                 const willMarkCustomKeyPool = lease.channelId === 'custom-api' &&
                     currentPrepared &&
                     Number(currentPrepared.totalKeys || 1) > 1 &&
-                    (catchKeyProxyFailed || statusCode === 401 || statusCode === 402 || statusCode === 403 || statusCode === 429 || statusCode === 529 || catchErrKind === 'quota_limited' || catchErrKind === 'concurrency_limited' || catchErrKind === 'token_expired' || catchErrKind === 'transient');
+                    (catchKeyProxyFailed || catchErrKind === 'quota_limited' || catchErrKind === 'concurrency_limited' || catchErrKind === 'token_expired' || catchErrKind === 'transient');
                 if (lease.channelId === 'custom-api' && currentPrepared?.selectedKey && !willMarkCustomKeyPool) {
                     recordCustomApiKeyResult(lease.account.id, currentPrepared.selectedKey, {
                         ok: false,
