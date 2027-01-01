@@ -482,9 +482,11 @@ export function createCodexChannel(transport) {
                 responsesBody = openAiChatToResponsesBody(req.body, model, true);
             }
             const effort = String(req.body?.reasoning_effort || req.body?.reasoning?.effort || req.rawBody?.reasoning?.effort || req.modelCapabilities?.reasoningEffort || '').trim();
+            const serviceTier = String(req.rawBody?.service_tier || req.body?.service_tier || '').trim();
             const { body } = toCodexBackendBody(responsesBody, {
                 model,
                 effort,
+                serviceTier,
                 sessionId,
                 threadId,
                 installationId: String(creds.installationId || ''),

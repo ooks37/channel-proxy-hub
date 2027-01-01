@@ -983,9 +983,7 @@ function normalizeOpenAiReasoningEffort(raw) {
         return '';
     if (s === 'none' || s === 'off' || s === 'disabled')
         return 'none';
-    if (s === 'max')
-        return 'xhigh';
-    if (s === 'minimal' || s === 'low' || s === 'medium' || s === 'high' || s === 'xhigh')
+    if (s === 'minimal' || s === 'low' || s === 'medium' || s === 'high' || s === 'xhigh' || s === 'max')
         return s;
     return s;
 }

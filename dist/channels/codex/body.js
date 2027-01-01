@@ -5,7 +5,7 @@
 import crypto from 'node:crypto';
 import { sanitizeToolHistory } from '../../core/disguise/history-sanitizer.js';
 
-const CODEX_DROP_KEYS = ['temperature', 'top_p', 'max_output_tokens', 'metadata', 'user', 'previous_response_id', 'service_tier', 'stream_options'];
+const CODEX_DROP_KEYS = ['temperature', 'top_p', 'max_output_tokens', 'metadata', 'user', 'previous_response_id', 'stream_options'];
 
 function contentText(content) {
     if (typeof content === 'string')
@@ -137,9 +137,27 @@ function normalizeEffort(raw) {
         return '';
     if (v === 'minimal' || v === 'none')
         return 'low';
-    if (['low', 'medium', 'high', 'xhigh', 'max', 'ultra'].includes(v))
+    if (['low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent'].includes(v))
         return v;
     return '';
+}
+
+function normalizeServiceTier(raw) {
+    const v = String(raw || '').trim().toLowerCase();
+    if (!v)
+        return '';
+    if (v === 'fast')
+        return 'priority';
+    if (['priority', 'default', 'auto', 'flex'].includes(v))
+        return v;
+    return '';
+}
+
+function normalizeReasoningSummary(raw) {
+    const v = String(raw || '').trim().toLowerCase();
+    if (['auto', 'concise', 'detailed', 'none'].includes(v))
+        return v;
+    return 'auto';
 }
 
 /**
@@ -178,7 +196,13 @@ export function toCodexBackendBody(responsesBody, opts = {}) {
     include.add('reasoning.encrypted_content');
     body.include = [...include];
     const effort = normalizeEffort(opts.effort || body.reasoning?.effort) || 'medium';
-    body.reasoning = { effort, summary: 'auto' };
+    const summary = normalizeReasoningSummary(opts.reasoningSummary ?? body.reasoning?.summary);
+    body.reasoning = { effort, summary };
+    const serviceTier = normalizeServiceTier(opts.serviceTier ?? body.service_tier);
+    if (serviceTier)
+        body.service_tier = serviceTier;
+    else
+        delete body.service_tier;
     if (typeof body.model !== 'string' || !body.model)
         body.model = opts.model || '';
     const sessionId = opts.sessionId || codexStableUuid('codex-session');

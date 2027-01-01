@@ -3001,7 +3001,12 @@ export function registerProxyGatewayRoutes(app, deps) {
                             ...(prepared.streamOptions || {}),
                         });
                         try {
-                            gated = await openGatedCanonicalStream(canonicalEvents);
+                            const releaseOnUpstreamAccepted = lease.channelId === 'codex'
+                                && clientWantsStream
+                                && protocol === 'responses'
+                                && !isStreamToImageBridge
+                                && !isStreamToVideoBridge;
+                            gated = await openGatedCanonicalStream(canonicalEvents, { releaseOnUpstreamAccepted });
                             break;
                         }
                         catch (gateErr) {

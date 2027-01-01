@@ -7,6 +7,21 @@ All notable releases of **Channel Proxy Hub** follow [Semantic Versioning](https
 
 ---
 
+## [v1.39.2] — 2027-01-01
+
+### Codex / Responses 深度流式加速、保留 `max` 思考档位与精准解码速率统计
+
+- **消除 Codex `openai-responses` 流式推理前 6–15s 无响应头阻塞 (`stream-translator.js`, `proxy-gateway.js`)**：
+  - `parseOpenAiResponsesSse` 识别 `response.created` / `response.in_progress` 并发出 `upstream_accepted` 信号；对 `codex` 原生流式 `responses` 请求启用 `openGatedCanonicalStream(..., { releaseOnUpstreamAccepted: true })`，在 ~0.75s 上游确认后立即下发 HTTP 200 SSE 响应头并激活 15s 心跳保活，不再在 `xhigh`/`max` 隐式推理期间卡住客户端连接，同时保持其他渠道首包容错故障转移门禁不变。
+- **保留 `max` / `persistent` 思考档位并透传 `service_tier` (`codex/body.js`, `codex/index.js`, `custom-api/index.js`, `phanthy-work/index.js`)**：
+  - Codex `toCodexBackendBody` 不再丢弃 `service_tier`（支持透传 `priority` / `default` / `auto` / `flex`，并将 `fast` 规范化为 `priority`），支持 `persistent` 档位并保留客户端合法的 `reasoning.summary`。
+  - 修复 `custom-api`（`max -> xhigh`）与 `phanthy-work`（`max -> high`）对 OpenAI 思考档位的隐式降级，完整透传 `max`。
+- **修复隐式推理导致的 `output_tps` 虚高与延长 SOCKS5 预认证待机池 (`stats-repo.js`, `proxy-agent-factory.js`)**：
+  - `computeOutputTps` 增加前置隐式思考防失真保护，避免推理完成后瞬间吐出可见文本导致日志显示 `2000–4000 t/s` 虚高值。
+  - 将 SOCKS5 预认证待机连接池 TTL 从 `28s` 提升至 `50s`（活跃窗口 `180s`），覆盖 Agent 工具调用 30–45s 间隙，减少反复握手开销。
+
+---
+
 ## [v1.36.0] — 2027-01-01
 
 ### 本地内置客户端轻量模式（免反复下载/删除安装包）与解除 AI 加密/鉴权源码改写限制

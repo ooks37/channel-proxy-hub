@@ -11,7 +11,13 @@ export function computeOutputTps(outputTokens, latencyMs, ttftMs) {
     if (!Number.isFinite(out) || out <= 0 || !Number.isFinite(lat) || lat <= 0)
         return null;
     const ttft = ttftMs != null && Number.isFinite(Number(ttftMs)) ? Number(ttftMs) : null;
-    const decodeMs = ttft != null && lat > ttft + 20 ? lat - ttft : lat;
+    let decodeMs = lat;
+    if (ttft != null && lat > ttft + 20) {
+        const rawDecodeMs = lat - ttft;
+        const rawTps = out / (rawDecodeMs / 1000);
+        // Guard against hidden pre-TTFT reasoning bursts producing bogus 2000-4000+ t/s readings
+        decodeMs = (rawDecodeMs < 250 && rawTps > 600) ? lat : rawDecodeMs;
+    }
     if (decodeMs <= 0)
         return null;
     return Math.round((out / (decodeMs / 1000)) * 10) / 10;

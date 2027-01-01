@@ -157,8 +157,8 @@ export function redactProxyUrl(rawUrl) {
 // 3. Per-agent TLS Session Resumption LRU cache (fixing socks-proxy-agent extending http.Agent & ignoring maxCachedSessions)
 // 4. Clean handshake error listener detachment so pooled keep-alive sockets never leak/destroy req
 const STANDBY_MAX_PER_PROXY = 2;
-const STANDBY_TTL_MS = 28_000;
-const STANDBY_ACTIVE_WINDOW_MS = 120_000;
+const STANDBY_TTL_MS = 50_000;
+const STANDBY_ACTIVE_WINDOW_MS = 180_000;
 const STANDBY_DIAL_TIMEOUT_MS = 6_000;
 const socks5StandbyPools = new Map();
 

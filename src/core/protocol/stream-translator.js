@@ -944,6 +944,10 @@ export async function* parseOpenAiResponsesSseStream(chunks) {
             yield { type: 'error', message: String(msg), statusCode, rawPayload: obj };
             return;
         }
+        if (evType === 'response.created' || evType === 'response.in_progress') {
+            yield { type: 'upstream_accepted', eventType: evType };
+            return;
+        }
         if ((evType === 'response.output_text.delta' || evType === 'response.refusal.delta') && typeof obj?.delta === 'string') {
             if (obj?.item_id)
                 textStreamedItems.add(String(obj.item_id));
@@ -1708,9 +1712,10 @@ export function parseUpstreamStreamToCanonical(upstreamProtocol, chunks, options
  * If upstream emits an error event or closes empty BEFORE yielding content, throws UpstreamStreamError
  * BEFORE HTTP 200 headers are committed — enabling transparent failover to the next account/channel!
  */
-export async function openGatedCanonicalStream(source) {
+export async function openGatedCanonicalStream(source, opts = {}) {
     const iter = source[Symbol.asyncIterator]();
     const buffered = [];
+    const releaseOnUpstreamAccepted = Boolean(opts?.releaseOnUpstreamAccepted);
     const isContentEvent = (e) => e.type === 'text' ||
         e.type === 'reasoning' ||
         e.type === 'tool_call' ||
@@ -1741,7 +1746,7 @@ export async function openGatedCanonicalStream(source) {
             throw new UpstreamStreamError(ev.message, ev.statusCode ?? 502, ev.rawPayload ?? null);
         }
         buffered.push(ev);
-        if (isContentEvent(ev)) {
+        if (isContentEvent(ev) || (releaseOnUpstreamAccepted && ev.type === 'upstream_accepted')) {
             break;
         }
     }

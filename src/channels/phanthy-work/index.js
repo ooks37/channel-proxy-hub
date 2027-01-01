@@ -463,8 +463,7 @@ function normalizeOpenAiReasoningEffort(raw) {
     const s = String(raw || '').trim().toLowerCase();
     if (!s || s === 'auto' || s === 'default') return '';
     if (s === 'none' || s === 'off' || s === 'disabled') return 'none';
-    if (s === 'max') return 'high';
-    if (['minimal', 'low', 'medium', 'high', 'xhigh'].includes(s)) return s;
+    if (['minimal', 'low', 'medium', 'high', 'xhigh', 'max'].includes(s)) return s;
     return s;
 }
 

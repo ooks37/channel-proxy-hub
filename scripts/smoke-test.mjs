@@ -1516,7 +1516,7 @@ test('Protocol passthrough, SSE parallel tool/usage parity, multipart image edit
         assert.equal(usedAfterHit, 30, 'cache hit must not deduct API key token quota');
         const c2 = await app.inject({ method: 'POST', url: '/v1/chat/completions', headers: { authorization: `Bearer ${keyCreated.keyValue}` }, payload: { model: 'gpt-chat:max', stream: false, messages: [{ role: 'user', content: 'hi' }] } });
         assert.equal(c2.headers['x-cph-cache'], 'MISS');
-        assert.match(c2.json().choices[0].message.content, /-xhigh$/);
+        assert.match(c2.json().choices[0].message.content, /-max$/);
 
         // Classifiers & ALLOW_LOCAL_PROXY
         const { createZCodeCnChannel } = await import('../dist/channels/zcode-cn/index.js');
