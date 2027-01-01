@@ -452,11 +452,13 @@ export function quotaUpdateFromMuseMint(minted) {
         packages.push({ name: '7天窗口', remain: 100 - used, total: 100, used, ...(expiryAt ? { expiryAt } : {}) });
     }
     const remainKnown = maxUsed != null;
+    const remainVal = remainKnown ? 100 - maxUsed : null;
     return {
         message: `Muse Code 通道正常 · ${parts.join(' · ')}`,
         quotaUpdate: {
             remainKnown,
-            remain: remainKnown ? 100 - maxUsed : null,
+            remain: remainVal,
+            remainCredits: remainVal,
             total: remainKnown ? 100 : null,
             used: remainKnown ? maxUsed : null,
             planName,
@@ -505,7 +507,7 @@ export function createMuseChannel(transport) {
                     id: 'get_balance',
                     name: '查询 Muse Code 订阅额度',
                     description: '通过 /muse-code/key 读取 5 小时与 7 天额度窗口及套餐状态',
-                    category: 'balance',
+                    category: 'quota',
                     supportsBatch: true,
                 },
             ],

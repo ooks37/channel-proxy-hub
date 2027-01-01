@@ -766,13 +766,16 @@ export function createTraeChannel(transport) {
                         'Content-Type': 'application/json',
                         Accept: 'application/json',
                         ...(useDeviceProof ? { 'x-cloudide-token': '' } : {}),
-                        'User-Agent': TRAE_CLIENT_UA,
+                        'User-Agent': getTraeClientUa(),
                     },
                     body,
                     timeoutMs: 20_000,
                 });
             };
             const modes = devicePrivateKey ? [true, false] : [false];
+            let lastTransientStatus = 0;
+            let lastTransientErr = '';
+            let sawAuthRevoked = false;
             for (const clientId of clientIds) {
                 let clientMismatch = false;
                 for (const host of candidateHosts) {
@@ -785,6 +788,7 @@ export function createTraeChannel(transport) {
                             if (err?.name === 'EgressProxyUnreachableError' || err?.name === 'EgressProxyMissingError') {
                                 throw err;
                             }
+                            lastTransientErr = err?.message || String(err);
                             continue;
                         }
                         if (res.status >= 200 && res.status < 300) {
@@ -814,7 +818,11 @@ export function createTraeChannel(transport) {
                             continue;
                         }
                         if (res.status === 401 || rawText.includes('20101')) {
-                            return null;
+                            sawAuthRevoked = true;
+                            throw new Error(`Trae refresh token invalid/expired (HTTP ${res.status}${rawText.includes('20101') ? ', code=20101' : ''})`);
+                        }
+                        if (res.status >= 500 || res.status === 429 || res.status === 408) {
+                            lastTransientStatus = res.status;
                         }
                     }
                     if (clientMismatch)
@@ -822,6 +830,9 @@ export function createTraeChannel(transport) {
                 }
                 if (!clientMismatch)
                     break;
+            }
+            if (!sawAuthRevoked && (lastTransientStatus > 0 || lastTransientErr)) {
+                throw new Error(`Trae 续期暂遇上游波动 (${lastTransientStatus ? `HTTP ${lastTransientStatus}` : lastTransientErr})，已保留原凭据`);
             }
             return null;
         },

@@ -676,6 +676,19 @@ export function create_ActivitiesTabProV2() {
               },
             });
           }
+          if (!res.batch && res.result?.data?.captchaRequired && res.result?.data?.captchaConfig?.prefix && !isZCode.value && !opts._isCaptchaRetry && typeof R.openAliyunCaptcha === 'function') {
+            emit('notify', `[${act.name}] 需要完成官方阿里云滑块核验，请在弹出窗口滑动验证…`, 'warn');
+            const solved = await R.openAliyunCaptcha({ ...res.result.data.captchaConfig, tryTraceless: false });
+            return await runActivity(act, {
+              ...opts,
+              _isCaptchaRetry: true,
+              params: {
+                ...(opts.params || {}),
+                captchaVerifyParam: solved.param,
+                captchaRegion: solved.region,
+              },
+            });
+          }
           if (res.batch) {
             const list = Array.isArray(res.results) ? res.results : [];
             const ok = list.filter((x) => x.success).length;
@@ -683,6 +696,7 @@ export function create_ActivitiesTabProV2() {
             const fail = list.length - ok - skipped;
             const capRows = list.filter((x) => x.data?.code === 3007);
             const cap3007 = capRows.length;
+            const genericCapRows = !isZCode.value ? list.filter((x) => x.data?.captchaRequired && x.data?.captchaConfig?.prefix) : [];
             if (list.length === 0) emit('notify', `[${act.name}] 本次未执行，请核对已签、跳过或暂缓状态`);
             else if (cap3007 > 0 && isZCode.value && typeof R.openAliyunCaptcha === 'function') {
               const firstCap = capRows[0].data || {};
@@ -697,8 +711,32 @@ export function create_ActivitiesTabProV2() {
               });
               return;
             }
+            else if (genericCapRows.length > 0 && typeof R.openAliyunCaptcha === 'function') {
+              let capOk = 0;
+              for (let idx = 0; idx < genericCapRows.length; idx++) {
+                const row = genericCapRows[idx];
+                emit('notify', `[${act.name}] 第 ${idx + 1}/${genericCapRows.length} 个账号（${row.accountName || row.accountId}）需要阿里云滑块核验…`, 'warn');
+                try {
+                  const solved = await R.openAliyunCaptcha({ ...row.data.captchaConfig, tryTraceless: false });
+                  const singleRes = await api(`/api/channels/${props.channelMeta.id}/activities/${act.id}/run`, {
+                    method: 'POST',
+                    body: JSON.stringify({
+                      accountId: row.accountId,
+                      params: { ...(opts.params || {}), captchaVerifyParam: solved.param, captchaRegion: solved.region },
+                    }),
+                    timeoutMs: 120000,
+                  });
+                  if (singleRes?.result?.success) capOk++;
+                } catch (capErr) {
+                  emit('notify', `滑块核验已中止 (${capOk}/${genericCapRows.length} 成功): ${capErr?.message || capErr}`, 'warn');
+                  break;
+                }
+              }
+              emit('notify', `[${act.name}] 滑块领取完成：成功 ${ok + capOk} / ${list.length}`, capOk > 0 ? 'success' : 'warn');
+            }
             else if (cap3007 > 0) emit('notify', `[${act.name}] 发现可领礼包，${cap3007} 个账号需完成安全验证 (3007)，请点击上方「连续验证补领全部」`, 'warn');
             else if (skipped === list.length && list.some((x) => x.data?.windowNotOpen)) emit('notify', `[${act.name}] 上游当前暂未开窗（不锁当天后续定时窗口，开窗后将自动探测领取）`);
+            else if (skipped === list.length && list.some((x) => x.data?.inProgress)) emit('notify', `[${act.name}] 当前进行中（到站或达标后下次定时自动领奖）`);
             else emit('notify', `[${act.name}] 执行完成：成功 ${ok} / 跳过 ${skipped} / 失败 ${fail}`, fail > 0 ? 'warn' : 'success');
           } else {
             const r = res.result || {};
@@ -946,7 +984,7 @@ export function create_ActivitiesTabProV2() {
               uncfgCount > 0
                 ? h('button', { type: 'button', class: 'btn primary sm', disabled: applyingRec.value, onClick: applyRecommendedPlan }, [h(Icon, { name: 'zap', size: 13 }), applyingRec.value ? ' 配置中...' : ` 一键按类型配齐推荐定时 (${uncfgCount})`])
                 : null,
-              pAct && !isZCode.value && suiteJob.value
+              pAct && !isZCode.value && (suiteJob.value || plan.daily.length > 1)
                 ? h('button', { type: 'button', class: uncfgCount > 0 ? 'btn sm' : 'btn primary sm', disabled: Boolean(runningKey.value) || pSum.total === 0, onClick: runDailyAllNow }, [h(Icon, { name: 'check', size: 13 }), runningKey.value === '__daily_all__' ? ' 签到领礼包中...' : ' 一键签到领礼包'])
                 : (pAct && pSum.pending > 0
                     ? h('button', { type: 'button', class: uncfgCount > 0 ? 'btn sm' : 'btn primary sm', disabled: Boolean(runningKey.value) || pSum.total === 0, onClick: () => runActivity(pAct, { onlyPending: true }) }, [h(Icon, { name: 'check', size: 13 }), runningKey.value === `${pAct.id}:pending` ? ' 执行中...' : (isZCode.value ? ` 一键签到领礼包 (${pSum.pending})` : ` 补签今日 (${pSum.pending})`)])
@@ -1478,7 +1516,7 @@ export function create_ActivitiesTabProV2() {
                               h('td', { class: 'tabular text-muted', style: { 'font-size': '11.5px', 'white-space': 'nowrap' } }, fmtBjClock(lg.createdAt)),
                               h('td', { style: { 'font-weight': '600', 'font-size': '12.5px', 'white-space': 'nowrap' } }, lg.accountName || lg.accountId),
                               h('td', { style: { 'font-size': '12px', 'white-space': 'nowrap' } }, lg.activityName || lg.activityId),
-                              h('td', null, [h('span', { class: `pill ${lg.skipped ? '' : lg.success ? 'green' : 'red'}` }, lg.skipped ? '跳过' : lg.success ? ((lg.alreadyCompleted ?? lg.already_completed) ? '已签跳过' : '成功') : '失败')]),
+                              h('td', null, [h('span', { class: `pill ${lg.rawDetail?.inProgress ? 'blue' : lg.rawDetail?.windowNotOpen ? 'amber' : lg.skipped ? '' : lg.success ? 'green' : 'red'}` }, lg.rawDetail?.inProgress ? '进行中' : lg.rawDetail?.windowNotOpen ? '待开窗' : lg.skipped ? '跳过' : lg.success ? ((lg.alreadyCompleted ?? lg.already_completed) ? '已签跳过' : '成功') : '失败')]),
                               h('td', { style: { 'max-width': '420px', 'font-size': '12px', color: 'var(--ink-secondary)', cursor: 'pointer' }, onClick: () => { expandedLogId.value = expanded ? null : lg.id; } }, [
                                 lg.rewardSummary ? h('span', { class: 'pill green', style: { 'font-size': '10.5px', 'margin-right': '6px' } }, lg.rewardSummary) : null,
                                 h('span', { style: expanded ? { 'white-space': 'pre-wrap', 'word-break': 'break-word' } : {} }, expanded ? (lg.message || '') : String(lg.message || '').slice(0, 90) + (String(lg.message || '').length > 90 ? '…' : '')),

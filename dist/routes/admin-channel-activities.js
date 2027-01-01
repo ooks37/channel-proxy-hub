@@ -267,7 +267,8 @@ export function registerAdminChannelActivityRoutes(app, deps, helpers) {
                 res = await pod.executeActivity(activityId, account, params);
             }
             const isWindowNotOpen = Boolean(res.data?.windowNotOpen);
-            if (!isWindowNotOpen && isSkippedActivity(res)) res = { ...res, alreadyCompleted: true, data: { ...res.data, skipped: true } };
+            const isInProgress = Boolean(res.data?.inProgress);
+            if (!isWindowNotOpen && !isInProgress && isSkippedActivity(res)) res = { ...res, alreadyCompleted: true, data: { ...res.data, skipped: true } };
             const current = deps.accountRepo.getById(channelId, accountId);
             if (!current || (account.enabled && !current.enabled) || JSON.stringify(current.credentials) !== JSON.stringify(account.credentials)) {
                 deps.scheduler.journal.set(channelId,activityId,[accountId],{state:'uncertain'});
@@ -279,7 +280,9 @@ export function registerAdminChannelActivityRoutes(app, deps, helpers) {
             }
             if (res.quotaUpdate) {
                 const nowQuo = Date.now();
-                const nextRemain = res.quotaUpdate.remainCredits !== undefined ? res.quotaUpdate.remainCredits : account.remainCredits;
+                const nextRemain = res.quotaUpdate.remainCredits !== undefined
+                    ? res.quotaUpdate.remainCredits
+                    : (res.quotaUpdate.remain !== undefined ? res.quotaUpdate.remain : account.remainCredits);
                 const cleanedPrevExp = account.nearestExpiryAt && account.nearestExpiryAt > nowQuo ? account.nearestExpiryAt : null;
                 const nextExpiry = res.quotaUpdate.nearestExpiryAt !== undefined ? res.quotaUpdate.nearestExpiryAt : cleanedPrevExp;
                 const nextDetail = mergeQuotaDetail(account.quotaDetail, { ...res.quotaUpdate, nearestExpiryAt: nextExpiry });
@@ -287,7 +290,7 @@ export function registerAdminChannelActivityRoutes(app, deps, helpers) {
                     remainCredits: nextRemain,
                     nearestExpiryAt: nextExpiry,
                     quotaDetail: nextDetail,
-                    lastError: res.success ? null : (isNonFatalActivityMessage(res.message) ? account.lastError : res.message),
+                    lastError: res.success ? null : (isNonFatalActivityMessage(res.message) || isWindowNotOpen || isInProgress || res.data?.skipped || res.data?.captchaRequired ? account.lastError : res.message),
                 });
                 deps.statsRepo?.recordCreditSnapshot?.({
                     channelId,
@@ -299,25 +302,28 @@ export function registerAdminChannelActivityRoutes(app, deps, helpers) {
             else if (res.success && account.lastError) {
                 deps.accountRepo.update(channelId, account.id, { lastError: null });
             }
-            else if (!res.success && res.message && !isNonFatalActivityMessage(res.message)) {
+            else if (!res.success && res.message && !isNonFatalActivityMessage(res.message) && !isWindowNotOpen && !isInProgress && !res.data?.skipped) {
                 const cleanErr = sanitizeDiagnosticMessage(res.message, 240);
-                deps.accountRepo.update(channelId, account.id, { lastError: cleanErr });
                 if (!res.data?.captchaRequired) {
+                    deps.accountRepo.update(channelId, account.id, { lastError: cleanErr });
                     deps.quarantineManager?.recordActivityFailure?.(channelId, account, {
                         message: cleanErr,
                         activityId,
                     });
                 }
             }
-            if (res.success && !res.data?.skipped) {
+            if (res.success && !res.data?.skipped && !isInProgress) {
                 deps.quarantineManager?.recordLiveGatewaySuccess?.(account.id);
             }
             if (actSpec?.category === 'checkin' || activityId.includes('checkin') || (channelId.startsWith('zcode-') && activityId === 'daily_claim')) {
+                const isNeutralState = isWindowNotOpen || isInProgress || Boolean(res.data?.skipped);
+                const lastState = isInProgress ? 'in_progress' : isWindowNotOpen ? 'window_closed' : res.data?.skipped ? 'skipped' : res.data?.captchaRequired ? 'captcha_required' : (res.success ? 'ok' : 'error');
                 deps.accountRepo.update(channelId, account.id, {
                     checkinState: {
                         ...account.checkinState,
                         lastRunAt: Date.now(),
-                        lastSuccess: res.success && !res.data?.skipped,
+                        lastState,
+                        lastSuccess: isNeutralState ? (account.checkinState?.lastSuccess ?? true) : Boolean(res.success),
                         lastMessage: res.message,
                     },
                 });
@@ -328,7 +334,7 @@ export function registerAdminChannelActivityRoutes(app, deps, helpers) {
             }
             let refreshedQuota = null;
             const quotaStaleOrMissing = account.remainCredits === null || (account.nearestExpiryAt != null && account.nearestExpiryAt <= Date.now());
-            if (res.success && !res.data?.skipped && !res.quotaUpdate && actSpec?.category !== 'quota' && actSpec?.category !== 'maintenance' && (!res.alreadyCompleted || Boolean(res.rewardSummary) || quotaStaleOrMissing)) {
+            if (res.success && !res.data?.skipped && !isInProgress && !res.quotaUpdate && actSpec?.category !== 'quota' && actSpec?.category !== 'maintenance' && (!res.alreadyCompleted || Boolean(res.rewardSummary) || quotaStaleOrMissing)) {
                 const quotaAct = pod.meta.activities.find((a) => a.category === 'quota');
                 if (quotaAct) {
                     let qTimer = null;
@@ -345,7 +351,9 @@ export function registerAdminChannelActivityRoutes(app, deps, helpers) {
                             throw new Error('账号已变更，忽略旧额度查询');
                         if (qRes?.quotaUpdate) {
                             refreshedQuota = qRes.quotaUpdate;
-                            const nextRemain = qRes.quotaUpdate.remainCredits !== undefined ? qRes.quotaUpdate.remainCredits : freshAcc.remainCredits;
+                            const nextRemain = qRes.quotaUpdate.remainCredits !== undefined
+                                ? qRes.quotaUpdate.remainCredits
+                                : (qRes.quotaUpdate.remain !== undefined ? qRes.quotaUpdate.remain : freshAcc.remainCredits);
                             const nextDetail = mergeQuotaDetail(freshAcc.quotaDetail, qRes.quotaUpdate);
                             deps.accountRepo.update(channelId, freshAcc.id, {
                                 remainCredits: nextRemain,
@@ -370,6 +378,11 @@ export function registerAdminChannelActivityRoutes(app, deps, helpers) {
                     }
                 }
             }
+            const finalRawDetail = isWindowNotOpen
+                ? { ...(res.data || {}), windowNotOpen: true, skipped: true }
+                : isInProgress
+                    ? { ...(res.data || {}), inProgress: true, skipped: true }
+                    : (res.data ?? null);
             deps.statsRepo.recordActivity({
                 channelId,
                 accountId: account.id,
@@ -378,11 +391,11 @@ export function registerAdminChannelActivityRoutes(app, deps, helpers) {
                 proxyUrl: proxy?.url ? redactProxyUrl(proxy.url) : null,
                 activityId,
                 activityName: actSpec?.name ?? activityId,
-                success: !isWindowNotOpen && res.success && !res.data?.skipped,
-                alreadyCompleted: !isWindowNotOpen && Boolean(res.alreadyCompleted),
+                success: !isWindowNotOpen && !isInProgress && res.success && !res.data?.skipped,
+                alreadyCompleted: !isWindowNotOpen && !isInProgress && Boolean(res.alreadyCompleted),
                 rewardSummary: res.rewardSummary ?? null,
                 message: res.message,
-                rawDetail: isWindowNotOpen ? { ...(res.data || {}), windowNotOpen: true, skipped: true } : (res.data ?? null),
+                rawDetail: finalRawDetail,
             });
             deps.scheduler.finishActivity(channelId,activityId,accountId,res,{uncertain:isWrite && isTransientCheckin(res.message)});
             return { channelId, activityId, accountId, result: res, quotaRefreshed: Boolean(refreshedQuota || res.quotaUpdate) };

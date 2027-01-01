@@ -2293,8 +2293,8 @@ test('4-Track Activity Lifecycle: separate task policies for daily / recurring-w
         assert.equal(wbRec.statusCode, 200);
         const wbBody = wbRec.json();
         const tp = wbBody.scheduleStatus.taskPlan;
-        assert.ok(tp.daily.length >= 3);
-        assert.ok(tp.recurring.some((x) => x.activityId === 'streak_manager'));
+        assert.ok(tp.daily.length >= 4);
+        assert.ok(tp.daily.some((x) => x.activityId === 'streak_manager'));
         assert.ok(tp.recurring.some((x) => x.activityId === 'school_activity' && x.isEventWindow === true));
         assert.equal(tp.oneTime.length, 1);
         assert.equal(tp.oneTime[0].activityId, 'claim_rewards');
@@ -9167,7 +9167,7 @@ test("87. v1.11.0: OpenAI Codex (ChatGPT subscription) pod — OAuth auth.json/r
         const bal = balRes.json().result;
         assert.equal(bal.success, true, bal.message);
         assert.equal(bal.quotaUpdate.planName, "plus");
-        assert.match(bal.message, /300 分钟窗口已用 12%/);
+        assert.match(bal.message, /5 小时窗口已用 12%/);
     } finally {
         await app.close();
         await new Promise((r) => mockSrv.close(r));
@@ -9496,16 +9496,17 @@ test("90. v1.11.2: Deep-audit fixes — gateway pre-chat refresh single-flight, 
         assert.equal(official.quotaUpdate.used, 60);
         assert.equal(official.quotaUpdate.total, 100);
         assert.ok(official.quotaUpdate.packages.length >= 4, "expected packages for primary/secondary/additional/spend_control");
-        assert.match(official.message, /300 分钟窗口已用 42%/);
-        assert.match(official.message, /\[gpt-5\.5-codex\] 60 分钟窗口已用 60%/);
+        assert.match(official.message, /5 小时窗口已用 42%/);
+        assert.match(official.message, /7 天窗口已用 15%/);
+        assert.match(official.message, /\[gpt-5\.5-codex\] 1 小时窗口已用 60%/);
         assert.match(official.message, /余额 12\.5/);
         assert.match(official.message, /消费控制剩余 70%/);
-        const primaryPkg = official.quotaUpdate.packages.find((p) => p.name === "300 分钟窗口");
+        const primaryPkg = official.quotaUpdate.packages.find((p) => p.name === "5 小时窗口");
         assert.ok(primaryPkg && primaryPkg.remain === 58 && primaryPkg.expiryAt > Date.now());
 
         const legacy = quotaUpdateFromUsage({ plan_type: "plus", rate_limits: { primary: { used_percent: 12, window_minutes: 300 } }, credits: { balance: 100, unlimited: false } });
         assert.equal(legacy.quotaUpdate.remain, 88);
-        assert.match(legacy.message, /300 分钟窗口已用 12%/);
+        assert.match(legacy.message, /5 小时窗口已用 12%/);
         assert.match(legacy.message, /余额 100/);
 
         const unlimited = quotaUpdateFromUsage({ plan_type: "enterprise", rate_limit: { primary_window: { used_percent: 0, limit_window_seconds: 18000 } }, credits: { has_credits: false, unlimited: true } });
@@ -11913,4 +11914,75 @@ test("Test 122: v1.38.0 unified ZCode checkin+gift-claim primary task, persisten
     const proViews = fsMod.readFileSync(new URL("../dist/web/assets/cph-pro-views.js", import.meta.url), "utf8");
     assert.ok(actV2.includes("一键签到领礼包") && actV2.includes("签到日活 + 每日/活动/周末礼包已合一"));
     assert.ok(proViews.includes("一键签到领礼包"));
+});
+
+test("Test 123: v1.39.0 all-17-channel deep fixes — Raccoon v2 daily-claim, Doubao Work desktop campaignList, WorkBuddy streak_manager+cat_travel, PhanthyWork/Qoder/Trae/ModelScope/Muse/Codex/AWS & boot migration", async () => {
+    const fsMod = await import("node:fs");
+    const { default: Database } = await import("better-sqlite3");
+    const { classifyActivity, isSkippedActivity } = await import("../dist/core/scheduler/activity-catalog.js");
+    const { createMuseChannel, quotaUpdateFromMuseMint } = await import("../dist/channels/muse/index.js");
+    const { createCodexChannel, quotaUpdateFromUsage } = await import("../dist/channels/codex/index.js");
+    const { createAwsQuickChannel } = await import("../dist/channels/aws-quick/index.js");
+    const { extractDoubaoCampaignTasks } = await import("../dist/channels/doubao-shared/index.js");
+
+    // 1. Cross-channel metadata & parsers
+    assert.equal(classifyActivity("workbuddy-cn", { id: "streak_manager", category: "growth" }).frequency, "daily");
+    assert.equal(createMuseChannel({}).meta.activities.find((a) => a.id === "get_balance")?.category, "quota");
+    assert.equal(quotaUpdateFromMuseMint({ tierName: "Pro", subsUsage: { window: { used_percent: 30, window_duration_mins: 300 } } }).quotaUpdate.remainCredits, 70);
+    assert.equal(createCodexChannel({}).meta.activities.find((a) => a.id === "get_balance")?.supportsBatch, true);
+    assert.ok(quotaUpdateFromUsage({ rate_limit: { secondary_window: { used_percent: 0, limit_window_seconds: 604800 } } }).message.includes("7 天窗口"));
+    assert.equal(createAwsQuickChannel({}).meta.activities.find((a) => a.id === "get_balance")?.supportsBatch, true);
+    assert.equal(isSkippedActivity({ rewardSummary: "API 令牌跳过签到" }), true);
+    assert.equal(extractDoubaoCampaignTasks({ campaigns: [{ campaign_code: "daily_signin", reward_mode: 2, task_status: 1, title: "每日签到" }] })[0]?.claimable, true);
+
+    // 2. Boot migration all_channels_fix_v1390 heals doubao-work desktop profile, workbuddy-cn claimCron, zcode-intl weekly_claim & empty autoClaimEnabled
+    const tmpDir = fsMod.mkdtempSync(path.join(os.tmpdir(), "cph-smoke-v139-"));
+    const dbPath = path.join(tmpDir, "hub.db");
+    let app1 = null;
+    let app2 = null;
+    try {
+        app1 = await buildApp({ dbPath, disableScheduler: true });
+        const dwCreate = await app1.inject({
+            method: "POST",
+            url: "/api/channels/doubao-work/accounts",
+            payload: { name: "DW-Mig", proxyMode: "direct", credentials: { cookieHeader: "sessionid=abc", deviceId: "7612345678901234", clientProfile: "web", appId: "497858" } },
+        });
+        assert.equal(dwCreate.statusCode, 200);
+        const dwId = dwCreate.json().account.id;
+        await app1.close();
+        app1 = null;
+
+        const rawDb = new Database(dbPath);
+        rawDb.prepare("DELETE FROM app_meta WHERE key = 'all_channels_fix_v1390'").run();
+        rawDb.prepare("UPDATE channel_accounts SET credentials_json = ? WHERE id = ?").run(
+            JSON.stringify({ cookieHeader: "sessionid=abc", deviceId: "7612345678901234", clientProfile: "web", appId: "497858" }),
+            dwId
+        );
+        rawDb.prepare("UPDATE channel_configs SET claim_cron = '0 */12 * * *' WHERE channel_id = 'workbuddy-cn'").run();
+        rawDb.prepare("UPDATE channel_configs SET auto_claim_enabled = 1, extra_schedules_json = ? WHERE channel_id = 'zcode-intl'").run(
+            JSON.stringify([{ activityId: "weekly_claim", cron: "0 20 * * 5", enabled: true }])
+        );
+        rawDb.close();
+
+        app2 = await buildApp({ dbPath, disableScheduler: true });
+        const wbCfg = (await app2.inject({ method: "GET", url: "/api/channels/workbuddy-cn" })).json();
+        assert.equal(wbCfg.config.claimCron, "15 9,12,16,20 * * *");
+        const ziCfg = (await app2.inject({ method: "GET", url: "/api/channels/zcode-intl" })).json();
+        assert.equal(ziCfg.config.autoClaimEnabled, false);
+        assert.equal(ziCfg.config.extraSchedules[0].cron, "12 19 * * 5,1");
+
+        const checkDb = new Database(dbPath, { readonly: true });
+        const dwCreds = JSON.parse(checkDb.prepare("SELECT credentials_json FROM channel_accounts WHERE id = ?").get(dwId).credentials_json);
+        checkDb.close();
+        assert.equal(dwCreds.clientProfile, "desktop");
+        assert.equal(dwCreds.appId, "1044603");
+    } finally {
+        if (app1) await app1.close();
+        if (app2) await app2.close();
+        fsMod.rmSync(tmpDir, { recursive: true, force: true });
+    }
+
+    // 3. Frontend UI parity for generic Aliyun slider & inProgress/windowNotOpen pills
+    const actV2 = fsMod.readFileSync(new URL("../dist/web/assets/cph-activities-v2.js", import.meta.url), "utf8");
+    assert.ok(actV2.includes("官方阿里云滑块核验") && actV2.includes("待开窗") && actV2.includes("进行中"));
 });

@@ -522,17 +522,25 @@ export class ChannelScheduler {
                         const eligibleIds = [];
                         for (const acc of enabledAccounts) {
                             const last = latestByAcc?.[acc.id]?.[activityId];
-                            if (last && (last.isTodaySuccess || (last.isToday && last.success))) continue;
+                            if (last && (last.isTodaySuccess || (last.isToday && last.success)) && !last.rawDetail?.inProgress) continue;
                             const prior = journalRows.find((e) => e.activityId === activityId && e.accountId === acc.id);
                             if (prior && ['running', 'uncertain'].includes(prior.state)) continue;
                             if (!force && prior?.state === 'retry' && Number(prior.dueAt) > now) continue;
-                            if (last?.isToday && last.alreadyCompleted) continue;
+                            if (last?.isToday && last.alreadyCompleted && !last.rawDetail?.inProgress) continue;
                             if (prior?.state === 'captcha_required') continue;
+                            // Do NOT hammer upstream every 10 minutes for normal window-not-open (e.g. ZCode before 19:00),
+                            // clean ineligible/skipped activities (e.g. Qoder Free / Doubao Web), or in-progress timers (e.g. cat_travel en route)!
+                            if (last?.isToday && last.rawDetail?.windowNotOpen) continue;
+                            if (last?.isToday && last.rawDetail?.inProgress) {
+                                const nextAt = Number(last.rawDetail?.nextCheckAt || 0);
+                                if (!nextAt || nextAt > now) continue;
+                            }
+                            if (last?.isToday && !last.rawDetail?.inProgress && isSkippedActivity(last)) continue;
                             if (recoveryOnly && prior?.state === 'retry') continue;
                             if (recoveryOnly && !last?.isToday && prior) continue;
                             if (last?.isToday && !last.success) {
                                 const msg = String(last.message || '');
-                                if (last.rawDetail?.captchaRequired || /\b3007\b|验证码|captcha/i.test(msg)) continue;
+                                if (last.rawDetail?.captchaRequired || /\b3007\b|验证码|captcha|滑块/i.test(msg)) continue;
                                 if (isActivityAuthFailure(msg)) {
                                     const credsRenewed = Number(acc.checkinState?.credentialsChangedAt || 0) > Number(last.createdAt || 0);
                                     if (recoveryOnly && !credsRenewed) continue;
@@ -1230,7 +1238,9 @@ export class ChannelScheduler {
                 this.accountRepo.update(channelId, fresh.id, { credentials: qRes.updatedCredentials });
             }
             if (qRes?.quotaUpdate) {
-                const nextRemain = qRes.quotaUpdate.remainCredits !== undefined ? qRes.quotaUpdate.remainCredits : fresh.remainCredits;
+                const nextRemain = qRes.quotaUpdate.remainCredits !== undefined
+                    ? qRes.quotaUpdate.remainCredits
+                    : (qRes.quotaUpdate.remain !== undefined ? qRes.quotaUpdate.remain : fresh.remainCredits);
                 const nextDetail = mergeQuotaDetail(fresh.quotaDetail, qRes.quotaUpdate);
                 this.accountRepo.update(channelId, fresh.id, {
                     remainCredits: nextRemain,
@@ -1265,7 +1275,7 @@ export class ChannelScheduler {
         return null;
     }
     finishActivity(channelId, activityId, accountId, result, opts = {}) {
-        const pending = !result.success && !result.alreadyCompleted && !result.data?.windowNotOpen && !isNonFatalActivityMessage(result.message);
+        const pending = !result.success && !result.alreadyCompleted && !result.data?.windowNotOpen && !result.data?.inProgress && !result.data?.skipped && !isNonFatalActivityMessage(result.message);
         const scheduled = opts.isScheduled && !this.stopped && (!opts.expectedSpec || this.scheduleSpecs.get(opts.jobKey) === opts.expectedSpec);
         if (pending && scheduled && !result.data?.captchaRequired && isRetryableScheduledFailure(result.message) &&
             (!opts.uncertain || beforeActivitySend(result.message) || isDefiniteRetryableFailure(result.message))) {
@@ -1309,6 +1319,8 @@ export class ChannelScheduler {
                     const last = latestByAcc?.[a.id]?.[activityId];
                     if (!last)
                         return true;
+                    // In-progress multi-step activities (e.g. cat_travel traveling or partial onboarding) remain eligible for subsequent windows
+                    if (last.rawDetail?.inProgress) return true;
                     if (last.isToday && last.alreadyCompleted && !last.rawDetail?.windowNotOpen) return false;
                     // One-time activities: once permanently succeeded, always skip on scheduled or onlyPending runs
                     if (actMeta.scheduleKind === 'one_time' || ONE_TIME_ACTIVITY_IDS.has(activityId)) {
@@ -1413,8 +1425,9 @@ export class ChannelScheduler {
                         res = await pod.executeActivity(activityId, acc, params);
                     }
                     const isWindowNotOpen = Boolean(res.data?.windowNotOpen);
-                    if (!isWindowNotOpen && isSkippedActivity(res)) res = { ...res, alreadyCompleted: true, data: { ...res.data, skipped: true } };
-                    if (!isWindowNotOpen && res.alreadyCompleted && !res.data?.captchaRequired && !res.success) res = { ...res, success: true };
+                    const isInProgress = Boolean(res.data?.inProgress);
+                    if (!isWindowNotOpen && !isInProgress && isSkippedActivity(res)) res = { ...res, alreadyCompleted: true, data: { ...res.data, skipped: true } };
+                    if (!isWindowNotOpen && !isInProgress && res.alreadyCompleted && !res.data?.captchaRequired && !res.success) res = { ...res, success: true };
                     const current = this.accountRepo.getById ? this.accountRepo.getById(channelId, acc.id) : acc;
                     if (!current?.enabled || JSON.stringify(current.credentials) !== JSON.stringify(acc.credentials)) {
                         this.journal.set(channelId,activityId,[acc.id],{state:'uncertain'});
@@ -1427,7 +1440,9 @@ export class ChannelScheduler {
                     }
                     if (res.quotaUpdate) {
                         const nowQuo = Date.now();
-                        const nextRemain = res.quotaUpdate.remainCredits !== undefined ? res.quotaUpdate.remainCredits : acc.remainCredits;
+                        const nextRemain = res.quotaUpdate.remainCredits !== undefined
+                            ? res.quotaUpdate.remainCredits
+                            : (res.quotaUpdate.remain !== undefined ? res.quotaUpdate.remain : acc.remainCredits);
                         const cleanedPrevExp = acc.nearestExpiryAt && acc.nearestExpiryAt > nowQuo ? acc.nearestExpiryAt : null;
                         const nextExpiry = res.quotaUpdate.nearestExpiryAt !== undefined ? res.quotaUpdate.nearestExpiryAt : cleanedPrevExp;
                         const nextDetail = mergeQuotaDetail(acc.quotaDetail, { ...res.quotaUpdate, nearestExpiryAt: nextExpiry });
@@ -1435,7 +1450,7 @@ export class ChannelScheduler {
                             remainCredits: nextRemain,
                             nearestExpiryAt: nextExpiry,
                             quotaDetail: nextDetail,
-                            lastError: res.success ? null : (isNonFatalActivityMessage(res.message) ? acc.lastError : res.message),
+                            lastError: res.success ? null : (isNonFatalActivityMessage(res.message) || isWindowNotOpen || isInProgress || res.data?.skipped || res.data?.captchaRequired ? acc.lastError : res.message),
                         });
                         this.statsRepo?.recordCreditSnapshot?.({
                             channelId,
@@ -1447,10 +1462,10 @@ export class ChannelScheduler {
                     else if (res.success && acc.lastError) {
                         this.accountRepo.update(channelId, acc.id, { lastError: null });
                     }
-                    else if (!res.success && res.message && !isNonFatalActivityMessage(res.message)) {
+                    else if (!res.success && res.message && !isNonFatalActivityMessage(res.message) && !isWindowNotOpen && !isInProgress && !res.data?.skipped) {
                         const cleanErr = sanitizeDiagnosticMessage(res.message, 240);
-                        this.accountRepo.update(channelId, acc.id, { lastError: cleanErr });
                         if (!res.data?.captchaRequired) {
+                            this.accountRepo.update(channelId, acc.id, { lastError: cleanErr });
                             this.quarantineManager?.recordActivityFailure?.(channelId, acc, {
                                 message: cleanErr,
                                 activityId,
@@ -1459,19 +1474,26 @@ export class ChannelScheduler {
                     }
                     const isCheckinAct = (actSpec?.category === 'checkin' && activityId !== 'get_activity_status') || activityId.includes('checkin') || (channelId.startsWith('zcode-') && activityId === 'daily_claim');
                     if (isCheckinAct) {
+                        const isNeutralState = isWindowNotOpen || isInProgress || Boolean(res.data?.skipped);
+                        const lastState = isInProgress ? 'in_progress' : isWindowNotOpen ? 'window_closed' : res.data?.skipped ? 'skipped' : res.data?.captchaRequired ? 'captcha_required' : (res.success ? 'ok' : 'error');
                         this.accountRepo.update(channelId, acc.id, {
                             checkinState: {
                                 ...acc.checkinState,
                                 lastRunAt: Date.now(),
-                                lastSuccess: res.success && !res.data?.skipped,
+                                lastState,
+                                lastSuccess: isNeutralState ? (acc.checkinState?.lastSuccess ?? true) : Boolean(res.success),
                                 lastMessage: res.message,
                             },
                         });
                     }
                     // Post-reward (or stale-expiry / unknown-balance) quota sync so remainCredits & expiry stay accurate
                     const needsStaleQuotaSync = Boolean((acc.nearestExpiryAt && acc.nearestExpiryAt <= Date.now()) || (acc.remainCredits === null && !acc.quotaDetail?.unlimited));
-                    const nonFatalSkip = !isWindowNotOpen && !res.success && isNonFatalActivityMessage(res.message);
-                    const finalRawDetail = isWindowNotOpen ? { ...(res.data || {}), windowNotOpen: true, skipped: true } : (res.data ?? null);
+                    const nonFatalSkip = !isWindowNotOpen && !isInProgress && !res.success && isNonFatalActivityMessage(res.message);
+                    const finalRawDetail = isWindowNotOpen
+                        ? { ...(res.data || {}), windowNotOpen: true, skipped: true }
+                        : isInProgress
+                            ? { ...(res.data || {}), inProgress: true, skipped: true }
+                            : (res.data ?? null);
                     this.statsRepo.recordActivity({
                         channelId,
                         accountId: acc.id,
@@ -1480,8 +1502,8 @@ export class ChannelScheduler {
                         proxyUrl: safeProxyUrl,
                         activityId,
                         activityName: actSpec?.name ?? activityId,
-                        success: !isWindowNotOpen && !res.data?.skipped && (res.success || nonFatalSkip),
-                        alreadyCompleted: !isWindowNotOpen && Boolean(res.alreadyCompleted || nonFatalSkip),
+                        success: !isWindowNotOpen && !isInProgress && !res.data?.skipped && (res.success || nonFatalSkip),
+                        alreadyCompleted: !isWindowNotOpen && !isInProgress && Boolean(res.alreadyCompleted || nonFatalSkip),
                         rewardSummary: res.rewardSummary ?? null,
                         message: res.message,
                         rawDetail: finalRawDetail,

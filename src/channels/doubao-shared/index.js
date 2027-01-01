@@ -679,6 +679,11 @@ export async function fetchDoubaoIdentity(doRequest, creds) {
 
 export async function bootstrapDoubaoSession(doRequest, creds, { isWork = false } = {}) {
     let next = { ...creds };
+    const hasDedicatedDesktopDevice = Boolean(
+        isValidDoubaoDeviceId(creds.deviceId) &&
+        (!creds.webId || String(creds.deviceId) !== String(creds.webId))
+    );
+    const keepDesktop = isWork && (creds.clientProfile === 'desktop' || hasDedicatedDesktopDevice);
     // Ensure fresh device context & pc_version if web profile or missing deviceId
     if (!isWork || next.clientProfile === 'web' || !isValidDoubaoDeviceId(next.deviceId)) {
         try {
@@ -686,12 +691,16 @@ export async function bootstrapDoubaoSession(doRequest, creds, { isWork = false 
             next = {
                 ...next,
                 ...webCtx,
-                clientProfile: isWork && isValidDoubaoDeviceId(creds.deviceId) && creds.clientProfile === 'desktop' ? 'desktop' : 'web',
-                appId: isWork && isValidDoubaoDeviceId(creds.deviceId) && creds.clientProfile === 'desktop' ? DOUBAO_WORK_AID : webCtx.appId,
+                clientProfile: keepDesktop ? 'desktop' : 'web',
+                appId: keepDesktop ? DOUBAO_WORK_AID : webCtx.appId,
             };
         } catch {
             // Best effort: fall back to existing/deterministic context
         }
+    }
+    if (keepDesktop && isValidDoubaoDeviceId(next.deviceId)) {
+        next.clientProfile = 'desktop';
+        next.appId = DOUBAO_WORK_AID;
     }
     // Launch to obtain assistant_bot_id & campaign_group_code
     let campaignGroupCode = '';
@@ -934,9 +943,143 @@ export function buildDoubaoChatPayload({ account, creds, req, isWork = false, re
     return { payload, toolTurn: turn.active ? turn : null };
 }
 
+export function extractDoubaoCampaignTasks(payload, fallbackGroupCode = 'pc_incentive_task_mvp_v3') {
+    const tasks = [];
+    const seen = new Set();
+    const visit = (o, current, depth) => {
+        if (!o || typeof o !== 'object' || Array.isArray(o) || depth > 8 || tasks.length > 40) return;
+        const g = String(o.campaign_group_code || o.campaign_code || current || fallbackGroupCode).trim();
+        for (const key of ['tasks', 'campaigns', 'milestones']) {
+            for (const t of Array.isArray(o[key]) ? o[key] : []) {
+                if (!t || typeof t !== 'object') continue;
+                const code = String(t.campaign_code || t.campaign_item_code || '').trim();
+                if (!code) continue;
+                const cg = String(t.campaign_group_code || g || fallbackGroupCode).trim();
+                const uniqKey = `${cg}:${code}`;
+                if (seen.has(uniqKey)) continue;
+                seen.add(uniqKey);
+                const isDaily = code === 'daily_signin' || typeof t.daily_checkin?.checked_in_today === 'boolean' || /daily[_-]?(?:signin|checkin)/i.test(code);
+                const isMilestone = key === 'milestones' || /^points_milestone_/i.test(code);
+                if (!isDaily && !isMilestone) continue;
+                const direct = Number(t.reward_mode) === 2 || isMilestone;
+                const st = Number(t.task_status);
+                const checked = t.daily_checkin?.checked_in_today === true || st === 3;
+                // daily_signin with reward_mode=2 is directly claimable at status 1/2/4;
+                // milestones are only claimable when completed (status 2), not while still accumulating (status 1)
+                const claimable = !checked && (isDaily ? (st === 2 || (direct && [1, 4].includes(st))) : st === 2);
+                const body = claimable
+                    ? (direct ? { task_id: String(t.task_id || ''), campaign_group_code: cg, campaign_item_code: code } : (t.task_id ? { task_id: String(t.task_id) } : null))
+                    : null;
+                tasks.push({
+                    group: cg,
+                    code,
+                    title: String(t.title || code),
+                    subtitle: String(t.subtitle || ''),
+                    kind: isDaily ? 'daily' : 'milestone',
+                    taskStatus: st,
+                    rewardMode: Number(t.reward_mode || 0),
+                    checked,
+                    claimable: Boolean(body),
+                    body,
+                });
+            }
+        }
+        visit(o.campaign_group, g, depth + 1);
+        for (const c of Array.isArray(o.campaign_groups) ? o.campaign_groups : []) visit(c, g, depth + 1);
+    };
+    visit(payload?.data || payload, fallbackGroupCode, 0);
+    return tasks;
+}
+
+export async function previewDoubaoWorkCampaigns(doRequest, creds) {
+    const effDeviceId = isValidDoubaoDeviceId(creds.deviceId) || isValidDoubaoDeviceId(creds.webId);
+    if (!effDeviceId) {
+        return {
+            daily_checkin: {
+                activityId: 'daily_checkin',
+                status: 'ineligible',
+                label: '网页态跳过',
+                detail: '当前账号无 deviceId / webId（网页版 aid=497858），桌面签到已保护跳过',
+                checkedAt: Date.now(),
+            },
+        };
+    }
+    const desktopCreds = { ...creds, deviceId: effDeviceId, clientProfile: 'desktop', appId: DOUBAO_WORK_AID };
+    const launchRes = await doRequest({
+        method: 'POST',
+        url: buildDoubaoEndpointUrl('launch', desktopCreds, { isWork: true }),
+        headers: buildDoubaoHeaders(desktopCreds, { isWork: true }),
+        body: {},
+        timeoutMs: 15_000,
+    });
+    const groupCode = String(launchRes.data?.data?.ug_campaign_info?.campaign_group_code || 'pc_incentive_task_mvp_v3').trim();
+    const listRes = await doRequest({
+        method: 'POST',
+        url: buildDoubaoEndpointUrl('campaignList', desktopCreds, { isWork: true }),
+        headers: buildDoubaoHeaders(desktopCreds, { isWork: true }),
+        body: { campaign_group_code: groupCode },
+        timeoutMs: 15_000,
+    });
+    if (listRes.status < 200 || listRes.status >= 300) {
+        return {
+            daily_checkin: {
+                activityId: 'daily_checkin',
+                status: 'error',
+                label: `探测失败(${listRes.status})`,
+                detail: String(listRes.data?.msg || listRes.data?.message || `HTTP ${listRes.status}`),
+                checkedAt: Date.now(),
+            },
+        };
+    }
+    const tasks = extractDoubaoCampaignTasks(listRes.data, groupCode);
+    const dailyTask = tasks.find((t) => t.kind === 'daily');
+    const claimableMilestones = tasks.filter((t) => t.kind === 'milestone' && t.claimable);
+    if (!dailyTask && claimableMilestones.length === 0) {
+        return {
+            daily_checkin: {
+                activityId: 'daily_checkin',
+                status: 'ineligible',
+                label: '暂无可用活动',
+                detail: `活动组 ${groupCode} 当前未返回每日签到或可领里程碑`,
+                checkedAt: Date.now(),
+            },
+        };
+    }
+    const items = tasks.map((t) => ({
+        name: t.title,
+        passed: t.checked,
+        status: t.checked ? '已领取' : t.claimable ? '可领取' : '累计中',
+        detail: t.subtitle || t.code,
+    }));
+    if (dailyTask?.claimable || claimableMilestones.length > 0) {
+        const msHint = claimableMilestones.length > 0 ? ` + ${claimableMilestones.length}项里程碑` : '';
+        return {
+            daily_checkin: {
+                activityId: 'daily_checkin',
+                status: 'claimable',
+                label: `可签到${msHint}`,
+                detail: `桌面模式 (${groupCode}) 检测到可领奖励：${[dailyTask?.claimable ? dailyTask.title : '', ...claimableMilestones.map((m) => m.title)].filter(Boolean).join('、')}`,
+                items,
+                checkedAt: Date.now(),
+            },
+        };
+    }
+    return {
+        daily_checkin: {
+            activityId: 'daily_checkin',
+            status: 'completed',
+            label: '今日已签到',
+            detail: `桌面模式 (${groupCode}) 今日每日签到已完成`,
+            items,
+            checkedAt: Date.now(),
+        },
+    };
+}
+
 export async function runDoubaoWorkCheckin(doRequest, creds) {
-    const isWebOnly = creds.clientProfile === 'web' && String(creds.appId || '') === DOUBAO_WEB_AID && !isValidDoubaoDeviceId(creds.deviceId);
-    if (isWebOnly) {
+    const effDeviceId = isValidDoubaoDeviceId(creds.deviceId) || isValidDoubaoDeviceId(creds.webId);
+    const hasDeviceId = Boolean(effDeviceId);
+    if (!hasDeviceId && creds.clientProfile === 'web' && String(creds.appId || '') === DOUBAO_WEB_AID) {
         return {
             success: true,
             alreadyCompleted: true,
@@ -946,11 +1089,23 @@ export async function runDoubaoWorkCheckin(doRequest, creds) {
         };
     }
 
+    // Use desktop campaign context (aid=1044603) whenever a valid deviceId/webId exists;
+    // only persist desktop profile heal if the account had a dedicated desktop deviceId (distinct from webId).
+    const hasDedicatedDesktopDevice = Boolean(
+        isValidDoubaoDeviceId(creds.deviceId) &&
+        (!creds.webId || String(creds.deviceId) !== String(creds.webId))
+    );
+    const needsProfileHeal = hasDedicatedDesktopDevice && (creds.clientProfile !== 'desktop' || String(creds.appId || '') !== DOUBAO_WORK_AID);
+    const workCreds = hasDeviceId
+        ? { ...creds, deviceId: effDeviceId, clientProfile: 'desktop', appId: DOUBAO_WORK_AID }
+        : creds;
+    const credPatch = needsProfileHeal ? { updatedCredentials: workCreds } : {};
+
     // Step 1: Discover campaign group via /alice/user/launch
     const launchRes = await doRequest({
         method: 'POST',
-        url: buildDoubaoEndpointUrl('launch', creds, { isWork: true }),
-        headers: buildDoubaoHeaders(creds, { isWork: true }),
+        url: buildDoubaoEndpointUrl('launch', workCreds, { isWork: true }),
+        headers: buildDoubaoHeaders(workCreds, { isWork: true }),
         body: {},
         timeoutMs: 20_000,
     });
@@ -959,89 +1114,147 @@ export async function runDoubaoWorkCheckin(doRequest, creds) {
     // Step 2: Try landing checkin endpoint (verified in yyydsz/doubao2api)
     const landingRes = await doRequest({
         method: 'POST',
-        url: buildDoubaoEndpointUrl('landingCheckin', creds, { isWork: true }),
-        headers: buildDoubaoHeaders(creds, { isWork: true }),
+        url: buildDoubaoEndpointUrl('landingCheckin', workCreds, { isWork: true }),
+        headers: buildDoubaoHeaders(workCreds, { isWork: true }),
         body: { scene: groupCode, biz_params: {} },
         timeoutMs: 20_000,
     });
     const lp = landingRes.data && typeof landingRes.data === 'object' ? landingRes.data : {};
     const lpCode = Number(lp.code ?? lp.error_code ?? 0);
+    let landingOutcome = null;
     if (landingRes.status >= 200 && landingRes.status < 300 && lpCode === 0) {
         const d = lp.data || {};
         if (d.idempotent) {
-            return {
+            landingOutcome = {
                 success: true,
                 alreadyCompleted: true,
                 message: `豆包工作今日已签到${d.continuous_days ? `（连续 ${d.continuous_days} 天）` : ''}`,
                 rewardSummary: d.reward_amount ? `+${d.reward_amount} 积分(已领)` : '今日已签',
                 data: lp,
+                ...credPatch,
             };
-        }
-        if (d.checked_in) {
-            return {
+        } else if (d.checked_in) {
+            landingOutcome = {
                 success: true,
                 message: `豆包工作每日签到成功${d.reward_amount ? `，获得 +${d.reward_amount} 积分` : ''}${d.continuous_days ? `（连续 ${d.continuous_days} 天）` : ''}`,
                 rewardSummary: d.reward_amount ? `+${d.reward_amount} 积分` : '签到成功',
                 data: lp,
+                ...credPatch,
             };
         }
     }
-    if (lpCode === 710010702) {
-        return { success: true, alreadyCompleted: true, message: '当前账号暂无可用签到活动（710010702）', rewardSummary: '无活动', data: { skipped: true, reason: 'no_campaign' } };
-    }
 
-    // Step 3: Fallback to campaign detail/list + item reward claim (verified in 3294798852/magpie-doubao-work)
-    const detailRoute = groupCode === 'pc_incentive_task_mvp_v3' ? 'campaignDetail' : 'campaignList';
-    const detailRes = await doRequest({
+    // Step 3: Always query /alice/ug/campaign/list/ to claim daily_signin (if landingCheckin didn't cover it, e.g. 710010702)
+    // AND claim any unlocked points_milestone_* bonus rewards!
+    const listRes = await doRequest({
         method: 'POST',
-        url: buildDoubaoEndpointUrl(detailRoute, creds, { isWork: true }),
-        headers: buildDoubaoHeaders(creds, { isWork: true }),
+        url: buildDoubaoEndpointUrl('campaignList', workCreds, { isWork: true }),
+        headers: buildDoubaoHeaders(workCreds, { isWork: true }),
         body: { campaign_group_code: groupCode },
         timeoutMs: 20_000,
-    });
-    if (detailRes.status >= 200 && detailRes.status < 300 && detailRes.data) {
-        const tasks = [];
-        const visit = (o, current, depth) => {
-            if (!o || typeof o !== 'object' || Array.isArray(o) || depth > 8 || tasks.length > 20) return;
-            const g = o.campaign_group_code || o.campaign_code || current;
-            for (const key of ['tasks', 'campaigns', 'milestones']) {
-                for (const t of Array.isArray(o[key]) ? o[key] : []) {
-                    if (typeof t?.campaign_code !== 'string' || typeof t.daily_checkin?.checked_in_today !== 'boolean') continue;
-                    const cg = t.campaign_group_code || g;
-                    const direct = Number(t.reward_mode) === 2 || key === 'milestones';
-                    const st = Number(t.task_status);
-                    const claimable = st === 2 || (direct && [1, 4].includes(st));
-                    const body = claimable ? (direct ? { task_id: '', campaign_group_code: cg, campaign_item_code: t.campaign_code } : (t.task_id ? { task_id: t.task_id } : null)) : null;
-                    tasks.push({ group: cg, code: t.campaign_code, checked: t.daily_checkin.checked_in_today, body });
-                }
-            }
-            visit(o.campaign_group, g, depth + 1);
-            for (const c of Array.isArray(o.campaign_groups) ? o.campaign_groups : []) visit(c, g, depth + 1);
-        };
-        visit(detailRes.data.data || detailRes.data, groupCode, 0);
-        if (tasks.length > 0) {
-            const t = tasks[0];
+    }).catch(() => ({ status: 0, data: null }));
+
+    const tasks = listRes.status >= 200 && listRes.status < 300 && listRes.data
+        ? extractDoubaoCampaignTasks(listRes.data, groupCode)
+        : [];
+
+    const claimNotes = [];
+    let totalClaimedReward = 0;
+    let dailyClaimedViaList = false;
+    let dailyAlreadyViaList = false;
+
+    for (const t of tasks) {
+        if (t.kind === 'daily') {
+            if (landingOutcome) continue;
             if (t.checked) {
-                return { success: true, alreadyCompleted: true, message: '豆包工作今日已完成签到', rewardSummary: '今日已签' };
+                dailyAlreadyViaList = true;
+                continue;
             }
-            if (t.body) {
-                const claimRes = await doRequest({
-                    method: 'POST',
-                    url: buildDoubaoEndpointUrl('campaignClaim', creds, { isWork: true }),
-                    headers: buildDoubaoHeaders(creds, { isWork: true }),
-                    body: t.body,
-                    timeoutMs: 20_000,
-                });
-                if (claimRes.status >= 200 && claimRes.status < 300 && Number(claimRes.data?.code ?? 0) === 0) {
-                    return { success: true, message: '豆包工作每日签到奖励领取成功', rewardSummary: '签到成功', data: claimRes.data };
-                }
+            if (!t.body) continue;
+            const claimRes = await doRequest({
+                method: 'POST',
+                url: buildDoubaoEndpointUrl('campaignClaim', workCreds, { isWork: true }),
+                headers: buildDoubaoHeaders(workCreds, { isWork: true }),
+                body: t.body,
+                timeoutMs: 20_000,
+            }).catch(() => ({ status: 0, data: null }));
+            const cData = claimRes.data && typeof claimRes.data === 'object' ? claimRes.data : {};
+            const cCode = Number(cData.code ?? cData.error_code ?? 0);
+            const cMsg = String(cData.message || cData.msg || '');
+            if (claimRes.status >= 200 && claimRes.status < 300 && cCode === 0) {
+                dailyClaimedViaList = true;
+                const amt = Number(cData.data?.reward_amount ?? cData.data?.amount ?? cData.data?.points ?? 0) || 0;
+                totalClaimedReward += amt;
+                claimNotes.push(`${t.title}${amt > 0 ? ` (+${amt}点)` : '已领取'}`);
+            } else if (/已签|已领|already|idempotent|repeat/i.test(cMsg)) {
+                dailyAlreadyViaList = true;
+            }
+        } else if (t.kind === 'milestone' && t.claimable && t.body) {
+            const claimRes = await doRequest({
+                method: 'POST',
+                url: buildDoubaoEndpointUrl('campaignClaim', workCreds, { isWork: true }),
+                headers: buildDoubaoHeaders(workCreds, { isWork: true }),
+                body: t.body,
+                timeoutMs: 20_000,
+            }).catch(() => ({ status: 0, data: null }));
+            const cData = claimRes.data && typeof claimRes.data === 'object' ? claimRes.data : {};
+            if (claimRes.status >= 200 && claimRes.status < 300 && Number(cData.code ?? 0) === 0) {
+                const amt = Number(cData.data?.reward_amount ?? cData.data?.amount ?? cData.data?.points ?? 0) || 0;
+                totalClaimedReward += amt;
+                claimNotes.push(`${t.title}${amt > 0 ? ` (+${amt}点)` : (t.subtitle ? ` (${t.subtitle})` : '已领')}`);
             }
         }
+    }
+
+    if (landingOutcome) {
+        if (claimNotes.length > 0) {
+            return {
+                ...landingOutcome,
+                alreadyCompleted: false,
+                message: `${landingOutcome.message}；额外领取：${claimNotes.join('、')}`,
+                rewardSummary: totalClaimedReward > 0 ? `+${totalClaimedReward} 积分` : landingOutcome.rewardSummary,
+                data: { landing: lp, claimed: claimNotes, tasksCount: tasks.length },
+            };
+        }
+        return landingOutcome;
+    }
+
+    if (dailyClaimedViaList || claimNotes.length > 0) {
+        return {
+            success: true,
+            message: `豆包工作活动领取成功：${claimNotes.join('、')}`,
+            rewardSummary: totalClaimedReward > 0 ? `+${totalClaimedReward} 积分` : '签到成功',
+            data: { groupCode, claimed: claimNotes, tasksCount: tasks.length },
+            ...credPatch,
+        };
+    }
+
+    if (dailyAlreadyViaList) {
+        return {
+            success: true,
+            alreadyCompleted: true,
+            message: '豆包工作今日已完成签到',
+            rewardSummary: '今日已签',
+            data: { groupCode, tasksCount: tasks.length },
+            ...credPatch,
+        };
+    }
+
+    if (lpCode === 710010702) {
+        return {
+            success: true,
+            alreadyCompleted: true,
+            message: '当前账号暂无可用签到活动（710010702）',
+            rewardSummary: '无活动',
+            data: { skipped: true, reason: 'no_campaign', groupCode, tasksCount: tasks.length },
+            ...credPatch,
+        };
     }
 
     return {
         success: false,
         message: `豆包工作签到未成功 (HTTP ${landingRes.status}, code=${lpCode}): ${String(lp.message || lp.msg || landingRes.rawText || '').slice(0, 160)}`,
+        ...credPatch,
     };
 }
 

@@ -66,14 +66,14 @@ const ACTIVITY_CLASSIFICATION = {
             scheduleKind: 'scheduled_recurring',
             frequency: 'daily',
             frequencyLabel: '周期轮转活动',
-            windowHint: '猫猫旅行周期领养/出发/领奖，建议每日固定时段执行',
-            recommendedCron: '20 9 * * *',
+            windowHint: '猫猫旅行 2 小时周期领养/出发/领奖，建议每日多时段（09:15/12:15/16:15/20:15）自动轮转领奖',
+            recommendedCron: '15 9,12,16,20 * * *',
         },
         streak_manager: {
             scheduleKind: 'scheduled_recurring',
-            frequency: 'weekly',
-            frequencyLabel: '连登/周期档位',
-            windowHint: '连登档位兑换与抽奖，建议每周或每日定时巡检',
+            frequency: 'daily',
+            frequencyLabel: '每日连登/抽奖',
+            windowHint: '每日检测昨日漏签自动补签、兑换 7d/14d/28d 连登档位与抽完抽奖次数，已纳入每日日常套件',
             recommendedCron: '25 9 * * *',
         },
         school_activity: {
@@ -442,8 +442,8 @@ export function isValidWindowBoundaryInput(raw) {
 
 export function isSkippedActivity(last) {
     return last?.skipped === true || last?.rawDetail?.skipped === true || last?.data?.skipped === true ||
-        ['网页态跳过', '无活动'].includes(last?.rewardSummary) ||
-        /今日暂无新入账福利|(?:未检测到|暂无)可领取的签到活动/.test(last?.message || '');
+        ['网页态跳过', '无活动', 'API 令牌跳过签到'].includes(last?.rewardSummary) ||
+        /今日暂无新入账福利|(?:未检测到|暂无)可领取的签到活动|API 令牌跳过签到|需先在网页端排队关联记录/.test(last?.message || '');
 }
 
 export function buildGlobalActivityCatalog({ registry, accountRepo, configRepo, statsRepo, filterChannelId = null, filterKind = null }) {

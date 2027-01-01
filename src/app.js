@@ -43,6 +43,7 @@ import { GatewayResponseCache } from './core/cache/response-cache.js';
 import { ChannelScheduler } from './core/scheduler/channel-scheduler.js';
 import { AccountQuarantineManager } from './core/scheduler/account-quarantine.js';
 import { zcodeCaptchaPool } from './channels/zcode-shared/captcha-pool.js';
+import { DOUBAO_WORK_AID, isValidDoubaoDeviceId } from './channels/doubao-shared/index.js';
 import { RemoteLoginManager } from './core/auth/remote-login-manager.js';
 import { initAdminAuthSalt, registerAdminAuthRoutes, verifyAdminRequest } from './core/auth/admin-auth.js';
 import { createChannelRegistry } from './channels/registry.js';
@@ -201,6 +202,51 @@ export async function buildApp(options = {}) {
             }
         }
         setMetaSentinel('zcode_unified_checkin_claim_v1380');
+    }
+    // One-time idempotent migration (v1.39.0): heal all-channel audit findings on existing databases:
+    // 1) Restore doubao-work accounts with a valid deviceId that were downgraded to web/497858 back to desktop/1044603
+    // 2) Upgrade workbuddy-cn legacy claimCron ('0 */12 * * *' / '10 9 * * *' / '15 9 * * *') to multi-window '15 9,12,16,20 * * *' for 2h cat_travel + daily streak_manager
+    // 3) Normalize legacy zcode-intl weekly_claim cron '0 20 * * 5' -> '12 19 * * 5,1' and disable empty daily suite flags on zcode-*/raccoon
+    if (!hasMetaSentinel('all_channels_fix_v1390')) {
+        try {
+            for (const dwAcc of accountRepo.listByChannel('doubao-work')) {
+                const c = dwAcc?.credentials || {};
+                const hasDedicatedDesktopDevice = Boolean(isValidDoubaoDeviceId(c.deviceId) && (!c.webId || String(c.deviceId) !== String(c.webId)));
+                if (hasDedicatedDesktopDevice && (c.clientProfile !== 'desktop' || String(c.appId || '') !== DOUBAO_WORK_AID)) {
+                    accountRepo.update('doubao-work', dwAcc.id, {
+                        credentials: { ...c, clientProfile: 'desktop', appId: DOUBAO_WORK_AID },
+                    });
+                }
+            }
+            const wbCfg = configRepo.getOrCreate('workbuddy-cn');
+            if (wbCfg && ['0 */12 * * *', '10 9 * * *', '15 9 * * *'].includes(String(wbCfg.claimCron || '').trim())) {
+                configRepo.update('workbuddy-cn', { claimCron: '15 9,12,16,20 * * *' });
+            }
+            const ziCfg = configRepo.getOrCreate('zcode-intl');
+            if (ziCfg && Array.isArray(ziCfg.extraSchedules)) {
+                let changed = false;
+                const nextExtra = ziCfg.extraSchedules.map((ex) => {
+                    if (ex?.activityId === 'weekly_claim' && String(ex.cron || '').trim() === '0 20 * * 5') {
+                        changed = true;
+                        return { ...ex, cron: '12 19 * * 5,1' };
+                    }
+                    return ex;
+                });
+                if (changed) {
+                    configRepo.update('zcode-intl', { extraSchedules: nextExtra });
+                }
+            }
+            for (const noSuiteCid of ['zcode-cn', 'zcode-intl', 'raccoon']) {
+                const c = configRepo.getOrCreate(noSuiteCid);
+                if (c?.autoClaimEnabled) {
+                    configRepo.update(noSuiteCid, { autoClaimEnabled: false });
+                }
+            }
+        }
+        catch {
+            // best-effort idempotent migration
+        }
+        setMetaSentinel('all_channels_fix_v1390');
     }
     // Seed a starter DeepSeek V4.1 Flash cross-channel route once on initial install
     if (!hasMetaSentinel('initial_global_route_seeded')) {

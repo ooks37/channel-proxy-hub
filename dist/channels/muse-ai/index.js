@@ -253,6 +253,7 @@ export function createMuseAiChannel(transport) {
                         ...(info.cookieHeader ? { cookieHeader: info.cookieHeader } : {}),
                         ...(info.hatchSess ? { hatchSess: info.hatchSess } : {}),
                         ...(info.vmId ? { vmId: info.vmId } : {}),
+                        ...(info.ok ? { refreshedAt: Date.now() } : {}),
                     };
                     const parts = [
                         info.ok ? '工作区已分配' : `状态=${info.session?.status || 'unknown'}`,
@@ -264,6 +265,7 @@ export function createMuseAiChannel(transport) {
                         success: info.ok,
                         ok: info.ok,
                         message: `Muse.ai ${wakeVm ? '保活' : '检测'}完成：${parts.join(' · ')}`,
+                        rewardSummary: info.ok ? (info.oneTapRenewed ? '保活 + One-Tap 续签' : (wakeVm ? '保活成功' : '会话有效')) : undefined,
                         updatedCredentials,
                         data: { vmId: info.vmId, vmState: info.vmState, status: info.session?.status, oneTapRenewed: info.oneTapRenewed },
                     };

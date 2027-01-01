@@ -9,7 +9,9 @@ const SETTINGS_MS = 2 * 60_000;
 const DLP_DONE = new Set(['COMPLETED', 'SKIPPED', 'NOT_APPLICABLE']);
 const PLANS = {
     QUICK_LITE_FREE_TRIAL: 'Free Trial',
+    QUICK_LITE_FREE_TIER: 'Free Tier',
     FREE_TRIAL: 'Free Trial',
+    FREE_TIER: 'Free Tier',
     FREE: 'Free',
     PRO: 'Pro',
     TEAM: 'Team',

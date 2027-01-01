@@ -164,6 +164,7 @@ export function createWorkBuddyIntlChannel(transport) {
                 // 1. Activity status probe (NO /v2 prefix on Intl!)
                 let active = true;
                 let todayCheckedIn = false;
+                let dailyCreditHint = 0;
                 try {
                     const stRes = await transport.requestJson(account, {
                         method: 'POST',
@@ -175,6 +176,7 @@ export function createWorkBuddyIntlChannel(transport) {
                     if (stRes.status >= 200 && stRes.status < 300 && stRes.data?.code === 0) {
                         active = stRes.data?.data?.active !== false;
                         todayCheckedIn = Boolean(stRes.data?.data?.today_checked_in ?? stRes.data?.data?.todayCheckedIn);
+                        dailyCreditHint = Number(stRes.data?.data?.daily_credit ?? stRes.data?.data?.today_credit ?? 0) || 0;
                     }
                 }
                 catch {
@@ -243,12 +245,22 @@ export function createWorkBuddyIntlChannel(transport) {
                     { name: '桌面流保活', passed: Boolean(ka.desktopModel), status: ka.desktopModel ? '已通过' : '未命中', detail: ka.desktopModel || '免费模型均未响应' },
                     { name: 'Web会话保活', passed: Boolean(ka.webConvId), status: ka.webConvId ? '已通过' : '未命中', detail: ka.webConvId ? `会话 ${ka.webConvId.slice(0, 8)}` : '会话创建未命中' },
                 ];
+                const grantedCredit = !alreadyCompleted && checkinOk
+                    ? (Number(checkinData?.data?.credit ?? checkinData?.data?.reward_credit ?? checkinData?.data?.daily_credit ?? dailyCreditHint) || 0)
+                    : 0;
+                const rewardSummary = grantedCredit > 0
+                    ? `+${grantedCredit} 积分${ka.webConvId ? ' · Web保活' : ''}`
+                    : ka.webConvId
+                        ? '打卡 + Web保活完成'
+                        : checkinOk
+                            ? (alreadyCompleted ? '今日已签' : '打卡成功')
+                            : undefined;
                 return {
                     success: ok,
                     alreadyCompleted: alreadyCompleted && !ka.webConvId,
                     message: notes.join('；') || '国际版打卡完成',
-                    rewardSummary: ka.webConvId ? '打卡 + Web保活完成' : checkinOk ? '打卡成功' : undefined,
-                    data: { checkin: checkinData, keepalive: ka, items },
+                    rewardSummary,
+                    data: { checkin: checkinData, grantedCredit, keepalive: ka, items },
                 };
             }
             if (activityId === 'keepalive') {
@@ -329,21 +341,27 @@ export function createWorkBuddyIntlChannel(transport) {
                 const todayDone = Boolean(d.today_checked_in ?? d.todayCheckedIn);
                 const active = d.active !== false;
                 const streak = Number(d.streak_days ?? d.streakDays ?? 0);
+                const dailyCredit = Number(d.daily_credit ?? d.today_credit ?? 0) || 0;
+                const cumDays = Number(d.cumulative_days ?? d.cumulativeDays ?? 0) || 0;
+                const milestones = Array.isArray(d.milestones) ? d.milestones : [];
+                const nextMs = milestones.find((m) => !m?.claimed);
+                const msNote = nextMs ? `（累计 ${cumDays}/${nextMs.days} 天可再领 +${nextMs.credit} 点）` : '';
                 return {
                     checkin: todayDone
                         ? {
                             activityId: 'checkin',
                             status: 'completed',
                             label: `今日已签${streak > 0 ? ` · 连签${streak}天` : ''}`,
-                            detail: '国际版今日打卡已完成',
+                            detail: `国际版今日打卡已完成${msNote}`,
                             checkedAt: Date.now(),
                         }
                         : active
                             ? {
                                 activityId: 'checkin',
                                 status: 'claimable',
-                                label: '今日可打卡',
-                                detail: '国际版每日打卡开放中，今日尚未打卡',
+                                label: `今日可打卡${dailyCredit > 0 ? ` (+${dailyCredit}点)` : ''}`,
+                                detail: `国际版每日打卡开放中，今日尚未打卡${msNote}`,
+                                ...(dailyCredit > 0 ? { rewardHint: `+${dailyCredit} 点` } : {}),
                                 checkedAt: Date.now(),
                             }
                             : {

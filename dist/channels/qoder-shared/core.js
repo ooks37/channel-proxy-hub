@@ -455,12 +455,21 @@ export async function refreshQoderToken(doRequest, region, credentials = {}, fin
                 return { ...parsed, authKind: isJobKind ? 'job' : 'oauth' };
             }
         }
+        // Transient upstream errors (5xx / 429 / 408) must throw a retryable error instead of returning null,
+        // otherwise ChannelScheduler counts them toward permanent revocation strikes and quarantines healthy accounts.
+        if (res.status >= 500 || res.status === 429 || res.status === 408 || res.status === 0) {
+            throw new Error(`Qoder 续期暂遇上游波动 (HTTP ${res.status || 'network'})，已保留原凭据`);
+        }
         // Fallback: if jobToken/refresh failed or 401/400 and we still hold personalToken (pt-), re-exchange
         if (personalToken) {
             const exchanged = await exchangeQoderPat(doRequest, region, personalToken, machineId);
             return { ...exchanged, authKind: 'job', personalToken };
         }
-        return null;
+        const rawErr = String(res.data?.error_description || res.data?.message || res.data?.msg || res.rawText || '').slice(0, 120);
+        if (res.status === 401 || res.status === 403 || /invalid_grant|expired|revoked|invalid.?token/i.test(rawErr)) {
+            throw new Error(`Qoder refresh token invalid/expired (HTTP ${res.status}): ${rawErr}`);
+        }
+        throw new Error(`Qoder 续期未确认 (HTTP ${res.status}): ${rawErr || '未知错误'}`);
     }
 
     if (personalToken) {
@@ -1089,7 +1098,7 @@ export async function claimQoderDailyCheckin(transport, account, region, token, 
         return attachMeta({
             success: false,
             message: note,
-            data: { campaignsTotal: campaigns.length, promoTitles, remain: quotaSnap?.remain ?? null },
+            data: { skipped: true, ineligible: true, campaignsTotal: campaigns.length, promoTitles, remain: quotaSnap?.remain ?? null },
         }, quotaSnap);
     }
 
@@ -1455,11 +1464,26 @@ export function createQoderChannel(transport, region) {
                 const catalog = modelRes.status >= 200 && modelRes.status < 300
                     ? parseQoderCatalogResponse(region, modelRes.data)
                     : [];
+                const rawList = Array.isArray(modelRes.data?.qcode)
+                    ? modelRes.data.qcode
+                    : Array.isArray(modelRes.data?.data?.qcode)
+                        ? modelRes.data.data.qcode
+                        : Array.isArray(modelRes.data?.models)
+                            ? modelRes.data.models
+                            : [];
+                const discoveredCount = rawList.length;
                 const gatewayOk = modelRes.status >= 200 && modelRes.status < 300;
+                const modelStatusText = !gatewayOk
+                    ? `HTTP ${modelRes.status || '未知'}`
+                    : catalog.length > 0
+                        ? `${catalog.length} 个模型可用`
+                        : discoveredCount > 0
+                            ? `已发现 ${discoveredCount} 个模型（当前额度/套餐暂未启用）`
+                            : `${QODER_DEFAULT_MODELS.length} 个默认模型`;
                 items.push({
                     name: 'qsvr 网关推理通道',
                     passed: gatewayOk,
-                    status: gatewayOk ? `${catalog.length || QODER_DEFAULT_MODELS.length} 个模型可用` : `HTTP ${modelRes.status || '未知'}`,
+                    status: modelStatusText,
                     detail: cfg.gatewayBaseUrl,
                 });
 
@@ -1470,12 +1494,17 @@ export function createQoderChannel(transport, region) {
                 const rewardSummary = remain !== null
                     ? `${remain} 额度`
                     : gatewayOk
-                        ? `${catalog.length || QODER_DEFAULT_MODELS.length} 模型就绪`
+                        ? (catalog.length > 0 ? `${catalog.length} 模型就绪` : (discoveredCount > 0 ? `${discoveredCount} 模型待额度启用` : '凭证有效'))
                         : '凭证有效';
+                const modelSummaryTail = catalog.length > 0
+                    ? ` (${catalog.length} 个可用模型)`
+                    : discoveredCount > 0
+                        ? ` (已发现 ${discoveredCount} 个模型，当前额度下均未启用)`
+                        : '';
                 return {
                     success: ok,
                     message: ok
-                        ? `${cfg.name} 通道可用${planName ? ` · 套餐: ${planName}` : ''}${remain !== null ? ` · 剩余额度: ${remain}` : ''} (${catalog.length || QODER_DEFAULT_MODELS.length} 个模型)`
+                        ? `${cfg.name} 通道可用${planName ? ` · 套餐: ${planName}` : ''}${remain !== null ? ` · 剩余额度: ${remain}` : ''}${modelSummaryTail}`
                         : `${cfg.name} 探测异常: model/list HTTP ${modelRes.status}`,
                     rewardSummary,
                     quotaUpdate: qSnap.quotaUpdate ?? {
@@ -1484,11 +1513,87 @@ export function createQoderChannel(transport, region) {
                         nearestExpiryAt,
                         updatedAt: Date.now(),
                     },
-                    data: { profile: p, modelsCount: catalog.length, planName, remain, total, used, items },
+                    data: { profile: p, modelsCount: catalog.length, discoveredModelsCount: discoveredCount, planName, remain, total, used, items },
                 };
             }
 
             return { success: false, message: `${cfg.name} 不支持动作: ${activityId}` };
+        },
+        async previewActivities(account) {
+            let token;
+            try {
+                token = await ensureUsableToken(account);
+            } catch {
+                return {};
+            }
+            if (!token) return {};
+            const effRegion = region === 'intl' ? 'intl' : 'cn';
+            const base = QODER_SASH_OPENAPI[effRegion] || QODER_SASH_OPENAPI.cn;
+            try {
+                const res = await transport.requestJson(account, {
+                    method: 'GET',
+                    url: `${base}${QODER_CAMPAIGNS_PATH}?forceRefresh=true`,
+                    headers: buildQoderSashHeaders(token, effRegion),
+                    timeoutMs: 12_000,
+                });
+                if (res.status < 200 || res.status >= 300) {
+                    return {
+                        checkin: {
+                            activityId: 'checkin',
+                            status: 'error',
+                            label: res.status === 401 || res.status === 403 ? '凭证已失效' : `探测失败(${res.status})`,
+                            detail: `HTTP ${res.status}`,
+                            checkedAt: Date.now(),
+                        },
+                    };
+                }
+                const campaigns = Array.isArray(res.data?.campaigns) ? res.data.campaigns : [];
+                const claimable = campaigns.filter((c) => c?.actionType === 'CLAIM_BENEFIT' && c?.claimStatus === 'CLAIMABLE');
+                const claimed = campaigns.some((c) => c?.actionType === 'CLAIM_BENEFIT' && c?.claimStatus === 'CLAIMED');
+                if (claimable.length > 0) {
+                    const totalAmt = claimable.reduce((s, c) => s + (Number(c?.benefit?.amount ?? 100) || 100), 0);
+                    return {
+                        checkin: {
+                            activityId: 'checkin',
+                            status: 'claimable',
+                            label: `可领取 ${claimable.length} 项 (+${totalAmt})`,
+                            detail: `检测到 ${claimable.length} 个可领取 CLAIM_BENEFIT 活动`,
+                            rewardHint: `+${totalAmt} credits`,
+                            checkedAt: Date.now(),
+                        },
+                    };
+                }
+                if (claimed) {
+                    return {
+                        checkin: {
+                            activityId: 'checkin',
+                            status: 'completed',
+                            label: '今日已领取',
+                            detail: '今日 CLAIM_BENEFIT 活动奖励已领取',
+                            checkedAt: Date.now(),
+                        },
+                    };
+                }
+                return {
+                    checkin: {
+                        activityId: 'checkin',
+                        status: 'ineligible',
+                        label: '无可用签到活动',
+                        detail: `上游返回 ${campaigns.length} 条活动，当前账号暂无 CLAIM_BENEFIT 领取资格`,
+                        checkedAt: Date.now(),
+                    },
+                };
+            } catch (err) {
+                return {
+                    checkin: {
+                        activityId: 'checkin',
+                        status: 'error',
+                        label: '探测异常',
+                        detail: err?.message || String(err),
+                        checkedAt: Date.now(),
+                    },
+                };
+            }
         },
     };
 }

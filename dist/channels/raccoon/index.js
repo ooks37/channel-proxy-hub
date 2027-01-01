@@ -227,7 +227,7 @@ export function createRaccoonChannel(transport) {
                 { key: 'endpoint', label: '接口地址 (可选)', type: 'text', required: false, default: RACCOON_CHAT_ENDPOINT },
             ],
             activities: [
-                { id: 'checkin', name: '每日隐形日活签到（含流水核验）', description: '触发 setting_info 桌面隐形发放，拉取账单核对今日入账并同步真实余额', category: 'checkin', supportsBatch: true },
+                { id: 'checkin', name: '每日积分签到 (+500 积分 · 含滑块核验)', description: '查询 setting_info 每日积分领取资格；支持通过面板官方阿里云滑块核验调用 /points/v2/daily-claim 领取 +500 积分并核验账单与四钱包余额', category: 'checkin', supportsBatch: true },
                 { id: 'first_login_grant', name: '新手双端首登礼包 (3000+3000 积分)', description: '一次性幂等领取桌面端 (desktop-windows) + 移动端 (app-android) 各 3000 积分', category: 'claim', supportsBatch: true },
                 { id: 'get_quota', name: '查询积分余额（四钱包明细）', description: '调用真实 GET /api/web/points/v1/balance 读取可用积分与每日/月度/奖励/充值四钱包', category: 'quota', supportsBatch: true },
                 { id: 'get_bills', name: '查看积分账单流水', description: '拉取最近 20 条积分入账/消耗明细', category: 'quota', supportsBatch: false },
@@ -369,7 +369,7 @@ export function createRaccoonChannel(transport) {
             }
             return parseUpstreamQuotaCooldownMs(status, body, headers);
         },
-        async executeActivity(activityId, account) {
+        async executeActivity(activityId, account, params = {}) {
             const token = stripBearerPrefix(String(account.credentials.accessToken || account.credentials.access_token || account.credentials.apiKey || ''));
             if (!token)
                 return { success: false, message: '账号缺少 accessToken' };
@@ -428,6 +428,160 @@ export function createRaccoonChannel(transport) {
                     const codeTag = setRes.data?.code !== undefined && Number(setRes.data.code) !== 0 ? `, code=${setRes.data.code}` : '';
                     settingErr = rawMsg ? `HTTP ${setRes.status}${codeTag}: ${rawMsg}` : `HTTP ${setRes.status}${codeTag}`;
                 }
+                const dpc = !settingErr && setRes.data?.data?.daily_point_claim && typeof setRes.data.data.daily_point_claim === 'object'
+                    ? setRes.data.data.daily_point_claim
+                    : null;
+                const dpcPoints = Number(dpc?.points ?? 500) || 500;
+                const captchaParam = String(params?.captchaVerifyParam || params?.captcha_param || '').trim();
+
+                // New Raccoon v2 daily point claim flow (enabled + claimable -> POST /points/v2/daily-claim/prepare + /points/v2/daily-claim)
+                if (dpc?.enabled === true && dpc.status === 'claimable') {
+                    if (captchaParam) {
+                        const prepRes = await transport.requestJson(account, {
+                            method: 'POST',
+                            url: `${origin}/api/web/points/v2/daily-claim/prepare`,
+                            headers: officeHeaders,
+                            body: {},
+                            timeoutMs: 20_000,
+                        });
+                        const prepCode = Number(prepRes.data?.code ?? 0);
+                        if (prepCode === 1000204) {
+                            const bal = await fetchBalance().catch(() => null);
+                            const avail = bal?.ok && bal.available !== null ? bal.available : null;
+                            return {
+                                success: true,
+                                alreadyCompleted: true,
+                                message: `小浣熊今日每日积分已领取${avail !== null ? `（当前余额 ${avail}）` : ''}`,
+                                rewardSummary: '今日已领',
+                                quotaUpdate: avail !== null ? { remain: avail, remainKnown: true, remainCredits: avail, packages: bal?.packages?.length ? bal.packages : undefined, nearestExpiryAt: (bal?.daily ?? 0) > 0 ? beijingEndOfTodayMs() : null, expiringRemain: bal?.daily ?? 0, updatedAt: Date.now() } : undefined,
+                                data: { dailyPointClaim: dpc, latestBalance: avail },
+                            };
+                        }
+                        const claimToken = String(prepRes.data?.data?.claim_token || '').trim();
+                        if (prepRes.status < 200 || prepRes.status >= 300 || prepCode !== 0 || !claimToken) {
+                            const pMsg = String(prepRes.data?.message || prepRes.data?.msg || `HTTP ${prepRes.status}`);
+                            return {
+                                success: false,
+                                message: `小浣熊每日积分准备领取失败 (code=${prepCode}): ${pMsg}`,
+                                data: { code: prepCode, dailyPointClaim: dpc },
+                            };
+                        }
+                        const claimRes = await transport.requestJson(account, {
+                            method: 'POST',
+                            url: `${origin}/api/web/points/v2/daily-claim`,
+                            headers: officeHeaders,
+                            body: { claim_token: claimToken, captcha_param: captchaParam },
+                            timeoutMs: 20_000,
+                        });
+                        const claimCode = Number(claimRes.data?.code ?? 0);
+                        const claimData = claimRes.data?.data ?? {};
+                        if (claimCode === 1000204) {
+                            const bal = await fetchBalance().catch(() => null);
+                            const avail = bal?.ok && bal.available !== null ? bal.available : null;
+                            return {
+                                success: true,
+                                alreadyCompleted: true,
+                                message: `小浣熊今日每日积分已领取${avail !== null ? `（当前余额 ${avail}）` : ''}`,
+                                rewardSummary: '今日已领',
+                                quotaUpdate: avail !== null ? { remain: avail, remainKnown: true, remainCredits: avail, packages: bal?.packages?.length ? bal.packages : undefined, nearestExpiryAt: (bal?.daily ?? 0) > 0 ? beijingEndOfTodayMs() : null, expiringRemain: bal?.daily ?? 0, updatedAt: Date.now() } : undefined,
+                                data: { dailyPointClaim: dpc, latestBalance: avail },
+                            };
+                        }
+                        if (claimRes.status >= 200 && claimRes.status < 300 && claimCode === 0 && claimData.status === 'claimed') {
+                            const granted = Number(claimData.granted_points ?? dpcPoints) || dpcPoints;
+                            const avail = Number.isFinite(Number(claimData.available_points)) ? Math.floor(Number(claimData.available_points)) : null;
+                            const expMs = claimData.expire_at ? Date.parse(String(claimData.expire_at)) : NaN;
+                            const bal = await fetchBalance().catch(() => null);
+                            const finalAvail = avail ?? (bal?.ok && bal.available !== null ? bal.available : null);
+                            return {
+                                success: true,
+                                alreadyCompleted: false,
+                                message: `小浣熊每日积分领取成功 +${granted} 积分${finalAvail !== null ? `（当前余额 ${finalAvail}）` : ''}`,
+                                rewardSummary: `+${granted} 积分`,
+                                quotaUpdate: finalAvail !== null ? {
+                                    remain: finalAvail,
+                                    remainKnown: true,
+                                    remainCredits: finalAvail,
+                                    packages: bal?.packages?.length ? bal.packages : undefined,
+                                    nearestExpiryAt: Number.isFinite(expMs) && expMs > Date.now() ? expMs : beijingEndOfTodayMs(),
+                                    expiringRemain: bal?.daily ?? granted,
+                                    updatedAt: Date.now(),
+                                } : undefined,
+                                data: { grantedToday: granted, latestBalance: finalAvail, claimResult: claimData, dailyPointClaim: dpc },
+                            };
+                        }
+                        const cMsg = String(claimRes.data?.message || claimRes.data?.msg || `HTTP ${claimRes.status}`);
+                        const isCaptchaInvalid = claimCode === 1000201;
+                        return {
+                            success: false,
+                            message: isCaptchaInvalid
+                                ? `小浣熊阿里云滑块核验未通过 (code=1000201)，请重新完成滑块领取 +${dpcPoints} 积分`
+                                : `小浣熊每日积分领取失败 (HTTP ${claimRes.status}, code=${claimCode}): ${cMsg}`,
+                            data: {
+                                ...(isCaptchaInvalid ? { captchaRequired: true, captchaConfig: RACCOON_CAPTCHA_DEFAULT } : {}),
+                                code: claimCode,
+                                points: dpcPoints,
+                                dailyPointClaim: dpc,
+                            },
+                        };
+                    }
+                    // No captchaParam supplied (scheduled/automated run): report honestly instead of faking success
+                    const bal = await fetchBalance().catch(() => null);
+                    const avail = bal?.ok && bal.available !== null ? bal.available : null;
+                    return {
+                        success: false,
+                        alreadyCompleted: false,
+                        message: `小浣熊每日 +${dpcPoints} 积分已升级为官方阿里云滑块核验领取，请在活动面板点击执行完成滑块验证${avail !== null ? `（当前余额 ${avail}）` : ''}`,
+                        quotaUpdate: avail !== null ? {
+                            remain: avail,
+                            remainKnown: true,
+                            remainCredits: avail,
+                            packages: bal?.packages?.length ? bal.packages : undefined,
+                            nearestExpiryAt: (bal?.daily ?? 0) > 0 ? beijingEndOfTodayMs() : null,
+                            expiringRemain: bal?.daily ?? 0,
+                            updatedAt: Date.now(),
+                        } : undefined,
+                        data: {
+                            captchaRequired: true,
+                            code: 1000201,
+                            points: dpcPoints,
+                            captchaConfig: RACCOON_CAPTCHA_DEFAULT,
+                            dailyPointClaim: dpc,
+                            latestBalance: avail,
+                        },
+                    };
+                }
+                if (dpc?.enabled === true && dpc.status === 'claimed') {
+                    const [bills, bal] = await Promise.all([
+                        fetchBills(20),
+                        fetchBalance().catch(() => null),
+                    ]);
+                    const today = beijingTodayStr();
+                    let grantedToday = 0;
+                    for (const item of bills.items || []) {
+                        const pts = Number(item.points ?? 0);
+                        if (pts > 0 && beijingDateFromValue(item.created_at) === today)
+                            grantedToday += pts;
+                    }
+                    const latestBalance = bal?.ok && bal.available !== null ? bal.available : (bills.items[0]?.balance != null ? Number(bills.items[0].balance) : null);
+                    return {
+                        success: true,
+                        alreadyCompleted: true,
+                        message: `小浣熊今日每日积分已领取${grantedToday > 0 ? ` (+${grantedToday})` : ''}${latestBalance !== null ? `（当前余额 ${latestBalance}）` : ''}`,
+                        rewardSummary: grantedToday > 0 ? `+${grantedToday} 积分` : '今日已领',
+                        quotaUpdate: latestBalance !== null ? {
+                            remain: latestBalance,
+                            remainKnown: true,
+                            remainCredits: latestBalance,
+                            packages: bal?.packages?.length ? bal.packages : undefined,
+                            nearestExpiryAt: grantedToday > 0 || (bal?.daily ?? 0) > 0 ? beijingEndOfTodayMs() : null,
+                            expiringRemain: bal?.daily ?? 0,
+                            updatedAt: Date.now(),
+                        } : undefined,
+                        data: { grantedToday, latestBalance, billsCount: bills.items.length, dailyPointClaim: dpc, wallets: bal?.raw },
+                    };
+                }
+
                 let [bills, bal] = await Promise.all([
                     fetchBills(20),
                     fetchBalance().catch(() => null),
@@ -602,22 +756,59 @@ export function createRaccoonChannel(transport) {
             const token = stripBearerPrefix(String(account.credentials.accessToken || account.credentials.access_token || account.credentials.apiKey || ''));
             if (!token)
                 return {};
-            const fp = ensureAccountFingerprint(account);
             const officeHeaders = getRaccoonWebHeaders(account, 'setting');
             try {
-                const res = await transport.requestJson(account, {
-                    method: 'GET',
-                    url: `${RACCOON_ORIGIN}/api/web/points/v2/bills?paging.limit=20&type=all`,
-                    headers: officeHeaders,
-                    timeoutMs: 15_000,
-                });
-                if (res.status < 200 || res.status >= 300 || (res.data?.code !== undefined && Number(res.data.code) !== 0)) {
+                const [setRes, res] = await Promise.all([
+                    transport.requestJson(account, {
+                        method: 'GET',
+                        url: `${RACCOON_ORIGIN}/api/web/office/v3/setting_info`,
+                        headers: officeHeaders,
+                        timeoutMs: 15_000,
+                    }).catch(() => null),
+                    transport.requestJson(account, {
+                        method: 'GET',
+                        url: `${RACCOON_ORIGIN}/api/web/points/v2/bills?paging.limit=20&type=all`,
+                        headers: officeHeaders,
+                        timeoutMs: 15_000,
+                    }).catch(() => null),
+                ]);
+                const dpc = setRes && setRes.status >= 200 && setRes.status < 300 && (setRes.data?.code === undefined || Number(setRes.data.code) === 0)
+                    ? setRes.data?.data?.daily_point_claim
+                    : null;
+                if (dpc && dpc.enabled === true) {
+                    const pts = Number(dpc.points ?? 500) || 500;
+                    if (dpc.status === 'claimed') {
+                        return {
+                            checkin: {
+                                activityId: 'checkin',
+                                status: 'completed',
+                                label: `今日已领 +${pts} 积分`,
+                                detail: '今日每日积分已完成领取',
+                                checkedAt: Date.now(),
+                            },
+                        };
+                    }
+                    if (dpc.status === 'claimable') {
+                        return {
+                            checkin: {
+                                activityId: 'checkin',
+                                status: 'claimable',
+                                label: `可领 +${pts} 积分（需滑块）`,
+                                detail: '上游已开放每日积分手动领取，点击执行将弹出官方阿里云滑块核验并领取',
+                                rewardHint: `+${pts} 积分`,
+                                checkedAt: Date.now(),
+                            },
+                        };
+                    }
+                }
+                if (!res || res.status < 200 || res.status >= 300 || (res.data?.code !== undefined && Number(res.data.code) !== 0)) {
+                    const st = res?.status ?? setRes?.status ?? 0;
                     return {
                         checkin: {
                             activityId: 'checkin',
                             status: 'error',
-                            label: res.status === 401 || res.status === 403 ? '凭证已失效' : `探测失败(${res.status})`,
-                            detail: String(res.data?.msg || res.data?.message || `HTTP ${res.status}`),
+                            label: st === 401 || st === 403 ? '凭证已失效' : `探测失败(${st})`,
+                            detail: String(res?.data?.msg || res?.data?.message || setRes?.data?.message || `HTTP ${st}`),
                             checkedAt: Date.now(),
                         },
                     };
@@ -644,7 +835,7 @@ export function createRaccoonChannel(transport) {
                             activityId: 'checkin',
                             status: 'claimable',
                             label: '今日未到账 · 可签到',
-                            detail: '账单中暂未见今日日活入账，可点击执行隐形日活签到',
+                            detail: '账单中暂未见今日日活入账，可点击执行日活签到',
                             checkedAt: Date.now(),
                         },
                 };

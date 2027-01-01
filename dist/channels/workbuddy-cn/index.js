@@ -80,7 +80,7 @@ export function createWorkBuddyCnChannel(transport) {
             defaultEndpoint: WB_CN_CHAT_ORIGIN,
             defaultMaxConcurrency: 2,
             defaultCheckinCron: '5 9 * * *',
-            defaultClaimCron: '10 9 * * *',
+            defaultClaimCron: '15 9,12,16,20 * * *',
             loginModes: [
                 { id: 'poll', label: '网页远程扫码/授权登录（推荐）', description: 'Linux 后端走所选代理向 copilot.tencent.com 发起 auth/state 并云端轮询，自动拉取真实 UID' },
                 { id: 'token', label: '手动粘贴 Access Token', description: '直接录入 accessToken / refreshToken / uid' },
@@ -706,6 +706,8 @@ export function createWorkBuddyCnChannel(transport) {
                 const nowSec = Number(st.server_now ?? Math.floor(Date.now() / 1000));
                 const remMin = arriveSec > nowSec ? Math.ceil((arriveSec - nowSec) / 60) : 0;
                 const remTxt = remMin >= 60 ? `${Math.floor(remMin / 60)}小时${remMin % 60}分` : remMin > 0 ? `${remMin}分钟` : '';
+                const isTravelingNow = ok && actions.length === 0 && !st.daily_limit_reached && (st.state === 'traveling' || st.status === 'traveling');
+                const nextCheckAt = arriveSec > nowSec ? arriveSec * 1000 : null;
                 return {
                     success: ok,
                     alreadyCompleted: ok && actions.length === 0 && Boolean(st.daily_limit_reached),
@@ -717,7 +719,13 @@ export function createWorkBuddyCnChannel(transport) {
                                 : `猫猫正在旅行途中${remTxt ? `（预计 ${remTxt} 后到站可领奖）` : ''}`
                             : `猫猫旅行查询失败 (HTTP ${statusRes.status})`,
                     rewardSummary: rewardCredit > 0 ? `+${rewardCredit} 积分` : undefined,
-                    data: { buddy, travel: st, actions, items: travelItems },
+                    data: {
+                        buddy,
+                        travel: st,
+                        actions,
+                        items: travelItems,
+                        ...(isTravelingNow ? { inProgress: true, ...(nextCheckAt ? { nextCheckAt } : {}) } : {}),
+                    },
                 };
             }
             if (activityId === 'school_activity') {
@@ -1166,7 +1174,7 @@ export function createWorkBuddyCnChannel(transport) {
                         const title = String(t.title || t.task_name || t.name || code || '任务').trim();
                         const st = String(t.accept_status || t.status || '');
                         const rc = Number(t.reward_credit ?? 0);
-                        const isManualOnly = code === 'Expert_Philanthropy' || code === 'wb_wechat_oa_subscribe_task' || code === 'task_student_verify' || /公众号|微信.*关注|学生认证/.test(title);
+                        const isManualOnly = code === 'Expert_Philanthropy' || code === 'wb_wechat_oa_subscribe_task' || code === 'wb_finder_follow' || code === 'task_student_verify' || /公众号|视频号|微信.*关注|学生认证/.test(title);
                         if (isManualOnly || t.locked) {
                             items.push({ name: title, passed: false, status: t.locked ? '未解锁' : '需人工完成', detail: t.locked ? '未解锁' : '需手动完成' });
                             continue;

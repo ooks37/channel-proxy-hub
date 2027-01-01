@@ -980,7 +980,9 @@ export function registerAdminGlobalResourceRoutes(app, deps) {
                         throw new Error('账号配置已改变，已忽略旧查询结果');
                     if (res?.updatedCredentials) deps.accountRepo.update(job.cid,curAcc.id,{credentials:res.updatedCredentials});
                     if (res?.quotaUpdate) {
-                        const nextRemain = res.quotaUpdate.remainCredits !== undefined ? res.quotaUpdate.remainCredits : curAcc.remainCredits;
+                        const nextRemain = res.quotaUpdate.remainCredits !== undefined
+                            ? res.quotaUpdate.remainCredits
+                            : (res.quotaUpdate.remain !== undefined ? res.quotaUpdate.remain : curAcc.remainCredits);
                         const nextExpiry = res.quotaUpdate.nearestExpiryAt !== undefined ? res.quotaUpdate.nearestExpiryAt : curAcc.nearestExpiryAt;
                         const nextDetail = mergeQuota(curAcc.quotaDetail, res.quotaUpdate);
                         deps.accountRepo.update(job.cid, curAcc.id, {
@@ -1005,7 +1007,7 @@ export function registerAdminGlobalResourceRoutes(app, deps) {
                         accountId: curAcc.id,
                         accountName: curAcc.name,
                         success: Boolean(res?.success),
-                        remainCredits: res?.quotaUpdate?.remainCredits ?? curAcc.remainCredits,
+                        remainCredits: res?.quotaUpdate?.remainCredits ?? res?.quotaUpdate?.remain ?? curAcc.remainCredits,
                         message: res?.message || (res?.success ? 'ok' : '查询失败'),
                     });
                 }

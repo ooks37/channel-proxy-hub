@@ -9,6 +9,7 @@ import {
     bootstrapDoubaoSession,
     fetchDoubaoIdentity,
     parseDoubaoQuota,
+    previewDoubaoWorkCampaigns,
     runDoubaoWorkCheckin,
     classifyDoubaoUpstreamError,
     getDoubaoCooldownMs,
@@ -247,6 +248,24 @@ export function createDoubaoWorkChannel(transport) {
             }
 
             return { success: false, message: `豆包工作不支持动作: ${activityId}` };
+        },
+
+        async previewActivities(account) {
+            const parsed = parseDoubaoSessionInput(account.credentials || {}, { defaultProfile: 'desktop' });
+            if (!parsed.credentials.cookieHeader) return {};
+            try {
+                return await previewDoubaoWorkCampaigns((opts) => transport.requestJson(account, opts), parsed.credentials);
+            } catch (err) {
+                return {
+                    daily_checkin: {
+                        activityId: 'daily_checkin',
+                        status: 'error',
+                        label: '探测异常',
+                        detail: err?.message || String(err),
+                        checkedAt: Date.now(),
+                    },
+                };
+            }
         },
     };
 }

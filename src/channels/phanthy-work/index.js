@@ -998,7 +998,7 @@ function buildWalletQuotaUpdate({ rewardsData, usageData, dailyRewardsList }) {
     const packages = [];
     for (const [srcKey, rawVal] of sourceEntries) {
         const val = Number(rawVal);
-        if (!Number.isFinite(val)) continue;
+        if (!Number.isFinite(val) || val <= 0) continue;
         packages.push({
             id: `pw-${srcKey}`,
             name: PHANTHY_WORK_SOURCE_LABELS[srcKey] || srcKey,
@@ -1784,13 +1784,25 @@ export function createPhanthyWorkChannel(transport) {
                 const credPatch = credentialsChanged || result.ready.changed
                     ? { credentialsUpdate: result.ready.creds, updatedCredentials: result.ready.creds }
                     : {};
+                const noOnboarding = !obFinal;
+                const partialProgress = !noOnboarding && !allDone;
                 return {
                     ok: true,
                     success: true,
                     message: msg,
                     alreadyClaimed: allDone,
+                    alreadyCompleted: allDone,
+                    ...(earned > 0 ? { rewardSummary: `+${earned} 积分` } : {}),
                     quotaUpdate: result.wallet.quotaUpdate,
                     ...credPatch,
+                    data: {
+                        ...(noOnboarding ? { skipped: true, reason: 'no_onboarding' } : {}),
+                        ...(partialProgress ? { inProgress: true } : {}),
+                        doneCount: doneCnt,
+                        totalCount: totalCnt,
+                        earnedPoints: earned,
+                        maxPoints: maxPts,
+                    },
                     raw: { onboarding: obFinal, reconcile: result.reconcileData },
                 };
             }
@@ -1817,22 +1829,29 @@ export function createPhanthyWorkChannel(transport) {
                 });
                 const ok = result.status >= 200 && result.status < 300;
                 const errText = String(result.data?.error?.message || result.data?.message || result.rawText?.slice(0, 140) || '');
-                const alreadyOrClosed = /already|activated|已激活|已参加|暂无|未开始|已结束|not.?found|404/i.test(`${result.status} ${errText}`);
+                const queueNotLinked = result.status === 409 || /link the web queue record|queue record/i.test(errText);
+                const alreadyOrClosed = queueNotLinked || /already|activated|已激活|已参加|暂无|未开始|已结束|not.?found|404/i.test(`${result.status} ${errText}`);
                 const remainTxt = result.wallet.quotaUpdate?.remainKnown ? ` · 钱包余额 ${result.wallet.quotaUpdate.remain} 积分` : '';
                 const credPatch = credentialsChanged
                     ? { credentialsUpdate: result.creds, updatedCredentials: result.creds }
                     : {};
+                const tfPoints = Number(result.data?.points ?? 0) || 0;
                 return {
                     ok: ok || alreadyOrClosed,
                     success: ok || alreadyOrClosed,
                     alreadyClaimed: alreadyOrClosed && !ok,
+                    alreadyCompleted: alreadyOrClosed && !ok,
+                    ...(ok && tfPoints > 0 ? { rewardSummary: `+${tfPoints} 积分` } : {}),
                     message: ok
-                        ? `Token Factory 挑战赛礼包已激活/领取${result.data?.points ? ` (+${result.data.points} 积分)` : ''}${remainTxt}`
-                        : alreadyOrClosed
-                            ? `Token Factory 挑战赛暂无可领或已激活 (${errText || `HTTP ${result.status}`})${remainTxt}`
-                            : `Token Factory 激活失败 (HTTP ${result.status}): ${errText}`,
+                        ? `Token Factory 挑战赛礼包已激活/领取${tfPoints ? ` (+${tfPoints} 积分)` : ''}${remainTxt}`
+                        : queueNotLinked
+                            ? `Token Factory 挑战赛需先在网页端排队关联记录后才可在桌面端激活（已跳过）${remainTxt}`
+                            : alreadyOrClosed
+                                ? `Token Factory 挑战赛暂无可领或已激活 (${errText || `HTTP ${result.status}`})${remainTxt}`
+                                : `Token Factory 激活失败 (HTTP ${result.status}): ${errText}`,
                     quotaUpdate: result.wallet.quotaUpdate,
                     ...credPatch,
+                    ...(alreadyOrClosed && !ok ? { data: { skipped: true, reason: queueNotLinked ? 'queue_not_linked' : 'already_or_closed' } } : {}),
                     raw: result.data,
                 };
             }
@@ -2013,6 +2032,8 @@ export function createPhanthyWorkChannel(transport) {
                     ok: true,
                     success: true,
                     alreadyClaimed: true,
+                    alreadyCompleted: true,
+                    data: { skipped: true, reason: 'reward_rejected' },
                     message: `桌面会话已刷新，但服务端返回 reward_status=rejected（暂不满足每日开工奖励资格）${remainTxt}`,
                     quotaUpdate: q,
                     ...credPatch,
@@ -2026,6 +2047,7 @@ export function createPhanthyWorkChannel(transport) {
                     ok: true,
                     success: true,
                     claimedPoints: pts,
+                    rewardSummary: `+${pts} 积分`,
                     message: `PhanthyWork 每日开工签到成功 +${pts} 积分（连续第 ${streak} 天，30 天有效）${remainTxt}`,
                     quotaUpdate: q,
                     ...credPatch,
@@ -2038,6 +2060,8 @@ export function createPhanthyWorkChannel(transport) {
                     ok: true,
                     success: true,
                     alreadyClaimed: true,
+                    alreadyCompleted: true,
+                    rewardSummary: '今日已签',
                     message: `PhanthyWork 今日已签过（连续第 ${streak} 天，+300 积分已到账）${remainTxt}`,
                     quotaUpdate: q,
                     ...credPatch,
@@ -2048,11 +2072,84 @@ export function createPhanthyWorkChannel(transport) {
                 ok: true,
                 success: true,
                 alreadyClaimed: true,
+                alreadyCompleted: true,
+                data: { skipped: true, reason: String(result.daily?.status || 'ineligible') },
                 message: `PhanthyWork 每日签到状态: ${result.daily?.status || '暂不满足条件'}${remainTxt}`,
                 quotaUpdate: q,
                 ...credPatch,
                 raw: { summary: result.summary },
             };
+        },
+
+        async previewActivities(account) {
+            try {
+                const { result } = await runWithAccountRefresh(account, async ({ doReq, creds: cur, identity, accessToken, baseUrl }) => {
+                    const sumRes = await fetchPhanthyActivitySummary(doReq, { accessToken, identity, baseUrl });
+                    return { summary: sumRes.summary || {}, creds: cur };
+                });
+                const summary = result.summary || {};
+                const daily = summary.daily || {};
+                const ob = summary.onboarding || null;
+                const out = {};
+                if (daily.status === 'granted_today') {
+                    const streak = Number(daily.streak_day ?? 0);
+                    out.daily_checkin = {
+                        activityId: 'daily_checkin',
+                        status: 'completed',
+                        label: `今日已签${streak > 0 ? ` · 连签${streak}天` : ''}`,
+                        detail: '今日 +300 积分已到账',
+                        checkedAt: Date.now(),
+                    };
+                } else if (summary.feature_flags?.daily_enabled !== false && daily.status === 'eligible_today') {
+                    out.daily_checkin = {
+                        activityId: 'daily_checkin',
+                        status: 'claimable',
+                        label: '今日可签 (+300 积分)',
+                        detail: '桌面会话就绪，可立即领取今日 +300 积分（30 天有效）',
+                        rewardHint: '+300 积分',
+                        checkedAt: Date.now(),
+                    };
+                } else {
+                    out.daily_checkin = {
+                        activityId: 'daily_checkin',
+                        status: 'ineligible',
+                        label: String(daily.status || '暂不满足'),
+                        detail: `上游每日签到状态：${daily.status || '未开放'}`,
+                        checkedAt: Date.now(),
+                    };
+                }
+                if (ob) {
+                    const done = Number(ob.completed_count ?? 0);
+                    const total = Number(ob.total_count ?? 0);
+                    const allDone = total > 0 && done >= total;
+                    out.onboarding_tasks = allDone
+                        ? {
+                            activityId: 'onboarding_tasks',
+                            status: 'completed',
+                            label: `已全领 (${done}/${total})`,
+                            detail: `累计已获 ${ob.earned_points ?? 0}/${ob.max_points ?? 0} 积分`,
+                            checkedAt: Date.now(),
+                        }
+                        : {
+                            activityId: 'onboarding_tasks',
+                            status: 'claimable',
+                            label: `待完成 (${done}/${total})`,
+                            detail: `已获 ${ob.earned_points ?? 0}/${ob.max_points ?? 0} 积分，可点击巡检/结算`,
+                            checkedAt: Date.now(),
+                        };
+                }
+                return out;
+            } catch (err) {
+                return {
+                    daily_checkin: {
+                        activityId: 'daily_checkin',
+                        status: 'error',
+                        label: err?.httpStatus === 401 || err?.httpStatus === 403 ? '凭证已失效' : '探测异常',
+                        detail: err?.message || String(err),
+                        checkedAt: Date.now(),
+                    },
+                };
+            }
         },
     };
 

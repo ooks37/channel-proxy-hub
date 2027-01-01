@@ -331,6 +331,44 @@ export function createModelScopeChannel(transport, region) {
                 }
                 return null;
             };
+            const fetchMagicubesTransactions = async () => {
+                try {
+                    const tRes = await transport.requestJson(account, {
+                        method: 'GET',
+                        url: `${site.webOrigin}/openapi/v1/magicubes/transactions?page_number=1&page_size=10`,
+                        headers: cookieHeaders,
+                        timeoutMs: 15_000,
+                    });
+                    if (tRes.status >= 200 && tRes.status < 300 && !isModelScopeEnvelopeFailed(tRes.data)) {
+                        const rows = tRes.data?.data?.records ?? tRes.data?.Data?.records ?? [];
+                        return Array.isArray(rows) ? rows : [];
+                    }
+                }
+                catch {
+                    // best effort
+                }
+                return [];
+            };
+            const summarizeTodayMagicubes = (records) => {
+                const bjToday = new Date(Date.now() + 8 * 3600_000).toISOString().slice(0, 10);
+                let todayEarned = 0;
+                let todayExpired = 0;
+                let dailyActiveDone = false;
+                for (const rec of records || []) {
+                    const dt = String(rec?.gmt_created || '').slice(0, 10);
+                    if (dt !== bjToday) continue;
+                    const amt = Number(rec?.total_amount ?? rec?.amount ?? 0) || 0;
+                    if (rec?.type === 'EARN' && amt > 0) {
+                        todayEarned += amt;
+                        if (rec?.rule_key === 'daily_active' || rec?.category_key === 'daily') {
+                            dailyActiveDone = true;
+                        }
+                    } else if (rec?.type === 'EXPIRE' && amt > 0) {
+                        todayExpired += amt;
+                    }
+                }
+                return { bjToday, todayEarned, todayExpired, dailyActiveDone };
+            };
             if (activityId === 'checkin' || activityId === 'probe_balance') {
                 const storedAuthType = String(account.credentials?.authType || '').trim();
                 const doReq = (req) => transport.requestJson(account, req);
@@ -399,7 +437,11 @@ export function createModelScopeChannel(transport, region) {
                     return { success: false, message: `请求失败 (HTTP ${res.status})` };
                 }
                 const { havanaId, displayName } = extractModelScopeIdentity(res.data);
-                const bal = await fetchMagicubesBalance();
+                const [bal, txRecords] = await Promise.all([
+                    fetchMagicubesBalance(),
+                    activityId === 'checkin' ? fetchMagicubesTransactions() : Promise.resolve([]),
+                ]);
+                const txSum = activityId === 'checkin' ? summarizeTodayMagicubes(txRecords) : null;
                 let rateLimit = null;
                 if (activityId === 'probe_balance') {
                     try {
@@ -418,12 +460,20 @@ export function createModelScopeChannel(transport, region) {
                     }
                 }
                 const remainNum = bal ? bal.available : null;
+                const earnHint = txSum && txSum.todayEarned > 0 ? `，今日入账 +${txSum.todayEarned} 魔粒` : '';
+                const expHint = txSum && txSum.todayExpired > 0 ? `（今日到期回收 -${txSum.todayExpired}）` : '';
                 return {
                     success: true,
                     message: activityId === 'checkin'
-                        ? `${site.name}日活签到已触发${displayName ? ` (${displayName})` : ''}${remainNum !== null ? `，当前魔粒 ${remainNum}` : ''}`
+                        ? `${site.name}日活签到已触发${displayName ? ` (${displayName})` : ''}${earnHint}${remainNum !== null ? `，当前魔粒 ${remainNum}` : ''}${expHint}`
                         : `令牌有效${displayName ? ` (${displayName})` : ''}${remainNum !== null ? `，魔粒余额 ${remainNum}` : ''}`,
-                    rewardSummary: remainNum !== null ? `${remainNum} 魔粒` : activityId === 'checkin' ? '签到已触发' : '探活通过',
+                    rewardSummary: activityId === 'checkin' && txSum?.todayEarned > 0
+                        ? `+${txSum.todayEarned} 魔粒`
+                        : remainNum !== null
+                            ? `${remainNum} 魔粒`
+                            : activityId === 'checkin'
+                                ? '签到已触发'
+                                : '探活通过',
                     quotaUpdate: remainNum !== null
                         ? { remain: remainNum, remainKnown: true, remainCredits: remainNum, updatedAt: Date.now() }
                         : undefined,
@@ -432,11 +482,95 @@ export function createModelScopeChannel(transport, region) {
                         name: displayName,
                         availableBalance: remainNum,
                         frozenAmount: bal?.frozen ?? 0,
+                        ...(txSum ? { todayEarned: txSum.todayEarned, todayExpired: txSum.todayExpired, dailyActiveDone: txSum.dailyActiveDone } : {}),
                         rateLimit,
                     },
                 };
             }
             return { success: false, message: `${site.name}不支持动作: ${activityId}` };
+        },
+        async previewActivities(account) {
+            const token = String(account.credentials.accessToken || account.credentials.apiKey || '').trim();
+            if (!token) return {};
+            if (String(account.credentials?.authType || '').trim() === 'api-token') {
+                return {
+                    checkin: {
+                        activityId: 'checkin',
+                        status: 'ineligible',
+                        label: 'API 令牌跳过',
+                        detail: '当前为 SDK 推理令牌而非网页 m_session_id，不参与网页魔粒签到',
+                        checkedAt: Date.now(),
+                    },
+                };
+            }
+            const cookieHeaders = {
+                Accept: 'application/json, text/plain, */*',
+                'Accept-Language': region === 'intl' ? 'en-US,en;q=0.9' : 'zh-CN,zh;q=0.9,en;q=0.8',
+                'User-Agent': getModelScopeWebUa(),
+                Cookie: `m_session_id=${token}`,
+                Origin: site.webOrigin,
+                Referer: `${site.webOrigin}/`,
+            };
+            try {
+                const tRes = await transport.requestJson(account, {
+                    method: 'GET',
+                    url: `${site.webOrigin}/openapi/v1/magicubes/transactions?page_number=1&page_size=10`,
+                    headers: cookieHeaders,
+                    timeoutMs: 12_000,
+                });
+                if (tRes.status < 200 || tRes.status >= 300 || isModelScopeEnvelopeFailed(tRes.data)) {
+                    return {
+                        checkin: {
+                            activityId: 'checkin',
+                            status: 'error',
+                            label: tRes.status === 401 || tRes.status === 403 ? '凭证已失效' : `探测失败(${tRes.status})`,
+                            detail: String(tRes.data?.Message || tRes.data?.message || `HTTP ${tRes.status}`),
+                            checkedAt: Date.now(),
+                        },
+                    };
+                }
+                const records = Array.isArray(tRes.data?.data?.records ?? tRes.data?.Data?.records)
+                    ? (tRes.data?.data?.records ?? tRes.data?.Data?.records)
+                    : [];
+                const bjToday = new Date(Date.now() + 8 * 3600_000).toISOString().slice(0, 10);
+                let todayEarned = 0;
+                let dailyDone = false;
+                for (const rec of records) {
+                    if (String(rec?.gmt_created || '').slice(0, 10) !== bjToday) continue;
+                    const amt = Number(rec?.total_amount ?? rec?.amount ?? 0) || 0;
+                    if (rec?.type === 'EARN' && amt > 0) {
+                        todayEarned += amt;
+                        if (rec?.rule_key === 'daily_active' || rec?.category_key === 'daily') dailyDone = true;
+                    }
+                }
+                return {
+                    checkin: dailyDone
+                        ? {
+                            activityId: 'checkin',
+                            status: 'completed',
+                            label: `今日已领 +${todayEarned} 魔粒`,
+                            detail: `魔粒流水已确认今日 daily_active 入账 +${todayEarned}`,
+                            checkedAt: Date.now(),
+                        }
+                        : {
+                            activityId: 'checkin',
+                            status: 'claimable',
+                            label: '今日可触发日活签到',
+                            detail: '魔粒流水中暂未见今日 daily_active 入账，点击签到即可领取',
+                            checkedAt: Date.now(),
+                        },
+                };
+            } catch (err) {
+                return {
+                    checkin: {
+                        activityId: 'checkin',
+                        status: 'error',
+                        label: '探测异常',
+                        detail: err?.message || String(err),
+                        checkedAt: Date.now(),
+                    },
+                };
+            }
         },
         /** Exact 1:1 GET {inferenceBase}/models with Bearer ms-token + image model decoration */
         async syncModels(account) {

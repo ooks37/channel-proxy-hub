@@ -211,7 +211,13 @@ export function quotaUpdateFromUsage(data) {
         const mins = Number.isFinite(rawMins) && rawMins > 0
             ? Math.round(rawMins)
             : (Number.isFinite(secs) && secs > 0 ? Math.max(1, Math.round(secs / 60)) : NaN);
-        const label = Number.isFinite(mins) ? `${mins} 分钟窗口` : '窗口';
+        const label = Number.isFinite(mins)
+            ? (mins >= 1440 && mins % 1440 === 0
+                ? `${mins / 1440} 天窗口`
+                : mins >= 60 && mins % 60 === 0
+                    ? `${mins / 60} 小时窗口`
+                    : `${mins} 分钟窗口`)
+            : '窗口';
         const delay = Number(w.reset_after_seconds ?? w.resetAfterSeconds);
         const rawReset = w.reset_at ?? w.resetAt;
         const resetAt = epochMs(rawReset) || (typeof rawReset === 'string' && rawReset.includes('T') && Date.parse(rawReset))
@@ -359,6 +365,7 @@ export function createCodexChannel(transport) {
                     name: '额度查询',
                     description: '查询 ChatGPT 订阅的 Codex 使用窗口与 credits 余额',
                     category: 'quota',
+                    supportsBatch: true,
                 },
             ],
         },

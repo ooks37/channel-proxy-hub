@@ -249,6 +249,7 @@ export function createAwsQuickChannel(transport) {
                     name: '探活与额度查询',
                     description: '查询 Amazon Quick 月度/会话/超额额度与账户可用模型档位（含 Advanced 检测）',
                     category: 'quota',
+                    supportsBatch: true,
                 },
             ],
         },
