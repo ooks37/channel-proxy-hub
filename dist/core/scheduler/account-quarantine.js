@@ -125,6 +125,7 @@ export function normalizeQuarantineConfig(raw) {
     const gapRaw = Number(src.minStrikeGapMs);
     return {
         enabled: src.enabled !== false,
+        auth401Enabled: src.auth401Enabled !== false,
         probeIntervalDays: Number.isFinite(daysRaw) && daysRaw >= 1 && daysRaw <= 30 ? Math.round(daysRaw) : DEFAULT_PROBE_INTERVAL_DAYS,
         authFailureThreshold: Number.isFinite(authThRaw) && authThRaw >= 1 && authThRaw <= 10 ? Math.round(authThRaw) : DEFAULT_AUTH_FAILURE_THRESHOLD,
         riskFailureThreshold: Number.isFinite(riskThRaw) && riskThRaw >= 1 && riskThRaw <= 5 ? Math.round(riskThRaw) : DEFAULT_RISK_FAILURE_THRESHOLD,
@@ -276,18 +277,30 @@ export class AccountQuarantineManager {
         } else {
             this.db.prepare('INSERT OR REPLACE INTO app_meta (key, value) VALUES (?, ?)').run(QUARANTINE_CONFIG_META_KEY, JSON.stringify(next));
         }
+        const state = this._readState();
+        let dirty = false;
         // If probeIntervalDays changed, recalculate nextProbeAt for pending entries relative to lastProbedAt || quarantinedAt
         if (next.probeIntervalDays !== prev.probeIntervalDays) {
-            const state = this._readState();
             const intervalMs = next.probeIntervalDays * 86400_000;
-            let dirty = false;
             for (const entry of Object.values(state.entries)) {
                 const anchor = Number(entry.lastProbedAt || entry.quarantinedAt || Date.now());
                 entry.nextProbeAt = anchor + intervalMs;
                 dirty = true;
             }
-            if (dirty) this._writeState(state);
         }
+        // Clear pending strikes when manually turned off so stale counts never fire upon re-enable
+        if (!next.enabled && Object.keys(state.liveStrikes).length > 0) {
+            state.liveStrikes = {};
+            dirty = true;
+        } else if (!next.auth401Enabled) {
+            for (const [id, st] of Object.entries(state.liveStrikes)) {
+                if (!st || st.category === 'auth_401') {
+                    delete state.liveStrikes[id];
+                    dirty = true;
+                }
+            }
+        }
+        if (dirty) this._writeState(state);
         return next;
     }
 
@@ -474,6 +487,10 @@ export class AccountQuarantineManager {
         if (!channelId || !accountId || !this.accountRepo) {
             return { confirmed: false, quarantined: false, outcome: 'invalid_args', message: '缺少渠道或账号 ID' };
         }
+        const cfg = this.getConfig();
+        if (!cfg.enabled || (category === 'auth_401' && !cfg.auth401Enabled)) {
+            return { confirmed: false, quarantined: false, outcome: 'disabled', message: '401 自动隔断已手动关闭' };
+        }
         if (this._confirmingAccountIds.has(accountId) || this._probingAccountIds.has(accountId)) {
             return { confirmed: false, quarantined: false, outcome: 'already_confirming', message: '正在确认该账号状态' };
         }
@@ -656,7 +673,11 @@ export class AccountQuarantineManager {
                 };
             }
 
-            // Re-read once more right before disabling to prevent racing with a user re-login / disable
+            // Re-read config & account once more right before disabling to prevent racing with manual disable toggle / re-login
+            const liveCfg = this.getConfig();
+            if (!liveCfg.enabled || (category === 'auth_401' && !liveCfg.auth401Enabled)) {
+                return { confirmed: false, quarantined: false, outcome: 'disabled', message: '401 自动隔断已在确认期间关闭，跳过隔断' };
+            }
             const finalAcc = this.accountRepo.getById(channelId, accountId);
             if (!finalAcc || !finalAcc.enabled || this._hasMissingBoundProxy(finalAcc)) {
                 return { confirmed: false, quarantined: false, outcome: 'state_changed', message: '账号状态已变化，跳过隔断' };
@@ -715,6 +736,9 @@ export class AccountQuarantineManager {
         if (!cfg.enabled) return { quarantined: false, category: null, count: 0, threshold: 0, entry: null };
         const category = classifyQuarantineReason({ statusCode, errKind, message, isProxyErr, source: 'gateway' });
         if (!category) return { quarantined: false, category: null, count: 0, threshold: 0, entry: null };
+        if (category === 'auth_401' && !cfg.auth401Enabled) {
+            return { quarantined: false, disabledByConfig: true, category, count: 0, threshold: 0, entry: null };
+        }
 
         // Re-read fresh account state so stale in-flight lease snapshots never poison refreshed tokens
         const repoAcc = this.accountRepo?.getById ? this.accountRepo.getById(channelId, acc.id) : null;
@@ -865,6 +889,9 @@ export class AccountQuarantineManager {
             source: 'activity_failure',
         });
         if (!category) return { quarantined: false, category: null, count: 0, threshold: 0, entry: null };
+        if (category === 'auth_401' && !cfg.auth401Enabled) {
+            return { quarantined: false, disabledByConfig: true, category, count: 0, threshold: 0, entry: null };
+        }
         const repoAcc = this.accountRepo?.getById ? this.accountRepo.getById(channelId, acc.id) : null;
         if (this.accountRepo?.getById && !repoAcc) {
             return { quarantined: false, category, count: 0, threshold: 0, entry: null };
@@ -1004,6 +1031,7 @@ export class AccountQuarantineManager {
                     }
                     continue;
                 }
+                if (!cfg.enabled) continue;
                 const ev = extractAccountFailureEvidence(acc, { journalEntries, now });
                 const rawErrText = String(ev?.rawMessage || '').trim();
                 if (!rawErrText || NON_QUARANTINE_DISABLED_RE.test(rawErrText)) continue;
@@ -1011,6 +1039,7 @@ export class AccountQuarantineManager {
                     ? 'risk_blocked'
                     : (ev?.category === 'auth_401' || AUTH_401_RE.test(rawErrText) ? 'auth_401' : null);
                 if (!cat) continue;
+                if (cat === 'auth_401' && !cfg.auth401Enabled) continue;
                 const cleanReason = sanitizeDiagnosticMessage(rawErrText, 180);
                 const quarantinedAt = Number(ev?.detectedAt || acc.updatedAt || now);
                 // If already disabled > intervalMs ago, schedule shortly after boot instead of waiting another full week

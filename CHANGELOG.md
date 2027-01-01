@@ -7,6 +7,19 @@ All notable releases of **Channel Proxy Hub** follow [Semantic Versioning](https
 
 ---
 
+## [v1.39.5] — 2027-01-01
+
+### 401 自动隔断手动开关（全局监控栏 + 系统设置）
+
+- **新增独立 `auth401Enabled` 配置项 (`account-quarantine.js`, `channel-scheduler.js`, `admin-global-resources.js`)**：
+  - `normalizeQuarantineConfig` 新增 `auth401Enabled`（默认 `true`，与总开关 `enabled` 联动生效），并在 `recordLiveGatewayFailure`、`recordActivityFailure`、`confirmAndQuarantine`（开始与落库前双校验）、`adoptExistingDisabledAccounts` 与 `_recordPermanentRefreshStrike` 全链路严格遵循。
+  - 手动关闭 `auth401Enabled` 或 `enabled` 时立即清空对应待计数 `liveStrikes`，避免重开时触发陈旧计数。
+- **双入口前端手动开关 (`cph-pro-views.js`)**：
+  - `#credits/quota` 的「风控 / 401 隔断池与异常账号监控」条改为常驻展示（即使隔断池与异常数为 0 仍可直接操作），新增「401 自动隔断」「自动隔断」复选框与关闭状态徽标，切换配置时保留已有 `issueSummary` 与 `allFlaggedAccounts`。
+  - `#settings` 的「全局重试策略、超时阈值与冷却容灾中心」新增「启用 401 自动隔断」「启用风控/封禁自动隔断与到期自动试探」与「自动试探周期」即时保存控件。
+
+---
+
 ## [v1.39.4] — 2027-01-01
 
 ### 401 隔断二次确认门禁与防无差别隔离修复

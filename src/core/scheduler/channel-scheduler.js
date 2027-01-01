@@ -779,6 +779,14 @@ export class ChannelScheduler {
             this._writeRevocationStrikes(map);
             this.proactiveRefreshBackoffUntil.delete(acc.id);
             if (this.quarantineManager) {
+                const qCfg = typeof this.quarantineManager.getConfig === 'function' ? this.quarantineManager.getConfig() : null;
+                if (qCfg && (!qCfg.enabled || qCfg.auth401Enabled === false)) {
+                    const reasonSuffix = errMsg ? `（${String(errMsg).slice(0, 120)}）` : '';
+                    this.accountRepo.update(channelId, acc.id, {
+                        lastError: `刷新令牌可能已失效（401 自动隔断已关闭，保留启用）${reasonSuffix}`,
+                    });
+                    return { quarantined: false, disabledByConfig: true, count, threshold };
+                }
                 const reason = errMsg || (kind === 'revoked' ? '刷新令牌已吊销/失效' : '自动续期返回空令牌');
                 if (typeof this.quarantineManager.confirmAndQuarantine === 'function') {
                     // Mandatory confirmation: verify access token / inference is actually dead before disabling!

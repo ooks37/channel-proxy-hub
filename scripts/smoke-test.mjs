@@ -12048,7 +12048,18 @@ test("124. Mandatory 401 Quarantine Confirmation Gate & Strict Eligibility (v1.3
         assert.equal(conf.quarantined, true);
         assert.equal(accountRepo.getById("workbuddy-intl", acc.id).enabled, false);
         assert.equal(qm.getEntry(acc.id).confirmed, true);
+
+        // Manual toggle off disables 401 quarantine & clears pending strikes
+        const acc2 = accountRepo.create("workbuddy-intl", { name: "Smoke-Manual-Off", credentials: { accessToken: "t2", refreshToken: "r2" } });
+        qm.updateConfig({ auth401Enabled: false });
+        assert.equal(qm.recordLiveGatewayFailure("workbuddy-intl", acc2, { statusCode: 401, errKind: "token_expired", message: "401", now: t0 + 120_000 }).disabledByConfig, true);
+        assert.equal((await qm.confirmAndQuarantine("workbuddy-intl", acc2.id, { source: "live_gateway", now: t0 + 140_000 })).outcome, "disabled");
+        assert.equal(accountRepo.getById("workbuddy-intl", acc2.id).enabled, true);
     } finally {
         db.close();
     }
+
+    const fsMod = await import("node:fs");
+    const proViews = fsMod.readFileSync(new URL("../dist/web/assets/cph-pro-views.js", import.meta.url), "utf8");
+    assert.ok(proViews.includes("401 自动隔断") && proViews.includes("auth401Enabled"), "cph-pro-views.js missing manual 401 quarantine toggle");
 });

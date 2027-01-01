@@ -236,4 +236,84 @@ describe('Mandatory 401 Quarantine Confirmation Gate & Anti-Indiscriminate Isola
       await app.close();
     }
   });
+
+  it('allows manually toggling auth401Enabled and global enabled on/off via config API and honors them across all paths', async () => {
+    const db = createDatabase(':memory:');
+    const accountRepo = new AccountRepo(db);
+    const proxyRepo = new ProxyRepo(db);
+    const modelRepo = new ModelRepo(db);
+    const cooldownRepo = new CooldownRepo(db);
+    const registry: any = {
+      'workbuddy-intl': {
+        meta: { id: 'workbuddy-intl', activities: [{ id: 'get_quota', category: 'quota' }] },
+        refreshCredentials: vi.fn(async () => { throw new Error('STS5.1806 invalid_grant'); }),
+        executeActivity: vi.fn(async () => ({ success: false, message: 'HTTP 401 Unauthorized', raw: { statusCode: 401 } })),
+      },
+    };
+    const probeInferenceFn = vi.fn(async () => ({
+      supported: true, ok: false, status: 401, errKind: 'token_expired', message: 'HTTP 401 Unauthorized',
+    }));
+    const qm = new AccountQuarantineManager({
+      db, registry, accountRepo, proxyRepo, modelRepo, cooldownRepo, probeInferenceFn,
+    });
+
+    const acc = accountRepo.create('workbuddy-intl', { name: 'Manual-Toggle-Acc', credentials: { accessToken: 't1', refreshToken: 'r1' } });
+    // Accumulate 1 strike, then manually disable 401 quarantine -> clears strike and skips all 401 quarantine paths
+    qm.recordLiveGatewayFailure('workbuddy-intl', acc, { statusCode: 401, errKind: 'token_expired', message: '401', now: 1_700_000_000_000 });
+    expect(qm.getLiveStrike(acc.id)?.count).toBe(1);
+    const cfgOff = qm.updateConfig({ auth401Enabled: false });
+    expect(cfgOff.enabled).toBe(true);
+    expect(cfgOff.auth401Enabled).toBe(false);
+    expect(qm.getLiveStrike(acc.id)).toBeNull();
+
+    expect(qm.recordLiveGatewayFailure('workbuddy-intl', acc, { statusCode: 401, errKind: 'token_expired', message: '401', now: 1_700_000_020_000 }).disabledByConfig).toBe(true);
+    expect(qm.recordActivityFailure('workbuddy-intl', acc, { statusCode: 401, message: 'HTTP 401 Unauthorized', activityId: 'checkin', now: 1_700_000_040_000 }).disabledByConfig).toBe(true);
+    const confOff = await qm.confirmAndQuarantine('workbuddy-intl', acc.id, { source: 'proactive_refresh', skipRefresh: true, now: 1_700_000_060_000 });
+    expect(confOff.quarantined).toBe(false);
+    expect(confOff.outcome).toBe('disabled');
+    expect(accountRepo.getById('workbuddy-intl', acc.id)?.enabled).toBe(true);
+
+    // Risk-blocked remains active when only auth401Enabled is turned off
+    const rAcc = accountRepo.create('doubao', { name: 'Risk-Still-On', credentials: { cookieHeader: 's=1' } });
+    expect(qm.recordLiveGatewayFailure('doubao', rAcc, { statusCode: 200, errKind: 'quota_limited', message: '710022004 verify_decision', now: 1_700_000_080_000 }).quarantined).toBe(true);
+
+    // Disabled 401 account is NOT adopted while auth401Enabled is false
+    const dis401 = accountRepo.create('workbuddy-cn', { name: 'Dis-401', credentials: { accessToken: 'dead' } });
+    accountRepo.update('workbuddy-cn', dis401.id, { enabled: false, lastError: 'HTTP 401 Unauthorized' });
+    expect(qm.adoptExistingDisabledAccounts(1_700_000_090_000).adopted).toBe(0);
+    expect(qm.getEntry(dis401.id)).toBeNull();
+
+    // Master switch off disables even risk-blocked quarantine
+    qm.updateConfig({ enabled: false });
+    const rAcc2 = accountRepo.create('doubao', { name: 'Risk-Master-Off', credentials: { cookieHeader: 's=2' } });
+    expect(qm.recordLiveGatewayFailure('doubao', rAcc2, { statusCode: 200, errKind: 'quota_limited', message: '710022004 verify_decision', now: 1_700_000_100_000 }).quarantined).toBe(false);
+
+    // Re-enabling restores mandatory confirmed 401 quarantine
+    qm.updateConfig({ enabled: true, auth401Enabled: true });
+    const confOn = await qm.confirmAndQuarantine('workbuddy-intl', acc.id, { source: 'live_gateway', now: 1_700_000_120_000 });
+    expect(confOn.confirmed).toBe(true);
+    expect(confOn.quarantined).toBe(true);
+    expect(accountRepo.getById('workbuddy-intl', acc.id)?.enabled).toBe(false);
+
+    db.close();
+
+    // Verify HTTP API persistence of auth401Enabled
+    const app = await buildApp({ dbPath: ':memory:', disableScheduler: true });
+    try {
+      const def = (await app.inject({ method: 'GET', url: '/api/global/quarantine' })).json();
+      expect(def.config.enabled).toBe(true);
+      expect(def.config.auth401Enabled).toBe(true);
+      const putRes = (await app.inject({
+        method: 'PUT',
+        url: '/api/global/quarantine/config',
+        payload: { auth401Enabled: false },
+      })).json();
+      expect(putRes.ok).toBe(true);
+      expect(putRes.config.auth401Enabled).toBe(false);
+      const after = (await app.inject({ method: 'GET', url: '/api/global/quarantine' })).json();
+      expect(after.config.auth401Enabled).toBe(false);
+    } finally {
+      await app.close();
+    }
+  });
 });

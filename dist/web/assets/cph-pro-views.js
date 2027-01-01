@@ -1,10 +1,10 @@
-import { quotaLines, quotaWindow } from './cph-quota-windows.js?v=1.39.4';
-import { AddRoute } from './cph-add-route.js?v=1.39.4';
-import { healthPanel } from './cph-update-health.js?v=1.39.4';
-import { createVisibility } from './cph-visibility.js?v=1.39.4';
+import { quotaLines, quotaWindow } from './cph-quota-windows.js?v=1.39.5';
+import { AddRoute } from './cph-add-route.js?v=1.39.5';
+import { healthPanel } from './cph-update-health.js?v=1.39.5';
+import { createVisibility } from './cph-visibility.js?v=1.39.5';
 /* Auto-compiled via @vue/compiler-sfc 3.5.46 */
-import { create_CreditTokenRatioTab } from './cph-ratio-calc.js?v=1.39.4';
-export { create_GlobalRouterView } from './cph-router-pro.js?v=1.39.4';
+import { create_CreditTokenRatioTab } from './cph-ratio-calc.js?v=1.39.5';
+export { create_GlobalRouterView } from './cph-router-pro.js?v=1.39.5';
 // ── Shared UX helpers (single source for version / units / danger confirms / skeleton / pager) ──
 function checkinOutcome(res) {
   return `本次成功 ${res.totalSucceeded || 0} · 今日已完成 ${res.skippedAlreadyDone || 0} · 无活动或不适用 ${res.totalSkipped || 0} · 暂缓 ${res.totalDeferred || 0} · 失败 ${res.totalFailed || 0}`;
@@ -7432,6 +7432,8 @@ export function create_SettingsRetryPanel() {
       const cooldowns = ref([]);
       const failover = ref({ totalFailovers: 0, recoveredFailovers: 0, failedRequests: 0, topErrors: [] });
       const channels = ref([]);
+      const quarantineCfg = ref({ enabled: true, auth401Enabled: true, probeIntervalDays: 7 });
+      const savingQuarantine = ref(false);
       const form = ref({
         maxRetries: 3,
         retryDelayMs: 0,
@@ -7457,7 +7459,17 @@ export function create_SettingsRetryPanel() {
       async function loadData(silent = false) {
         if (!silent) loading.value = true;
         try {
-          const res = await rt().apiFetch('/api/global/reliability');
+          const [res, qRes] = await Promise.all([
+            rt().apiFetch('/api/global/reliability'),
+            rt().apiFetch('/api/global/quarantine').catch(() => null),
+          ]);
+          if (qRes?.config) {
+            quarantineCfg.value = {
+              enabled: qRes.config.enabled !== false,
+              auth401Enabled: qRes.config.auth401Enabled !== false,
+              probeIntervalDays: qRes.config.probeIntervalDays ?? 7,
+            };
+          }
           if (res?.globalSettings) {
             const gs = res.globalSettings;
             form.value = {
@@ -7514,6 +7526,29 @@ export function create_SettingsRetryPanel() {
           emit('notify', err?.message || '保存重试配置失败', 'error');
         } finally {
           saving.value = false;
+        }
+      }
+
+      async function updateQuarantineSetting(patch, okMsg) {
+        if (savingQuarantine.value) return;
+        savingQuarantine.value = true;
+        try {
+          const res = await rt().apiFetch('/api/global/quarantine/config', {
+            method: 'PUT',
+            body: JSON.stringify(patch),
+          });
+          if (res?.config) {
+            quarantineCfg.value = {
+              enabled: res.config.enabled !== false,
+              auth401Enabled: res.config.auth401Enabled !== false,
+              probeIntervalDays: res.config.probeIntervalDays ?? 7,
+            };
+          }
+          emit('notify', okMsg || '隔断策略已更新并即时生效');
+        } catch (err) {
+          emit('notify', err?.message || '更新隔断策略失败', 'error');
+        } finally {
+          savingQuarantine.value = false;
         }
       }
 
@@ -7641,6 +7676,47 @@ export function create_SettingsRetryPanel() {
                   numField('429 冷却基数 (秒)', 'rateLimitCooldownSec', 1, 3600),
                   numField('401/403 鉴权冷却 (秒)', 'authErrorCooldownSec', 5, 86400),
                   numField('通用异常冷却 (秒)', 'errorCooldownSec', 1, 3600),
+                ]),
+                h('div', { style: { display: 'flex', 'flex-direction': 'column', gap: '8px', 'margin-top': '10px', 'padding-top': '10px', 'border-top': '1px dashed var(--border)' } }, [
+                  h('label', { class: 'row', style: { cursor: 'pointer', gap: '7px', 'font-size': '12.5px' } }, [
+                    h('input', {
+                      type: 'checkbox',
+                      disabled: savingQuarantine.value || !quarantineCfg.value.enabled,
+                      checked: quarantineCfg.value.enabled && quarantineCfg.value.auth401Enabled !== false,
+                      onChange: (ev) => updateQuarantineSetting(
+                        { auth401Enabled: ev.target.checked },
+                        ev.target.checked ? '已开启 401 自动隔断（需实测二次确认才停用）' : '已关闭 401 自动隔断',
+                      ),
+                    }),
+                    h('span', null, '启用 401 自动隔断（开启后必须经续期与实时探活二次确认才停用）'),
+                  ]),
+                  h('div', { class: 'row', style: { gap: '14px', 'flex-wrap': 'wrap', 'align-items': 'center', 'justify-content': 'space-between' } }, [
+                    h('label', { class: 'row', style: { cursor: 'pointer', gap: '7px', 'font-size': '12px', color: 'var(--muted)' } }, [
+                      h('input', {
+                        type: 'checkbox',
+                        disabled: savingQuarantine.value,
+                        checked: quarantineCfg.value.enabled !== false,
+                        onChange: (ev) => updateQuarantineSetting(
+                          { enabled: ev.target.checked },
+                          ev.target.checked ? '已开启风控/401 自动隔断与周期试探' : '已关闭全部自动隔断与周期试探',
+                        ),
+                      }),
+                      h('span', null, '启用风控/封禁自动隔断与到期自动试探（总开关）'),
+                    ]),
+                    h('div', { class: 'row', style: { gap: '6px', 'align-items': 'center', 'font-size': '12px' } }, [
+                      h('span', { class: 'text-muted' }, '自动试探周期'),
+                      h('select', {
+                        class: 'select cph-select-inline',
+                        style: { height: '26px', padding: '0 8px', 'font-size': '12px' },
+                        disabled: savingQuarantine.value,
+                        value: String(quarantineCfg.value.probeIntervalDays ?? 7),
+                        onChange: (ev) => updateQuarantineSetting(
+                          { probeIntervalDays: Number(ev.target.value) },
+                          `隔断自动试探周期已更新为每 ${ev.target.value} 天`,
+                        ),
+                      }, [1, 3, 7, 14, 30].map((d) => h('option', { key: d, value: String(d) }, `每 ${d} 天`))),
+                    ]),
+                  ]),
                 ]),
               ]),
             ]),
@@ -8328,21 +8404,33 @@ export function create_CreditsHubView() {
         }
       }
 
-      async function updateQuarantineInterval(days) {
+      async function updateQuarantineConfig(patch, okMsg) {
         if (savingQuarantineCfg.value) return;
         savingQuarantineCfg.value = true;
         try {
           const res = await R.apiFetch('/api/global/quarantine/config', {
             method: 'PUT',
-            body: JSON.stringify({ probeIntervalDays: Number(days) }),
+            body: JSON.stringify(patch),
           });
-          if (res?.status) quarantineData.value = res.status;
-          emit('notify', `风控/401 隔断试探周期已更新为每 ${res?.config?.probeIntervalDays ?? days} 天`);
+          if (res?.status) {
+            quarantineData.value = {
+              ...(quarantineData.value || {}),
+              ...res.status,
+            };
+          }
+          emit('notify', okMsg || `风控/401 隔断试探周期已更新为每 ${res?.config?.probeIntervalDays ?? 7} 天`);
         } catch (err) {
-          emit('notify', err?.message || '更新隔断周期失败', 'error');
+          emit('notify', err?.message || '更新隔断配置失败', 'error');
         } finally {
           savingQuarantineCfg.value = false;
         }
+      }
+
+      async function updateQuarantineInterval(days) {
+        return updateQuarantineConfig(
+          { probeIntervalDays: Number(days) },
+          `风控/401 隔断试探周期已更新为每 ${days} 天`,
+        );
       }
 
       async function probeQuarantineBatch(forceAll = false) {
@@ -8354,7 +8442,12 @@ export function create_CreditsHubView() {
             body: JSON.stringify(forceAll ? { forceAll: true } : { dueOnly: true }),
             timeoutMs: 120000,
           });
-          if (res?.status) quarantineData.value = res.status;
+          if (res?.status) {
+            quarantineData.value = {
+              ...(quarantineData.value || {}),
+              ...res.status,
+            };
+          }
           emit('notify', `隔断池试探完成：扫描 ${res.probed ?? 0} 个 · 解封回池 ${res.recovered ?? 0} 个 · 仍隔断 ${res.stillBlocked ?? 0} 个`);
           await loadData(true);
           emit('refresh-sidebar');
@@ -8809,7 +8902,7 @@ export function create_CreditsHubView() {
                           }),
                         ]),
                       ]),
-                      quarantineData.value && ((quarantineData.value.summary?.total || 0) > 0 || (quarantineData.value.summary?.recoveredCount || 0) > 0 || (quarantineData.value.issueSummary?.totalIssues || 0) > 0)
+                      quarantineData.value
                         ? h('div', {
                             style: {
                               display: 'flex',
@@ -8827,6 +8920,9 @@ export function create_CreditsHubView() {
                           }, [
                             h('div', { class: 'row', style: { gap: '8px', 'flex-wrap': 'wrap', 'align-items': 'center' } }, [
                               h('strong', { style: { color: 'var(--ink)' } }, '风控 / 401 隔断池与异常账号监控'),
+                              (!quarantineData.value.config?.enabled || quarantineData.value.config?.auth401Enabled === false)
+                                ? h('span', { class: 'pill slate tabular' }, !quarantineData.value.config?.enabled ? '自动隔断已关闭' : '401 隔断已关闭')
+                                : null,
                               (quarantineData.value.issueSummary?.riskBlocked || quarantineData.value.summary?.riskBlocked || 0) > 0
                                 ? h('span', { class: 'pill red tabular' }, `风控封控 ${quarantineData.value.issueSummary?.riskBlocked || quarantineData.value.summary?.riskBlocked}`)
                                 : null,
@@ -8855,7 +8951,31 @@ export function create_CreditsHubView() {
                                 ? h('span', { class: 'pill green tabular' }, `已自动解封回池 ${quarantineData.value.summary.recoveredCount}`)
                                 : null,
                             ]),
-                            h('div', { class: 'row', style: { gap: '6px', 'flex-wrap': 'wrap', 'align-items': 'center' } }, [
+                            h('div', { class: 'row', style: { gap: '10px', 'flex-wrap': 'wrap', 'align-items': 'center' } }, [
+                              h('label', { class: 'row', style: { cursor: 'pointer', gap: '5px', 'font-size': '12px', color: 'var(--ink)' }, title: '关闭后不再自动隔断 401 账号；开启后也必须经续期与实时探活二次确认才停用' }, [
+                                h('input', {
+                                  type: 'checkbox',
+                                  disabled: savingQuarantineCfg.value || quarantineData.value.config?.enabled === false,
+                                  checked: quarantineData.value.config?.enabled !== false && quarantineData.value.config?.auth401Enabled !== false,
+                                  onChange: (ev) => updateQuarantineConfig(
+                                    { auth401Enabled: ev.target.checked },
+                                    ev.target.checked ? '已开启 401 自动隔断（需实测二次确认才停用）' : '已关闭 401 自动隔断',
+                                  ),
+                                }),
+                                h('span', null, '401 自动隔断'),
+                              ]),
+                              h('label', { class: 'row', style: { cursor: 'pointer', gap: '5px', 'font-size': '12px', color: 'var(--muted)' }, title: '总开关：关闭后同时暂停风控自动隔断、401 自动隔断与定时试探' }, [
+                                h('input', {
+                                  type: 'checkbox',
+                                  disabled: savingQuarantineCfg.value,
+                                  checked: quarantineData.value.config?.enabled !== false,
+                                  onChange: (ev) => updateQuarantineConfig(
+                                    { enabled: ev.target.checked },
+                                    ev.target.checked ? '已开启自动隔断总开关' : '已关闭自动隔断总开关',
+                                  ),
+                                }),
+                                h('span', null, '自动隔断'),
+                              ]),
                               h('span', { class: 'text-muted' }, '自动试探周期'),
                               h('select', {
                                 class: 'select cph-select-inline',
