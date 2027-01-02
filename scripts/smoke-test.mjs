@@ -4815,7 +4815,7 @@ test('2026-12-07m: Optional AES-256-GCM credential encryption, graceful close gu
     const html = fs.readFileSync(path.join(root, 'dist/web/index.html'), 'utf8');
     assert.ok(html.includes(APP_PKG_VERSION) && mainJs.includes('openAliyunCaptcha:nm') && mainJs.includes('SettingsSystemOpsPanel'));
     assert.ok(proJs.includes('create_SettingsSystemOpsPanel') && proJs.includes('/api/global/client-versions/refresh') && proJs.includes('/api/backup/snapshot'));
-    assert.ok(av2Js.includes('solveZCodeCaptchaAction') && av2Js.includes('pendingClaims') && av2Js.includes('autoClaim'));
+    assert.ok(av2Js.includes('resolveCheckinCaptchas') && av2Js.includes('pendingClaims') && av2Js.includes('openAliyunCaptcha'));
 
     const ciPath = path.join(root, '.github/workflows/ci.yml');
     assert.equal(fs.existsSync(ciPath), true, '.github/workflows/ci.yml must exist');
@@ -11530,7 +11530,7 @@ test("118. ZCode 4.2.4 Gift Claim Overhaul — Multi-Window Non-Lockout, sgp Tra
     const mainBundle = fsMod.readFileSync(new URL("../dist/web/assets/index-BFEKiyvp.js", import.meta.url), "utf8");
     const av2Js = fsMod.readFileSync(new URL("../dist/web/assets/cph-activities-v2.js", import.meta.url), "utf8");
     assert.ok(mainBundle.includes("startTracelessVerification") && mainBundle.includes("T006"), "index-BFEKiyvp.js missing Aliyun traceless & T006 terminal pass");
-    assert.ok(av2Js.includes("ZCode 礼包直领与验证池") && av2Js.includes("solveZCodeCaptchaLoop") && av2Js.includes("claimZCodeDirect"), "cph-activities-v2.js missing ZCode gift direct-claim panel");
+    assert.ok(av2Js.includes("resolveCheckinCaptchas") && av2Js.includes("claimZCodeDirect") && !av2Js.includes("ZCode 礼包直领与验证池"), "cph-activities-v2.js must unify ZCode gift claim & slider into check-in");
 });
 
 test("119. v1.34.0: 17-Channel Core Slim-Down, Muse/Muse.ai Usability Fixes, WorkBuddy/Raccoon Rolling Renewal & ZCode Activity Drift Guard", async () => {
@@ -12062,4 +12062,96 @@ test("124. Mandatory 401 Quarantine Confirmation Gate & Strict Eligibility (v1.3
     const fsMod = await import("node:fs");
     const proViews = fsMod.readFileSync(new URL("../dist/web/assets/cph-pro-views.js", import.meta.url), "utf8");
     assert.ok(proViews.includes("401 自动隔断") && proViews.includes("auth401Enabled"), "cph-pro-views.js missing manual 401 quarantine toggle");
+});
+
+test("125. Unified Check-in + Inline Official Slider Verification (No Split Captcha UI)", async () => {
+    const fsMod = await import("node:fs");
+    const { zcodeCaptchaPool } = await import("../dist/channels/zcode-shared/captcha-pool.js");
+
+    let rcClaimed = false;
+    const mockTransport = {
+        agentFactory: { evictAccount() {}, evictAll() {} },
+        async requestJson(_acc, opts) {
+            const u = String(opts.url || "");
+            if (u.includes("/office/v3/setting_info")) {
+                return { status: 200, data: { code: 0, data: { daily_point_claim: { enabled: true, status: rcClaimed ? "claimed" : "claimable", points: 500 } } }, rawText: "{}" };
+            }
+            if (u.includes("/points/v2/daily-claim/prepare")) {
+                return { status: 200, data: { code: 0, data: { claim_token: "smoke-ct-1", points: 500 } }, rawText: "{}" };
+            }
+            if (u.includes("/points/v2/daily-claim")) {
+                if (opts.body?.captcha_param === "smoke-rc-ok") {
+                    rcClaimed = true;
+                    return { status: 200, data: { code: 0, data: { status: "claimed", granted_points: 500, available_points: 5500 } }, rawText: "{}" };
+                }
+                return { status: 200, data: { code: 1000201, message: "captcha failed" }, rawText: "{}" };
+            }
+            if (u.includes("/points/v1/balance")) {
+                return { status: 200, data: { code: 0, data: { available_points: rcClaimed ? 5500 : 5000 } }, rawText: "{}" };
+            }
+            return { status: 200, data: { code: 0, data: {} }, rawText: "{}" };
+        },
+    };
+
+    zcodeCaptchaPool.clearPendingClaims();
+    const app = await buildApp({ dbPath: ":memory:", disableScheduler: true, transportOverride: mockTransport });
+    try {
+        const created = (await app.inject({
+            method: "POST",
+            url: "/api/channels/raccoon/accounts",
+            payload: { name: "Smoke-RC-Unified", credentials: { accessToken: "rc-smoke-tok" } },
+        })).json();
+        const accId = created.account.id;
+
+        // Global check-in surfaces captchaPending inline (and totalFailed=0)
+        const gRes = (await app.inject({
+            method: "POST",
+            url: "/api/global/run-checkins",
+            payload: { channelIds: ["raccoon"], onlyPending: true },
+        })).json();
+        assert.equal(gRes.totalFailed, 0);
+        assert.equal(gRes.totalCaptchaRequired, 1);
+        assert.equal(gRes.captchaPending.length, 1);
+        assert.equal(gRes.captchaPending[0].accountId, accId);
+        assert.equal(gRes.captchaPending[0].captchaConfig?.prefix, "hk1r5l");
+
+        // Channel run-daily-all also surfaces captchaPending inline
+        const daRes = (await app.inject({
+            method: "POST",
+            url: "/api/channels/raccoon/activities/run-daily-all",
+            payload: { onlyPending: true },
+        })).json();
+        assert.equal(daRes.captchaPending.length, 1);
+        assert.equal(daRes.captchaPending[0].accountId, accId);
+
+        // Today summary reports todayCheckinCaptcha=1 and todayCheckinFail=0
+        const ov1 = (await app.inject({ method: "GET", url: "/api/global/overview" })).json();
+        const rc1 = ov1.channels.find((c) => c.channelId === "raccoon");
+        assert.equal(rc1.todayCheckinCaptcha, 1);
+        assert.equal(rc1.todayCheckinFail, 0);
+
+        // Completing inline check-in with captchaVerifyParam clears todayCheckinCaptcha -> 0 and sets todayCheckinOk -> 1
+        const claimRes = (await app.inject({
+            method: "POST",
+            url: "/api/channels/raccoon/activities/checkin/run",
+            payload: { accountId: accId, params: { captchaVerifyParam: "smoke-rc-ok", captchaRegion: "cn" } },
+        })).json();
+        assert.equal(claimRes.result.success, true);
+        const ov2 = (await app.inject({ method: "GET", url: "/api/global/overview" })).json();
+        const rc2 = ov2.channels.find((c) => c.channelId === "raccoon");
+        assert.equal(rc2.todayCheckinOk, 1);
+        assert.equal(rc2.todayCheckinCaptcha, 0);
+        assert.equal(rc2.todayCheckinFail, 0);
+    } finally {
+        await app.close();
+    }
+
+    // Asset parity: NO split slider panels/buttons, ALL check-in entry points wired to resolveCheckinCaptchas
+    const av2 = fsMod.readFileSync(new URL("../dist/web/assets/cph-activities-v2.js", import.meta.url), "utf8");
+    const pro = fsMod.readFileSync(new URL("../dist/web/assets/cph-pro-views.js", import.meta.url), "utf8");
+    const main = fsMod.readFileSync(new URL("../dist/web/assets/index-BFEKiyvp.js", import.meta.url), "utf8");
+    for (const splitText of ["小浣熊每日积分滑块直领", "弹出官方滑块逐号领取", "ZCode 礼包直领与验证池", "+1 预存验证", "连续验证补领全部"]) {
+        assert.ok(!av2.includes(splitText), `dist cph-activities-v2.js must not contain split UI: ${splitText}`);
+    }
+    assert.ok(av2.includes("resolveCheckinCaptchas") && pro.includes("resolveCheckinCaptchas") && main.includes("resolveCheckinCaptchas"));
 });

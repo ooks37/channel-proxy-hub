@@ -223,6 +223,205 @@ function fmtCountdown(ts) {
   return `${Math.floor(hrs / 24)} 天后`;
 }
 
+export function extractCaptchaTasks(payload, defaults = {}) {
+  const out = [];
+  const seen = new Set();
+  const pushItem = (raw, extra = {}) => {
+    if (!raw || typeof raw !== 'object') return;
+    const d = raw.data && typeof raw.data === 'object' ? raw.data : raw;
+    const code = Number(raw.code ?? d.code ?? 0) || 0;
+    const needsCap = Boolean(raw.captchaRequired || d.captchaRequired || code === 3007);
+    if (!needsCap && !raw.fromPendingList) return;
+    const channelId = String(raw.channelId || extra.channelId || defaults.channelId || '').trim();
+    const activityId = String(d.activityId || raw.activityId || extra.activityId || defaults.activityId || '').trim();
+    const accountId = String(raw.accountId || extra.accountId || defaults.accountId || '').trim();
+    if (!channelId || !activityId || !accountId) return;
+    const planId = String(raw.planId || d.planId || extra.planId || defaults.params?.planId || '').trim();
+    const key = `${channelId}:${activityId}:${accountId}:${planId}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    out.push({
+      channelId,
+      channelName: String(raw.channelName || extra.channelName || defaults.channelName || channelId),
+      activityId,
+      activityName: String(raw.activityName || extra.activityName || defaults.activityName || activityId),
+      accountId,
+      accountName: String(raw.accountName || extra.accountName || defaults.accountName || accountId),
+      code: code || undefined,
+      planId: planId || undefined,
+      planName: String(raw.planName || d.planName || planId || '').trim() || undefined,
+      campaignId: String(raw.campaignId || d.campaignId || extra.campaignId || defaults.params?.campaignId || '').trim() || undefined,
+      points: Number(raw.points ?? d.points ?? 0) || undefined,
+      captchaConfig: raw.captchaConfig || d.captchaConfig || extra.captchaConfig || null,
+      params: raw.params || extra.params || defaults.params || undefined,
+      message: String(raw.message || ''),
+    });
+  };
+  if (Array.isArray(payload?.captchaPending)) {
+    for (const item of payload.captchaPending) pushItem({ ...item, fromPendingList: true });
+  }
+  if (Array.isArray(payload?.steps)) {
+    for (const step of payload.steps) {
+      for (const r of step?.results || []) {
+        if (!r?.success && !r?.skipped) {
+          pushItem(r, { activityId: step.activityId, activityName: step.activityName });
+        }
+      }
+    }
+  }
+  if (payload?.batch && Array.isArray(payload?.results)) {
+    for (const r of payload.results) {
+      if (!r?.success && !r?.skipped) pushItem(r);
+    }
+  } else if (payload?.result && !payload.result.success && !payload.result.skipped) {
+    pushItem(payload.result);
+  }
+  return out;
+}
+
+export async function resolveCheckinCaptchas(tasks, opts = {}) {
+  const list = Array.isArray(tasks) ? tasks.filter((t) => t && t.channelId && t.activityId && t.accountId) : [];
+  const R = globalThis.__CPH_RUNTIME__ || {};
+  const api = opts.apiFetch || R.apiFetch;
+  const openCap = opts.openAliyunCaptcha || R.openAliyunCaptcha;
+  const notify = typeof opts.notify === 'function' ? opts.notify : () => {};
+  const onProgress = typeof opts.onProgress === 'function' ? opts.onProgress : () => {};
+  const delayMs = typeof opts.interStepDelayMs === 'number' ? opts.interStepDelayMs : 250;
+
+  if (list.length === 0) {
+    return { total: 0, succeeded: 0, failed: 0, cancelled: false, results: [] };
+  }
+  if (typeof api !== 'function' || typeof openCap !== 'function') {
+    notify('当前页面未就绪官方阿里云滑块核验组件，请强刷页面重试', 'error');
+    return { total: list.length, succeeded: 0, failed: list.length, cancelled: false, results: [] };
+  }
+
+  const zcodeCfgCache = {};
+  const resolveZCodeCfg = async (task) => {
+    if (task.captchaConfig?.prefix && task.captchaConfig?.sceneId) return task.captchaConfig;
+    const region = task.channelId === 'zcode-intl' ? 'intl' : 'cn';
+    if (zcodeCfgCache[region]?.prefix && zcodeCfgCache[region]?.sceneId) return zcodeCfgCache[region];
+    try {
+      const st = await api(`/api/zcode/captcha?region=${region}`);
+      if (st?.config?.prefix && st?.config?.sceneId) {
+        zcodeCfgCache[region] = st.config;
+        return st.config;
+      }
+    } catch { /* fallback below */ }
+    const cfgRes = await api(`/api/channels/${task.channelId}/activities/get_captcha_config/run`, {
+      method: 'POST',
+      body: JSON.stringify({ accountId: task.accountId }),
+      timeoutMs: 30000,
+    });
+    const d = cfgRes?.result?.data || {};
+    if (!d.prefix || !d.sceneId) throw new Error('上游未返回有效的阿里云滑块配置');
+    const cfg = { enabled: true, prefix: d.prefix, sceneId: d.sceneId, region: d.region || 'sgp' };
+    zcodeCfgCache[region] = cfg;
+    return cfg;
+  };
+
+  let succeeded = 0;
+  let failed = 0;
+  let cancelled = false;
+  const results = [];
+
+  for (let i = 0; i < list.length; i++) {
+    const task = list[i];
+    if (i > 0 && delayMs > 0) {
+      await new Promise((r) => setTimeout(r, delayMs));
+    }
+    const label = `${task.channelName || task.channelId} · ${task.accountName || task.accountId}`;
+    const progressText = `签到滑块核验 (${i + 1}/${list.length}) · ${label}`;
+    onProgress(progressText, i, list.length, task);
+    const isZCodeTask = task.channelId === 'zcode-cn' || task.channelId === 'zcode-intl' || Number(task.code) === 3007;
+
+    try {
+      if (isZCodeTask) {
+        const cfg = await resolveZCodeCfg(task);
+        notify(`${progressText}，正在执行官方阿里云安全核验…`, 'warn');
+        let finalRes = null;
+        for (let attempt = 0; attempt < 2; attempt++) {
+          const solved = await openCap({ ...cfg, tryTraceless: true });
+          const runRes = await api(`/api/channels/${task.channelId}/activities/${task.activityId}/run`, {
+            method: 'POST',
+            body: JSON.stringify({
+              accountId: task.accountId,
+              params: {
+                ...(task.params || {}),
+                ...(task.planId ? { planId: String(task.planId) } : {}),
+                ...(task.campaignId ? { campaignId: String(task.campaignId) } : {}),
+                captchaVerifyParam: solved.param,
+                captchaRegion: solved.region || cfg.region || 'sgp',
+              },
+            }),
+            timeoutMs: 120000,
+          });
+          finalRes = runRes?.result || {};
+          if (finalRes.success) break;
+          if (Number(finalRes.data?.code) !== 3007 || attempt >= 1) break;
+          notify(`${label} 滑块核验未通过，请重新滑动完成签到…`, 'warn');
+        }
+        if (finalRes?.success) succeeded++;
+        else failed++;
+        results.push({ task, result: finalRes, success: Boolean(finalRes?.success) });
+      } else {
+        const cfg = task.captchaConfig;
+        if (!cfg?.prefix || !cfg?.sceneId) {
+          failed++;
+          results.push({ task, success: false, error: '上游未返回有效的滑块配置' });
+          continue;
+        }
+        notify(`${progressText}，请在弹窗完成官方阿里云滑块核验…`, 'warn');
+        const capOutcome = await openCap({
+          ...cfg,
+          tryTraceless: false,
+          verify: async (param) => {
+            const retryRes = await api(`/api/channels/${task.channelId}/activities/${task.activityId}/run`, {
+              method: 'POST',
+              body: JSON.stringify({
+                accountId: task.accountId,
+                params: {
+                  ...(task.params || {}),
+                  captchaVerifyParam: param,
+                  captchaRegion: cfg.region || 'cn',
+                },
+              }),
+              timeoutMs: 120000,
+            });
+            const rr = retryRes?.result || {};
+            if (rr.success) return { ok: true, result: rr };
+            if (rr.data?.captchaRequired || Number(rr.data?.code) === 1000201) {
+              return { ok: false, captchaFailed: true, error: rr.message || '滑块验证未通过，请重试' };
+            }
+            return { ok: false, error: rr.message || '签到领取失败' };
+          },
+        });
+        const rr = capOutcome?.result || {};
+        if (rr.success !== false) succeeded++;
+        else failed++;
+        results.push({ task, result: rr, success: rr.success !== false });
+      }
+    } catch (err) {
+      const msg = err?.message || String(err);
+      if (/取消/.test(msg)) {
+        cancelled = true;
+        results.push({ task, success: false, cancelled: true, error: msg });
+        break;
+      }
+      failed++;
+      results.push({ task, success: false, error: msg });
+    }
+  }
+
+  onProgress('', list.length, list.length, null);
+  return { total: list.length, succeeded, failed, cancelled, results };
+}
+
+if (typeof globalThis !== 'undefined' && globalThis.__CPH_RUNTIME__) {
+  globalThis.__CPH_RUNTIME__.extractCaptchaTasks = extractCaptchaTasks;
+  globalThis.__CPH_RUNTIME__.resolveCheckinCaptchas = resolveCheckinCaptchas;
+}
+
 export function create_ActivitiesTabProV2() {
   const R = globalThis.__CPH_RUNTIME__;
   const { defineComponent, ref, computed, watch, onMounted, createVNode: h, normalizeClass: wt } = R.vue;
@@ -251,15 +450,13 @@ export function create_ActivitiesTabProV2() {
       const cardAccPick = ref({});
       const expandedOneTime = ref({});
       const isZCode = computed(() => props.channelMeta?.id === 'zcode-cn' || props.channelMeta?.id === 'zcode-intl');
-      const isRaccoon = computed(() => props.channelMeta?.id === 'raccoon');
       const zcodeRegion = computed(() => (props.channelMeta?.region === 'intl' ? 'intl' : 'cn'));
       const captchaStats = ref(null);
-      const solvingCaptcha = ref(false);
+      const captchaProgress = ref('');
       const zcodeManualPlanId = ref('');
       const zcodeTargetAccId = ref('');
       const zcodeDiscoveredPlans = ref([]);
       const zcodeRewardsInfo = ref(null);
-      const zcodeClaimProgress = ref('');
       const zcodeProbingGifts = ref(false);
       const zcodeLoadingRewards = ref(false);
 
@@ -354,6 +551,9 @@ export function create_ActivitiesTabProV2() {
           return { state: 'done', short: fmtBjClock(last.createdAt).replace('今日 ', ''), label: '今日已完成', cls: 'green', detail: last.rewardSummary || last.message, ts: last.createdAt };
         }
         if (last && last.isToday && !last.success) {
+          if (last.rawDetail?.captchaRequired || Number(last.rawDetail?.code) === 3007) {
+            return { state: 'captcha', short: '待滑块', label: '待点击签到完成官方阿里云滑块核验', cls: 'amber', detail: last.message, ts: last.createdAt };
+          }
           if (/暂无可领取|未开放新的|暂不支持|暂不满足|FREE_REWARD_REJECTED|Free 套餐|未开启签到|活动未开始|活动已结束|ineligible/i.test(String(last.message || ''))) {
             return { state: 'ineligible', short: '暂不可领', label: '暂不可领', cls: '', detail: last.message, ts: last.createdAt };
           }
@@ -363,16 +563,17 @@ export function create_ActivitiesTabProV2() {
       }
 
       function summarizeAct(act) {
-        let done = 0; let pending = 0; let failed = 0; let ineligible = 0;
+        let done = 0; let pending = 0; let failed = 0; let ineligible = 0; let captchaCount = 0;
         const failedIds = [];
         for (const acc of enabledAccounts.value) {
           const st = accountStatusFor(acc.id, act);
           if (st.state === 'done') done++;
+          else if (st.state === 'captcha') { captchaCount++; pending++; }
           else if (st.state === 'failed') { failed++; pending++; failedIds.push(acc.id); }
           else if (st.state === 'ineligible') ineligible++;
           else pending++;
         }
-        return { total: enabledAccounts.value.length, done, pending, failed, ineligible, failedIds };
+        return { total: enabledAccounts.value.length, done, pending, failed, ineligible, captchaCount, failedIds };
       }
 
       const todayFailures = computed(() => {
@@ -463,21 +664,6 @@ export function create_ActivitiesTabProV2() {
         }
       }
 
-      async function resolveZCodeCaptchaCfg(preferredAccId) {
-        if (captchaStats.value?.config?.prefix && captchaStats.value?.config?.sceneId) {
-          return captchaStats.value.config;
-        }
-        const accId = preferredAccId || enabledAccounts.value[0]?.id || (props.accounts || [])[0]?.id;
-        if (!accId) throw new Error('请先添加至少一个 ZCode 账号以获取验证码配置');
-        const cfgRes = await api(`/api/channels/${props.channelMeta.id}/activities/get_captcha_config/run`, {
-          method: 'POST',
-          body: JSON.stringify({ accountId: accId }),
-        });
-        const d = cfgRes?.result?.data || {};
-        if (!d.prefix || !d.sceneId) throw new Error('上游未返回有效的阿里云滑块配置');
-        return { enabled: true, prefix: d.prefix, sceneId: d.sceneId, region: d.region || 'sgp' };
-      }
-
       async function probeZCodeGifts() {
         if (zcodeProbingGifts.value || !isZCode.value) return;
         const accId = zcodeTargetAccId.value || enabledAccounts.value[0]?.id || (props.accounts || [])[0]?.id;
@@ -530,70 +716,60 @@ export function create_ActivitiesTabProV2() {
         }
       }
 
-      async function solveZCodeCaptchaLoop(opts = {}) {
-        if (solvingCaptcha.value) return;
-        if (typeof R.openAliyunCaptcha !== 'function') {
-          emit('notify', '当前页面未就绪阿里云安全验证组件，请强刷页面重试', 'error');
-          return;
-        }
-        solvingCaptcha.value = true;
-        zcodeClaimProgress.value = '';
-        try {
-          const cfg = await resolveZCodeCaptchaCfg(opts.accountIds?.[0]);
-          let totalDone = 0;
-          let totalOk = 0;
-          const queueAccs = Array.isArray(opts.accountIds) && opts.accountIds.length > 0 ? [...opts.accountIds] : null;
-          const maxRounds = queueAccs ? queueAccs.length : Math.max(1, (captchaStats.value?.pendingClaims || []).reduce((s, p) => s + Number(p.accountCount || 0), 0));
-          for (let round = 0; round < maxRounds; round++) {
-            const latestPending = captchaStats.value?.pendingClaims || [];
-            const activePending = opts.planId
-              ? (latestPending.find((p) => p.planId === opts.planId) || latestPending[0])
-              : latestPending[0];
-            const nextAccId = queueAccs ? queueAccs[round] : activePending?.accountIds?.[0];
-            const targetPlanId = opts.planId || activePending?.planId;
-            const targetActId = opts.activityId || activePending?.activityId || 'daily_claim';
-            const targetCampaignId = opts.campaignId || activePending?.campaignId || '';
-            if (!nextAccId && !targetPlanId) break;
-            const accObj = (props.accounts || []).find((a) => a.id === nextAccId);
-            zcodeClaimProgress.value = `验证领取中 (${round + 1}/${maxRounds})${accObj ? ` · ${accObj.name}` : ''}`;
-            const solved = await R.openAliyunCaptcha({ ...cfg, tryTraceless: true });
-            const pushRes = await api('/api/zcode/captcha', {
-              method: 'POST',
-              body: JSON.stringify({
-                param: solved.param,
-                region: solved.region,
-                bucket: zcodeRegion.value,
-                autoClaim: true,
-                ...(targetPlanId ? { planId: targetPlanId } : {}),
-                ...(targetActId ? { activityId: targetActId } : {}),
-                ...(targetCampaignId ? { campaignId: targetCampaignId } : {}),
-                ...(nextAccId ? { accountIds: [nextAccId] } : {}),
-              }),
-              timeoutMs: 60000,
+      function buildPendingZCodeTasks() {
+        if (!isZCode.value) return [];
+        const pending = Array.isArray(captchaStats.value?.pendingClaims) ? captchaStats.value.pendingClaims : [];
+        const cachedCfg = captchaStats.value?.config || null;
+        const accMap = new Map(enabledAccounts.value.map((a) => [a.id, a]));
+        const out = [];
+        for (const p of pending) {
+          const actId = p.activityId || 'daily_claim';
+          const actSpec = actById.value.get(actId);
+          for (const accId of p.accountIds || []) {
+            const acc = accMap.get(accId);
+            if (!acc) continue;
+            out.push({
+              channelId: props.channelMeta.id,
+              channelName: props.channelMeta.name,
+              activityId: actId,
+              activityName: actSpec?.name || actId,
+              accountId: accId,
+              accountName: acc.name || accId,
+              code: 3007,
+              planId: p.planId || undefined,
+              planName: p.planName || p.planId || undefined,
+              campaignId: p.campaignId || undefined,
+              captchaConfig: cachedCfg,
             });
-            captchaStats.value = pushRes;
-            const resList = Array.isArray(pushRes?.autoClaim?.results) ? pushRes.autoClaim.results : [];
-            totalDone += resList.length || 1;
-            totalOk += resList.filter((x) => x.success).length;
-            if (!queueAccs && (!pushRes?.pendingClaims || pushRes.pendingClaims.length === 0)) break;
           }
-          emit('notify', `连续验证补领完成：成功 ${totalOk}/${totalDone}`, totalOk > 0 ? 'success' : 'warn');
-          await loadActivities();
-          emit('refresh');
-        } catch (err) {
-          const msg = err?.message || String(err);
-          emit('notify', msg.includes('取消') ? '已中止连续验证补领' : `安全验证失败：${msg}`, msg.includes('取消') ? 'info' : 'error');
-          await loadActivities();
-        } finally {
-          zcodeClaimProgress.value = '';
-          solvingCaptcha.value = false;
         }
+        return out;
+      }
+
+      async function runUnifiedCheckinCaptchas(tasks, fallbackTotal = 0, preOk = 0, actLabel = '签到') {
+        const capOut = await resolveCheckinCaptchas(tasks, {
+          apiFetch: api,
+          openAliyunCaptcha: R.openAliyunCaptcha,
+          notify: (m, l) => emit('notify', m, l),
+          onProgress: (txt) => { captchaProgress.value = txt; },
+        });
+        const totalOk = preOk + capOut.succeeded;
+        const denom = fallbackTotal || capOut.total;
+        if (capOut.cancelled) {
+          emit('notify', `[${actLabel}] 滑块核验已中止：已完成 ${totalOk}/${denom}`, totalOk > 0 ? 'warn' : 'info');
+        } else if (capOut.results.length === 1 && fallbackTotal <= 1) {
+          const r = capOut.results[0]?.result || {};
+          emit('notify', `[${actLabel}] ${r.message || (capOut.succeeded > 0 ? '签到并完成滑块核验' : (capOut.results[0]?.error || '签到未完成'))}`, capOut.succeeded > 0 ? 'success' : 'error');
+        } else {
+          emit('notify', `[${actLabel}] 签到与滑块核验完成：成功 ${totalOk}/${denom}${capOut.failed > 0 ? `，未通过 ${capOut.failed}` : ''}`, totalOk > 0 ? 'success' : 'warn');
+        }
+        return capOut;
       }
 
       async function claimZCodeDirect(overridePlanId = '', overrideCampaignId = '') {
         if (!isZCode.value || runningKey.value) return;
         const planId = String(overridePlanId || zcodeManualPlanId.value || '').trim();
-        const actObj = actById.value.get('daily_claim') || { id: 'daily_claim', name: '每日领取（礼包）', supportsBatch: true };
+        const actObj = actById.value.get('daily_claim') || { id: 'daily_claim', name: '每日签到领礼包', supportsBatch: true };
         const params = {};
         if (planId) params.planId = planId;
         if (overrideCampaignId) params.campaignId = overrideCampaignId;
@@ -613,42 +789,9 @@ export function create_ActivitiesTabProV2() {
         }
       }
 
-      async function solveZCodeCaptchaAction(autoClaimNow = false) {
-        if (solvingCaptcha.value) return;
-        if (typeof R.openAliyunCaptcha !== 'function') {
-          emit('notify', '当前页面未就绪阿里云滑块组件，请强刷页面重试', 'error');
-          return;
-        }
-        const pending = captchaStats.value?.pendingClaims || [];
-        if (autoClaimNow || pending.length > 0) {
-          return solveZCodeCaptchaLoop({});
-        }
-        solvingCaptcha.value = true;
-        try {
-          const cfg = await resolveZCodeCaptchaCfg();
-          emit('notify', '正在执行阿里云无痕/滑块验证…');
-          const solved = await R.openAliyunCaptcha({ ...cfg, tryTraceless: true });
-          const pushRes = await api('/api/zcode/captcha', {
-            method: 'POST',
-            body: JSON.stringify({
-              param: solved.param,
-              region: solved.region,
-              bucket: zcodeRegion.value,
-              autoClaim: false,
-            }),
-          });
-          captchaStats.value = pushRes;
-          emit('notify', '安全验证通过！已写入对应区域验证池（有效期 120 秒）');
-        } catch (err) {
-          emit('notify', `安全验证失败：${err?.message || err}`, 'error');
-        } finally {
-          solvingCaptcha.value = false;
-        }
-      }
-
       async function runActivity(act, opts = {}) {
         const key = `${act.id}:${opts.accountId || (opts.accountIds ? 'subset' : opts.onlyPending ? 'pending' : 'all')}`;
-        if (runningKey.value && !opts._isCaptchaRetry) return;
+        if (runningKey.value) return;
         runningKey.value = key;
         try {
           const body = {};
@@ -661,118 +804,40 @@ export function create_ActivitiesTabProV2() {
             body: JSON.stringify(body),
             timeoutMs: 120000,
           });
-          if (!res.batch && res.result?.data?.code === 3007 && isZCode.value && !opts._isCaptchaRetry && typeof R.openAliyunCaptcha === 'function') {
-            emit('notify', `领取 [${res.result.data.planName || res.result.data.planId || act.name}] 需要阿里云安全验证 (3007)，正在启动无痕/滑块验证…`, 'warn');
-            const cfg = res.result.data.captchaConfig?.prefix ? res.result.data.captchaConfig : await resolveZCodeCaptchaCfg(opts.accountId);
-            const solved = await R.openAliyunCaptcha({ ...cfg, tryTraceless: true });
-            return await runActivity(act, {
-              ...opts,
-              _isCaptchaRetry: true,
-              params: {
-                ...(opts.params || {}),
-                ...(res.result.data.planId ? { planId: String(res.result.data.planId) } : {}),
-                ...(res.result.data.campaignId ? { campaignId: String(res.result.data.campaignId) } : {}),
-                captchaVerifyParam: solved.param,
-                captchaRegion: solved.region,
-              },
-            });
+          const accObj = opts.accountId ? (props.accounts || []).find((a) => a.id === opts.accountId) : null;
+          let capTasks = extractCaptchaTasks(res, {
+            channelId: props.channelMeta.id,
+            channelName: props.channelMeta.name,
+            activityId: act.id,
+            activityName: act.name,
+            accountId: opts.accountId || '',
+            accountName: accObj?.name || '',
+            params: opts.params,
+          });
+          if (isZCode.value && !opts.accountId && act.id === 'daily_claim' && capTasks.length === 0) {
+            const persistedTasks = buildPendingZCodeTasks();
+            if (persistedTasks.length > 0) capTasks = persistedTasks;
           }
-          if (!res.batch && res.result?.data?.captchaRequired && res.result?.data?.captchaConfig?.prefix && !isZCode.value && !opts._isCaptchaRetry && typeof R.openAliyunCaptcha === 'function') {
-            emit('notify', `[${act.name}] 需要完成官方阿里云滑块核验，请在弹出窗口滑动验证…`, 'warn');
-            const capOutcome = await R.openAliyunCaptcha({
-              ...res.result.data.captchaConfig,
-              tryTraceless: false,
-              verify: async (param) => {
-                const retryRes = await api(`/api/channels/${props.channelMeta.id}/activities/${act.id}/run`, {
-                  method: 'POST',
-                  body: JSON.stringify({
-                    accountId: opts.accountId,
-                    params: {
-                      ...(opts.params || {}),
-                      captchaVerifyParam: param,
-                      captchaRegion: res.result.data.captchaConfig?.region || 'cn',
-                    },
-                  }),
-                  timeoutMs: 120000,
-                });
-                const rr = retryRes?.result || {};
-                if (rr.success) return { ok: true, result: rr };
-                if (rr.data?.captchaRequired || Number(rr.data?.code) === 1000201) {
-                  return { ok: false, captchaFailed: true, error: rr.message || '滑块验证未通过，请重试' };
-                }
-                return { ok: false, error: rr.message || '领取失败' };
-              },
-            });
-            const rr = capOutcome?.result || {};
-            emit('notify', `[${act.name}] ${rr.message || '滑块核验领取成功'}`, rr.success !== false ? 'success' : 'error');
-            await loadActivities();
-            emit('refresh');
-            return;
-          }
+
           if (res.batch) {
             const list = Array.isArray(res.results) ? res.results : [];
-            const ok = list.filter((x) => x.success).length;
-            const skipped = list.filter(x => x.skipped).length;
-            const fail = list.length - ok - skipped;
-            const capRows = list.filter((x) => x.data?.code === 3007);
-            const cap3007 = capRows.length;
-            const genericCapRows = !isZCode.value ? list.filter((x) => x.data?.captchaRequired && x.data?.captchaConfig?.prefix) : [];
-            if (list.length === 0) emit('notify', `[${act.name}] 本次未执行，请核对已签、跳过或暂缓状态`);
-            else if (cap3007 > 0 && isZCode.value && typeof R.openAliyunCaptcha === 'function') {
-              const firstCap = capRows[0].data || {};
-              emit('notify', `[${act.name}] 发现可领礼包 [${firstCap.planName || firstCap.planId || ''}]，${cap3007} 个账号需验证，正在启动连续无痕/滑块补领…`, 'warn');
-              await loadActivities();
-              runningKey.value = '';
-              await solveZCodeCaptchaLoop({
-                planId: firstCap.planId || opts.params?.planId,
-                activityId: firstCap.activityId || act.id,
-                campaignId: firstCap.campaignId || opts.params?.campaignId,
-                accountIds: capRows.map((x) => x.accountId).filter(Boolean),
-              });
-              return;
+            const ok = list.filter((x) => x.success && !x.skipped).length;
+            const skipped = list.filter((x) => x.skipped).length;
+            const capCount = list.filter((x) => !x.success && !x.skipped && (x.data?.captchaRequired || Number(x.data?.code) === 3007)).length;
+            const fail = Math.max(0, list.length - ok - skipped - capCount);
+            if (capTasks.length > 0) {
+              await runUnifiedCheckinCaptchas(capTasks, Math.max(list.length, capTasks.length), ok, act.name);
+            } else if (list.length === 0) {
+              emit('notify', `[${act.name}] 本次未执行，请核对已签、跳过或暂缓状态`);
+            } else if (skipped === list.length && list.some((x) => x.data?.windowNotOpen)) {
+              emit('notify', `[${act.name}] 上游当前暂未开窗（不锁当天后续定时窗口，开窗后将自动探测领取）`);
+            } else if (skipped === list.length && list.some((x) => x.data?.inProgress)) {
+              emit('notify', `[${act.name}] 当前进行中（到站或达标后下次定时自动领奖）`);
+            } else {
+              emit('notify', `[${act.name}] 执行完成：成功 ${ok} / 跳过 ${skipped} / 失败 ${fail}`, fail > 0 ? 'warn' : 'success');
             }
-            else if (genericCapRows.length > 0 && typeof R.openAliyunCaptcha === 'function') {
-              let capOk = 0;
-              for (let idx = 0; idx < genericCapRows.length; idx++) {
-                const row = genericCapRows[idx];
-                emit('notify', `[${act.name}] 第 ${idx + 1}/${genericCapRows.length} 个账号（${row.accountName || row.accountId}）请滑动官方阿里云验证码…`, 'warn');
-                try {
-                  const capOutcome = await R.openAliyunCaptcha({
-                    ...row.data.captchaConfig,
-                    tryTraceless: false,
-                    verify: async (param) => {
-                      const singleRes = await api(`/api/channels/${props.channelMeta.id}/activities/${act.id}/run`, {
-                        method: 'POST',
-                        body: JSON.stringify({
-                          accountId: row.accountId,
-                          params: {
-                            ...(opts.params || {}),
-                            captchaVerifyParam: param,
-                            captchaRegion: row.data.captchaConfig?.region || 'cn',
-                          },
-                        }),
-                        timeoutMs: 120000,
-                      });
-                      const rr = singleRes?.result || {};
-                      if (rr.success) return { ok: true, result: rr };
-                      if (rr.data?.captchaRequired || Number(rr.data?.code) === 1000201) {
-                        return { ok: false, captchaFailed: true, error: rr.message || '滑块验证未通过，请重试' };
-                      }
-                      return { ok: false, error: rr.message || '领取失败' };
-                    },
-                  });
-                  if (capOutcome?.result?.success) capOk++;
-                } catch (capErr) {
-                  emit('notify', `滑块核验已中止 (${capOk}/${genericCapRows.length} 成功): ${capErr?.message || capErr}`, 'warn');
-                  break;
-                }
-              }
-              emit('notify', `[${act.name}] 滑块领取完成：成功 ${ok + capOk} / ${list.length}`, capOk > 0 ? 'success' : 'warn');
-            }
-            else if (cap3007 > 0) emit('notify', `[${act.name}] 发现可领礼包，${cap3007} 个账号需完成安全验证 (3007)，请点击上方「连续验证补领全部」`, 'warn');
-            else if (skipped === list.length && list.some((x) => x.data?.windowNotOpen)) emit('notify', `[${act.name}] 上游当前暂未开窗（不锁当天后续定时窗口，开窗后将自动探测领取）`);
-            else if (skipped === list.length && list.some((x) => x.data?.inProgress)) emit('notify', `[${act.name}] 当前进行中（到站或达标后下次定时自动领奖）`);
-            else emit('notify', `[${act.name}] 执行完成：成功 ${ok} / 跳过 ${skipped} / 失败 ${fail}`, fail > 0 ? 'warn' : 'success');
+          } else if (capTasks.length > 0) {
+            await runUnifiedCheckinCaptchas(capTasks, 1, 0, act.name);
           } else {
             const r = res.result || {};
             emit('notify', `[${act.name}] ${r.message || (r.success ? '执行成功' : '执行失败')}`, r.success ? 'success' : 'error');
@@ -782,9 +847,8 @@ export function create_ActivitiesTabProV2() {
         } catch (err) {
           emit('notify', err?.message || '执行活动失败', 'error');
         } finally {
-          if (!opts._isCaptchaRetry || runningKey.value === key) {
-            runningKey.value = '';
-          }
+          captchaProgress.value = '';
+          runningKey.value = '';
         }
       }
 
@@ -799,14 +863,31 @@ export function create_ActivitiesTabProV2() {
           });
           const steps = res.steps || [];
           const totalRuns = steps.reduce((s, x) => s + (x.results?.length || 0), 0);
-          const okRuns = steps.reduce((s, x) => s + (x.results || []).filter((r) => r.success).length, 0);
+          let okRuns = steps.reduce((s, x) => s + (x.results || []).filter((r) => r.success && !r.skipped).length, 0);
           const skippedRuns = steps.reduce((s, x) => s + (x.results || []).filter((r) => r.skipped).length, 0);
-          emit('notify', `一站式签到领礼包完成：${steps.length} 项任务，成功 ${okRuns}/${totalRuns}${skippedRuns ? `（跳过 ${skippedRuns}）` : ''}`);
+          const capTasks = extractCaptchaTasks(res, {
+            channelId: props.channelMeta.id,
+            channelName: props.channelMeta.name,
+          });
+          if (capTasks.length > 0) {
+            const capOut = await resolveCheckinCaptchas(capTasks, {
+              apiFetch: api,
+              openAliyunCaptcha: R.openAliyunCaptcha,
+              notify: (m, l) => emit('notify', m, l),
+              onProgress: (txt) => { captchaProgress.value = txt; },
+            });
+            okRuns += capOut.succeeded;
+            const totalEff = Math.max(totalRuns, capTasks.length);
+            emit('notify', `一站式签到领礼包完成：成功 ${okRuns}/${totalEff}${skippedRuns ? `（跳过 ${skippedRuns}）` : ''}${capOut.cancelled ? '（部分滑块已取消）' : ''}`, okRuns > 0 ? 'success' : 'warn');
+          } else {
+            emit('notify', `一站式签到领礼包完成：${steps.length} 项任务，成功 ${okRuns}/${totalRuns}${skippedRuns ? `（跳过 ${skippedRuns}）` : ''}`);
+          }
           await loadActivities();
           emit('refresh');
         } catch (err) {
           emit('notify', err?.message || '一键签到领礼包失败', 'error');
         } finally {
+          captchaProgress.value = '';
           runningKey.value = '';
         }
       }
@@ -818,13 +899,27 @@ export function create_ActivitiesTabProV2() {
           const res = await api(`/api/channels/${props.channelMeta.id}/activities/run-suite`, { method: 'POST', body: '{}', timeoutMs: 180000 });
           const steps = res.steps || [];
           const totalRuns = steps.reduce((s, x) => s + (x.results?.length || 0), 0);
-          const okRuns = steps.reduce((s, x) => s + (x.results || []).filter((r) => r.success).length, 0);
-          emit('notify', `每日日常套件完成：${steps.length} 项活动，成功 ${okRuns}/${totalRuns}`);
+          let okRuns = steps.reduce((s, x) => s + (x.results || []).filter((r) => r.success && !r.skipped).length, 0);
+          const capTasks = extractCaptchaTasks(res, {
+            channelId: props.channelMeta.id,
+            channelName: props.channelMeta.name,
+          });
+          if (capTasks.length > 0) {
+            const capOut = await resolveCheckinCaptchas(capTasks, {
+              apiFetch: api,
+              openAliyunCaptcha: R.openAliyunCaptcha,
+              notify: (m, l) => emit('notify', m, l),
+              onProgress: (txt) => { captchaProgress.value = txt; },
+            });
+            okRuns += capOut.succeeded;
+          }
+          emit('notify', `每日日常套件完成：${steps.length} 项活动，成功 ${okRuns}/${Math.max(totalRuns, capTasks.length)}`);
           await loadActivities();
           emit('refresh');
         } catch (err) {
           emit('notify', err?.message || '执行日常套件失败', 'error');
         } finally {
+          captchaProgress.value = '';
           runningKey.value = '';
         }
       }
@@ -982,7 +1077,7 @@ export function create_ActivitiesTabProV2() {
       return () => {
         const plan = taskPlan.value;
         const pAct = primaryCheckin.value;
-        const pSum = pAct ? summarizeAct(pAct) : { total: enabledAccounts.value.length, done: 0, pending: 0, failed: 0, failedIds: [] };
+        const pSum = pAct ? summarizeAct(pAct) : { total: enabledAccounts.value.length, done: 0, pending: 0, failed: 0, captchaCount: 0, failedIds: [] };
         const pPct = pSum.total > 0 ? Math.round((pSum.done / pSum.total) * 100) : 0;
         const nxt = nextScheduledJob.value;
         const runningList = scheduleStatus.value.running || [];
@@ -991,16 +1086,34 @@ export function create_ActivitiesTabProV2() {
         const oneTimeUnclaimed = plan.oneTime.reduce((s, x) => s + Number(x.unclaimedCount || 0), 0);
         const oneTimeTotalEnabled = plan.oneTime.reduce((s, x) => s + Number(x.totalEnabled || 0), 0);
         const uncfgCount = Number(plan.unconfiguredRecommendedCount || 0);
+        const zcPending = isZCode.value && Array.isArray(captchaStats.value?.pendingClaims) ? captchaStats.value.pendingClaims : [];
+        const zcPendingAccs = zcPending.reduce((s, p) => s + Number(p.accountCount || 0), 0);
+        const zcDiscovered = isZCode.value && Array.isArray(zcodeDiscoveredPlans.value) ? zcodeDiscoveredPlans.value : [];
+        const zcRw = isZCode.value ? zcodeRewardsInfo.value : null;
+        const visibleQueryActs = (plan.query || []).filter((q) => q.activityId !== 'get_captcha_config');
+        const effectivePendingCount = Math.max(pSum.pending, zcPendingAccs);
 
         return h('div', { class: 'cph-av2-root' }, [
-          /* ── 1. Compact Lifecycle Summary & Action Bar ── */
+          /* ── 1. Unified Check-in & Lifecycle Summary Bar (with inline slider verification) ── */
           h('section', { class: 'panel cph-av2-hero-strip' }, [
             h('div', { class: 'cph-av2-hero-left' }, [
               pAct
                 ? h('div', { class: 'cph-av2-prog-block' }, [
                     h('div', { class: 'cph-av2-prog-head' }, [
                       h('strong', { style: { 'font-size': '13.5px', color: 'var(--ink)' } }, '今日签到'),
-                      h('span', { class: wt(['pill tabular', pSum.pending === 0 && pSum.total > 0 ? 'green' : pSum.failed > 0 ? 'red' : 'amber']) }, `${pSum.done} / ${pSum.total}`),
+                      h('span', { class: wt(['pill tabular', effectivePendingCount === 0 && pSum.total > 0 ? 'green' : pSum.failed > 0 ? 'red' : 'amber']) }, `${pSum.done} / ${pSum.total}`),
+                      pSum.captchaCount > 0
+                        ? h('span', { class: 'pill amber', style: { 'font-size': '11px' } }, `待滑块签到 ${pSum.captchaCount} 号`)
+                        : null,
+                      zcPending.length > 0
+                        ? h('span', { class: 'pill amber', style: { 'font-size': '11px' } }, `待滑块礼包：${zcPending.map((p) => `${p.planName || p.planId} (${p.accountCount}号)`).join('、')}`)
+                        : null,
+                      zcPending.length > 0
+                        ? h('button', { type: 'button', class: 'btn ghost sm', style: { height: '20px', padding: '0 6px', 'font-size': '11px' }, disabled: Boolean(runningKey.value), onClick: clearZCodePendingClaims }, '清空待领')
+                        : null,
+                      captchaProgress.value
+                        ? h('span', { class: 'pill blue', style: { 'font-size': '11px' } }, captchaProgress.value)
+                        : null,
                       nxt ? h('span', { class: 'text-muted mono', style: { 'font-size': '11px' } }, `下次 ${fmtBjClock(nxt.nextRunAt)}`) : null,
                     ]),
                     h('div', { class: 'cph-av2-prog-track' }, [
@@ -1020,9 +1133,21 @@ export function create_ActivitiesTabProV2() {
                 ? h('button', { type: 'button', class: 'btn primary sm', disabled: applyingRec.value, onClick: applyRecommendedPlan }, [h(Icon, { name: 'zap', size: 13 }), applyingRec.value ? ' 配置中...' : ` 一键按类型配齐推荐定时 (${uncfgCount})`])
                 : null,
               pAct && !isZCode.value && (suiteJob.value || plan.daily.length > 1)
-                ? h('button', { type: 'button', class: uncfgCount > 0 ? 'btn sm' : 'btn primary sm', disabled: Boolean(runningKey.value) || pSum.total === 0, onClick: runDailyAllNow }, [h(Icon, { name: 'check', size: 13 }), runningKey.value === '__daily_all__' ? ' 签到领礼包中...' : ' 一键签到领礼包'])
-                : (pAct && pSum.pending > 0
-                    ? h('button', { type: 'button', class: uncfgCount > 0 ? 'btn sm' : 'btn primary sm', disabled: Boolean(runningKey.value) || pSum.total === 0, onClick: () => runActivity(pAct, { onlyPending: true }) }, [h(Icon, { name: 'check', size: 13 }), runningKey.value === `${pAct.id}:pending` ? ' 执行中...' : (isZCode.value ? ` 一键签到领礼包 (${pSum.pending})` : ` 补签今日 (${pSum.pending})`)])
+                ? h('button', { type: 'button', class: uncfgCount > 0 ? 'btn sm' : 'btn primary sm', disabled: Boolean(runningKey.value) || pSum.total === 0, onClick: runDailyAllNow }, [h(Icon, { name: 'check', size: 13 }), runningKey.value === '__daily_all__' ? (captchaProgress.value ? ' 滑块签到中...' : ' 签到领礼包中...') : ' 一键签到领礼包'])
+                : (pAct && (isZCode.value || effectivePendingCount > 0)
+                    ? h('button', {
+                        type: 'button',
+                        class: uncfgCount > 0 ? 'btn sm' : 'btn primary sm',
+                        disabled: Boolean(runningKey.value) || pSum.total === 0,
+                        onClick: () => (isZCode.value ? claimZCodeDirect() : runActivity(pAct, { onlyPending: true })),
+                      }, [
+                        h(Icon, { name: 'check', size: 13 }),
+                        runningKey.value.startsWith(`${pAct.id}:`)
+                          ? (captchaProgress.value ? ' 滑块签到中...' : ' 签到中...')
+                          : (isZCode.value
+                              ? (zcodeManualPlanId.value.trim() ? ' 按 ID 签到领礼包' : ` 一键签到领礼包${effectivePendingCount > 0 ? ` (${effectivePendingCount})` : ''}`)
+                              : ` 补签今日 (${effectivePendingCount})`),
+                      ])
                     : null),
               pAct && pSum.failedIds.length > 0
                 ? h('button', { type: 'button', class: 'btn danger sm', disabled: Boolean(runningKey.value), onClick: () => runActivity(pAct, { accountIds: pSum.failedIds }) }, `重试失败 (${pSum.failedIds.length})`)
@@ -1032,59 +1157,24 @@ export function create_ActivitiesTabProV2() {
                 : null,
               h('button', { type: 'button', class: 'btn sm', disabled: loading.value, onClick: loadActivities }, [h(Icon, { name: 'refresh', size: 13 }), ' 刷新']),
             ]),
-          ]),
-
-          /* ZCode Gift Direct-Claim, Aliyun Traceless/Slider Pool & Rewards Bar */
-          isZCode.value
-            ? (() => {
-                const st = captchaStats.value || {};
-                const pending = Array.isArray(st.pendingClaims) ? st.pendingClaims : [];
-                const pendingTotalAccs = pending.reduce((s, p) => s + Number(p.accountCount || 0), 0);
-                const readyCnt = Number(st.ready || 0);
-                const cfgRegion = st.config?.region || 'sgp';
-                const discovered = Array.isArray(zcodeDiscoveredPlans.value) ? zcodeDiscoveredPlans.value : [];
-                const rw = zcodeRewardsInfo.value;
-                return h('div', {
-                  class: 'panel',
+            /* ZCode inline gift-plan options integrated directly into the unified check-in bar (no separate slider/pool panel) */
+            isZCode.value
+              ? h('div', {
                   style: {
-                    padding: '10px 14px',
-                    'margin-bottom': '10px',
+                    flex: '1 0 100%',
                     display: 'flex',
                     'flex-direction': 'column',
                     gap: '8px',
-                    ...(pending.length > 0 ? { 'border-color': 'rgba(217, 119, 6, 0.55)', background: 'rgba(254, 243, 199, 0.2)' } : {}),
+                    'padding-top': '10px',
+                    'border-top': '1px solid var(--border-subtle, var(--border))',
                   },
                 }, [
-                  /* Row 1: Captcha Pool + Pending 3007 Queue */
-                  h('div', { class: 'row', style: { 'justify-content': 'space-between', 'align-items': 'center', gap: '8px', 'flex-wrap': 'wrap' } }, [
-                    h('div', { class: 'row', style: { gap: '8px', 'flex-wrap': 'wrap', 'align-items': 'center' } }, [
-                      h('strong', { style: { 'font-size': '12.5px', color: 'var(--ink)' } }, 'ZCode 礼包直领与验证池'),
-                      h('span', { class: wt(['pill', readyCnt > 0 ? 'green' : 'slate']), style: { 'font-size': '11px' } }, `验证池 ${readyCnt} 枚 · ${cfgRegion}`),
-                      pending.length > 0
-                        ? h('span', { class: 'pill red', style: { 'font-size': '11px' } }, `待验证礼包：${pending.map((p) => `${p.planName || p.planId} (${p.accountCount}号)`).join('、')}`)
-                        : h('span', { class: 'text-muted', style: { 'font-size': '11.5px' } }, '签到日活 + 每日/活动/周末礼包已合一，按多窗口自动探测领取；待领队列持久化防重启丢失'),
-                      zcodeClaimProgress.value
-                        ? h('span', { class: 'pill blue', style: { 'font-size': '11px' } }, zcodeClaimProgress.value)
-                        : null,
-                    ]),
-                    h('div', { class: 'row', style: { gap: '6px', 'flex-wrap': 'wrap' } }, [
-                      pending.length > 0
-                        ? h('button', { type: 'button', class: 'btn primary sm', disabled: solvingCaptcha.value, onClick: () => solveZCodeCaptchaLoop({}) }, solvingCaptcha.value ? (zcodeClaimProgress.value || '验证补领中...') : `连续验证补领全部 (${pendingTotalAccs}号)`)
-                        : null,
-                      pending.length > 0
-                        ? h('button', { type: 'button', class: 'btn ghost sm', disabled: solvingCaptcha.value, onClick: clearZCodePendingClaims }, '清空待领')
-                        : null,
-                      h('button', { type: 'button', class: 'btn sm', disabled: solvingCaptcha.value, onClick: () => solveZCodeCaptchaAction(false) }, solvingCaptcha.value ? '验证中...' : '+1 预存验证'),
-                      h('button', { type: 'button', class: 'btn sm', disabled: zcodeLoadingRewards.value || enabledAccounts.value.length === 0, onClick: checkZCodeRewards }, zcodeLoadingRewards.value ? '查询中...' : '查奖励中心'),
-                    ]),
-                  ]),
-                  /* Row 2: Manual planId Direct Claim Bar */
                   h('div', { class: 'row', style: { gap: '6px', 'flex-wrap': 'wrap', 'align-items': 'center' } }, [
                     h('input', {
                       type: 'text',
                       class: 'input',
-                      style: { flex: '1', 'min-width': '200px', height: '28px', 'font-size': '12px' },
-                      placeholder: '可选：输入官方活动礼包 planId（留空则自动探测 billing/preview 与 marketing/touch）',
+                      style: { flex: '1', 'min-width': '220px', height: '28px', 'font-size': '12px' },
+                      placeholder: '可选：指定官方活动礼包 planId（留空则点击「一键签到领礼包」自动探测并在需要时内联滑块核验）',
                       value: zcodeManualPlanId.value,
                       onInput: (ev) => { zcodeManualPlanId.value = ev.target.value; },
                     }),
@@ -1105,16 +1195,16 @@ export function create_ActivitiesTabProV2() {
                     }, zcodeProbingGifts.value ? '探测中...' : '探测可领礼包'),
                     h('button', {
                       type: 'button',
-                      class: 'btn primary sm',
-                      disabled: Boolean(runningKey.value) || solvingCaptcha.value || enabledAccounts.value.length === 0,
-                      onClick: () => claimZCodeDirect(),
-                    }, runningKey.value.startsWith('daily_claim:') ? '领取中...' : (zcodeManualPlanId.value.trim() ? '按 ID 领取礼包' : '立即探测并领取')),
+                      class: 'btn sm',
+                      disabled: zcodeLoadingRewards.value || enabledAccounts.value.length === 0,
+                      onClick: checkZCodeRewards,
+                    }, zcodeLoadingRewards.value ? '查询中...' : '查奖励中心'),
                   ]),
-                  /* Row 3: Discovered live claimable gifts */
-                  discovered.length > 0
-                    ? h('div', { class: 'row', style: { gap: '6px', 'flex-wrap': 'wrap', 'padding-top': '4px', 'border-top': '1px solid var(--border)' } }, [
+                  h('div', { class: 'text-muted', style: { 'font-size': '11.5px' } }, '签到日活 + 每日/活动/周末礼包已合一，触发安全验证时随签到直接内联拉起官方阿里云滑块核验并领取'),
+                  zcDiscovered.length > 0
+                    ? h('div', { class: 'row', style: { gap: '6px', 'flex-wrap': 'wrap' } }, [
                         h('span', { class: 'text-muted', style: { 'font-size': '11.5px' } }, '发现可领礼包：'),
-                        ...discovered.map((p) => h('div', {
+                        ...zcDiscovered.map((p) => h('div', {
                           key: p.planId,
                           class: 'row',
                           style: { gap: '6px', padding: '3px 8px', border: '1px solid var(--border)', 'border-radius': '6px', background: 'var(--surface)', 'font-size': '11.5px' },
@@ -1125,56 +1215,22 @@ export function create_ActivitiesTabProV2() {
                             type: 'button',
                             class: 'btn primary sm',
                             style: { height: '22px', padding: '0 8px', 'font-size': '11px' },
-                            disabled: Boolean(runningKey.value) || solvingCaptcha.value,
+                            disabled: Boolean(runningKey.value),
                             onClick: () => claimZCodeDirect(p.planId, p.campaignId || ''),
-                          }, '全号领取'),
+                          }, '签到领取'),
                         ])),
                       ])
                     : null,
-                  /* Row 4: Rewards Center Summary (on demand) */
-                  rw
-                    ? h('div', { class: 'row', style: { gap: '8px', 'flex-wrap': 'wrap', 'padding-top': '4px', 'border-top': '1px solid var(--border)', 'font-size': '11.5px' } }, [
-                        h('span', { class: wt(['pill', rw.online ? 'green' : 'slate']) }, rw.online ? '奖励中心在线' : '奖励中心未开活动'),
-                        rw.inviteCode ? h('span', { class: 'mono' }, `邀请码：${rw.inviteCode}`) : null,
-                        h('span', { class: 'text-muted' }, `奖励任务 ${rw.taskCount ?? 0} 项 · 累计奖励记录 ${rw.recordsCount ?? 0} 条`),
+                  zcRw
+                    ? h('div', { class: 'row', style: { gap: '8px', 'flex-wrap': 'wrap', 'font-size': '11.5px' } }, [
+                        h('span', { class: wt(['pill', zcRw.online ? 'green' : 'slate']) }, zcRw.online ? '奖励中心在线' : '奖励中心未开活动'),
+                        zcRw.inviteCode ? h('span', { class: 'mono' }, `邀请码：${zcRw.inviteCode}`) : null,
+                        h('span', { class: 'text-muted' }, `奖励任务 ${zcRw.taskCount ?? 0} 项 · 累计奖励记录 ${zcRw.recordsCount ?? 0} 条`),
                       ])
                     : null,
-                ]);
-              })()
-            : null,
-
-          /* Raccoon Daily Claim Human-in-the-Loop Slider Bar (official Aliyun Captcha v2) */
-          isRaccoon.value && pAct
-            ? h('div', {
-                class: 'panel',
-                style: {
-                  padding: '10px 14px',
-                  'margin-bottom': '10px',
-                  display: 'flex',
-                  'justify-content': 'space-between',
-                  'align-items': 'center',
-                  gap: '10px',
-                  'flex-wrap': 'wrap',
-                  ...(pSum.pending > 0 ? { 'border-color': 'rgba(217, 119, 6, 0.5)', background: 'rgba(254, 243, 199, 0.18)' } : {}),
-                },
-              }, [
-                h('div', { class: 'row', style: { gap: '8px', 'flex-wrap': 'wrap', 'align-items': 'center' } }, [
-                  h('strong', { style: { 'font-size': '12.5px', color: 'var(--ink)' } }, '小浣熊每日积分滑块直领'),
-                  pSum.pending > 0
-                    ? h('span', { class: 'pill amber', style: { 'font-size': '11px' } }, `今日待验证领取 ${pSum.pending} / ${pSum.total} 号`)
-                    : h('span', { class: 'pill green', style: { 'font-size': '11px' } }, `今日全部已领取 (${pSum.done}/${pSum.total})`),
-                  h('span', { class: 'text-muted', style: { 'font-size': '11.5px' } }, '商汤上游已将每日 +500/+300 积分升级为官方阿里云滑块核验，定时任务每日自动探活余额并标记待领，点击右侧按钮逐号弹出官方滑块即刻到账'),
-                ]),
-                pSum.pending > 0
-                  ? h('button', {
-                      type: 'button',
-                      class: 'btn primary sm',
-                      disabled: Boolean(runningKey.value) || pSum.total === 0,
-                      onClick: () => runActivity(pAct, { onlyPending: true }),
-                    }, runningKey.value.startsWith(`${pAct.id}:`) ? '滑块核验领取中...' : `弹出官方滑块逐号领取 (${pSum.pending}号)`)
-                  : null,
-              ])
-            : null,
+                ])
+              : null,
+          ]),
 
           /* Live Running / Retry Banner */
           h('div', { class: 'text-muted', style: { 'font-size': '11.5px', 'margin-bottom': '6px' } },
@@ -1466,13 +1522,13 @@ export function create_ActivitiesTabProV2() {
                   : null,
 
                 /* ── TRACK D: On-Demand Utility / Query Toolbar ── */
-                plan.query.length > 0
+                visibleQueryActs.length > 0
                   ? h('section', { class: 'panel cph-av2-utility-bar' }, [
                       h('div', { class: 'cph-av2-utility-left' }, [
                         h('span', { class: 'pill blue' }, '运维探测'),
                         h('span', { style: { 'font-size': '12.5px', 'font-weight': '600', color: 'var(--ink)' } }, '只读余额与身份工具（按需手动，不混入领奖定时）'),
                       ]),
-                      h('div', { class: 'row', style: { gap: '6px', 'flex-wrap': 'wrap' } }, plan.query.map((q) => {
+                      h('div', { class: 'row', style: { gap: '6px', 'flex-wrap': 'wrap' } }, visibleQueryActs.map((q) => {
                         const actObj = actById.value.get(q.activityId) || { id: q.activityId, name: q.name, _kind: 'query', supportsBatch: true };
                         const busy = runningKey.value === `${q.activityId}:all`;
                         return h('button', {
@@ -1536,7 +1592,7 @@ export function create_ActivitiesTabProV2() {
                                 return h('td', { key: act.id }, [
                                   h('button', {
                                     type: 'button',
-                                    class: wt(['cph-av2-cell-btn', st.state]),
+                                    class: wt(['cph-av2-cell-btn', st.state === 'captcha' ? 'pending' : st.state]),
                                     title: `${acc.name} · ${act.name}：${st.label}${st.detail ? '\n' + st.detail : ''}`,
                                     disabled: Boolean(runningKey.value),
                                     onClick: () => runActivity(act, { accountId: acc.id }),

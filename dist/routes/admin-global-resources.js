@@ -1,6 +1,7 @@
 import { classifyActivity, buildGlobalActivityCatalog, getPrimaryCheckinActivity, isSkippedActivity, isWithinScheduleWindow } from '../core/scheduler/activity-catalog.js';
 import { getDailySuiteActivities } from '../core/scheduler/channel-scheduler.js';
 import { diagnoseAccountStatus, summarizeDiagnoses } from '../core/scheduler/account-diagnosis.js';
+import { zcodeCaptchaPool } from '../channels/zcode-shared/captcha-pool.js';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -625,8 +626,8 @@ export function registerAdminGlobalResourceRoutes(app, deps) {
                 avgTtftMs: 0,
                 avgOutputTps: 0,
             };
-            const todayAct = report.todayByChannel?.[cid] || { totalCount: 0, checkinOk: 0, checkinFail: 0, lastRunAt: null };
-            const hasCheckinActivity = Boolean(pod.meta.activities?.some((a) => a.category === 'checkin'));
+            const todayAct = report.todayByChannel?.[cid] || { totalCount: 0, checkinOk: 0, checkinFail: 0, checkinCaptcha: 0, lastRunAt: null };
+            const hasCheckinActivity = Boolean(pod.meta.activities?.some((a) => classifyActivity(cid, a).scheduleKind === 'daily_checkin'));
             const hasClaimSuite = Boolean(pod.meta.activities?.some((a) => a.category === 'claim' || a.category === 'growth'));
             return {
                 channelId: cid,
@@ -643,6 +644,7 @@ export function registerAdminGlobalResourceRoutes(app, deps) {
                 hasClaimSuite,
                 todayCheckinOk: todayAct.checkinOk,
                 todayCheckinFail: todayAct.checkinFail,
+                todayCheckinCaptcha: todayAct.checkinCaptcha || 0,
                 todayActivityCount: todayAct.totalCount,
                 lastActivityAt: todayAct.lastRunAt,
                 periodStats: report.channelPeriodStats?.[cid] || {
@@ -1058,9 +1060,12 @@ export function registerAdminGlobalResourceRoutes(app, deps) {
         const onlyPending = body.onlyPending !== false && !body.force;
         const includeDailySuite = body.includeDailySuite !== false;
         const results = [];
+        const captchaPending = [];
+        const seenCaptchaKeys = new Set();
         let triggeredChannels = 0;
         let totalSucceeded = 0;
         let totalFailed = 0;
+        let totalCaptchaRequired = 0;
         let skippedAlreadyDone = 0;
         let totalSkipped = 0;
         let totalDeferred = 0;
@@ -1096,6 +1101,7 @@ export function registerAdminGlobalResourceRoutes(app, deps) {
             const enabledAccounts = deps.accountRepo.listByChannel(cid).filter((a) => a.enabled);
             if (!enabledAccounts.length)
                 continue;
+            const accById = new Map(enabledAccounts.map((a) => [a.id, a]));
             const latestByAcc = onlyPending ? (deps.statsRepo.getLatestActivitiesByChannel?.(cid) || {}) : {};
             let channelTriggered = false;
             for (const act of orderedActs) {
@@ -1126,12 +1132,36 @@ export function registerAdminGlobalResourceRoutes(app, deps) {
                     });
                     const okCnt = batchRes.filter(r => r.success && !r.skipped).length;
                     const skipped = batchRes.filter(r => r.skipped).length;
+                    const captchaItems = batchRes.filter(r => !r.success && !r.skipped && (r.data?.captchaRequired || Number(r.data?.code) === 3007));
+                    const captchaCnt = captchaItems.length;
                     const deferred = Math.max(0, targetIds.length - batchRes.length);
-                    const failCnt = batchRes.length - okCnt - skipped;
+                    const failCnt = Math.max(0, batchRes.length - okCnt - skipped - captchaCnt);
                     totalSkipped += skipped;
                     totalDeferred += deferred;
                     totalSucceeded += okCnt;
                     totalFailed += failCnt;
+                    for (const item of captchaItems) {
+                        const d = item.data || {};
+                        const k = `${cid}:${d.activityId || act.id}:${item.accountId}:${d.planId || ''}`;
+                        if (seenCaptchaKeys.has(k)) continue;
+                        seenCaptchaKeys.add(k);
+                        totalCaptchaRequired++;
+                        captchaPending.push({
+                            channelId: cid,
+                            channelName: pod.meta.name,
+                            activityId: d.activityId || act.id,
+                            activityName: act.name,
+                            accountId: item.accountId,
+                            accountName: item.accountName || accById.get(item.accountId)?.name || item.accountId,
+                            code: Number(d.code || 0) || undefined,
+                            planId: d.planId ? String(d.planId) : undefined,
+                            planName: d.planName ? String(d.planName) : undefined,
+                            campaignId: d.campaignId ? String(d.campaignId) : undefined,
+                            points: Number(d.points || 0) || undefined,
+                            captchaConfig: d.captchaConfig || null,
+                            message: item.message || '',
+                        });
+                    }
                     results.push({
                         channelId: cid,
                         channelName: pod.meta.name,
@@ -1139,8 +1169,44 @@ export function registerAdminGlobalResourceRoutes(app, deps) {
                         activityName: act.name,
                         total: batchRes.length, skipped, deferred,
                         succeeded: okCnt,
+                        captchaRequired: captchaCnt,
                         failed: failCnt,
                     });
+                }
+            }
+            if (cid === 'zcode-cn' || cid === 'zcode-intl') {
+                const region = cid === 'zcode-intl' ? 'intl' : 'cn';
+                const persisted = zcodeCaptchaPool.getPendingClaims(region).filter((p) => p.channelId === cid);
+                const cachedCfg = zcodeCaptchaPool.getConfig(region) || null;
+                for (const p of persisted) {
+                    const actId = p.activityId || 'daily_claim';
+                    const actSpec = (pod.meta.activities || []).find((a) => a.id === actId) || checkinAct;
+                    for (const accId of p.accountIds || []) {
+                        const acc = accById.get(accId);
+                        if (!acc) continue;
+                        const k = `${cid}:${actId}:${accId}:${p.planId || ''}`;
+                        if (seenCaptchaKeys.has(k)) continue;
+                        seenCaptchaKeys.add(k);
+                        if (!channelTriggered) {
+                            channelTriggered = true;
+                            triggeredChannels++;
+                        }
+                        totalCaptchaRequired++;
+                        captchaPending.push({
+                            channelId: cid,
+                            channelName: pod.meta.name,
+                            activityId: actId,
+                            activityName: actSpec?.name || actId,
+                            accountId: accId,
+                            accountName: acc.name || accId,
+                            code: 3007,
+                            planId: p.planId ? String(p.planId) : undefined,
+                            planName: p.planName ? String(p.planName) : undefined,
+                            campaignId: p.campaignId ? String(p.campaignId) : undefined,
+                            captchaConfig: cachedCfg,
+                            message: `待验证礼包 [${p.planName || p.planId}]`,
+                        });
+                    }
                 }
             }
         }
@@ -1149,7 +1215,9 @@ export function registerAdminGlobalResourceRoutes(app, deps) {
             triggeredChannels,
             totalSucceeded,
             totalFailed,
+            totalCaptchaRequired,
             skippedAlreadyDone, totalSkipped, totalDeferred,
+            captchaPending,
             results,
         };
     });

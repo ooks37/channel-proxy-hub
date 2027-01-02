@@ -341,8 +341,28 @@ export function registerAdminAiAssistantRoutes(app, deps) {
             ...(accountIds && accountIds.length > 0 ? { onlyAccountIds: accountIds } : {}),
             onlyPending,
         });
-        const succeeded = results.filter((r) => r.success).length;
-        const failed = results.length - succeeded;
+        const succeeded = results.filter((r) => r.success && !r.skipped).length;
+        const skipped = results.filter((r) => r.skipped).length;
+        const captchaItems = results.filter((r) => !r.success && !r.skipped && (r.data?.captchaRequired || Number(r.data?.code) === 3007));
+        const failed = Math.max(0, results.length - succeeded - skipped - captchaItems.length);
+        const captchaPending = captchaItems.map((r) => {
+            const d = r.data || {};
+            return {
+                channelId,
+                channelName: pod.meta.name,
+                activityId: d.activityId || activityId,
+                activityName: actSpec.name,
+                accountId: r.accountId,
+                accountName: r.accountName || r.accountId,
+                code: Number(d.code || 0) || undefined,
+                planId: d.planId ? String(d.planId) : undefined,
+                planName: d.planName ? String(d.planName) : undefined,
+                campaignId: d.campaignId ? String(d.campaignId) : undefined,
+                points: Number(d.points || 0) || undefined,
+                captchaConfig: d.captchaConfig || null,
+                message: r.message || '',
+            };
+        });
         return {
             ok: true,
             channelId,
@@ -353,11 +373,16 @@ export function registerAdminAiAssistantRoutes(app, deps) {
             onlyPending,
             executedCount: results.length,
             succeeded,
+            skipped,
+            captchaRequired: captchaPending.length,
             failed,
+            captchaPending,
             results: results.slice(0, 30).map((r) => ({
                 accountId: r.accountId,
                 accountName: r.accountName,
                 success: r.success,
+                skipped: Boolean(r.skipped),
+                captchaRequired: Boolean(r.data?.captchaRequired || Number(r.data?.code) === 3007),
                 message: r.message,
                 rewardSummary: r.rewardSummary || null,
             })),

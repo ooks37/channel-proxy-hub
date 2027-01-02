@@ -531,7 +531,7 @@ export function createRaccoonChannel(transport) {
                     return {
                         success: false,
                         alreadyCompleted: false,
-                        message: `小浣熊每日 +${dpcPoints} 积分已升级为官方阿里云滑块核验领取，请在活动面板点击执行完成滑块验证${avail !== null ? `（当前余额 ${avail}）` : ''}`,
+                        message: `小浣熊每日 +${dpcPoints} 积分需完成官方阿里云滑块核验，请直接点击「签到」内联完成滑块领取${avail !== null ? `（当前余额 ${avail}）` : ''}`,
                         quotaUpdate: avail !== null ? {
                             remain: avail,
                             remainKnown: true,

@@ -7,6 +7,22 @@ All notable releases of **Channel Proxy Hub** follow [Semantic Versioning](https
 
 ---
 
+## [v1.41.0] — 2027-01-02
+
+### 全站滑块核验彻底并入签到主流程（取消所有独立拆分的滑块/验证池入口）
+
+- **统一内联滑块签到引擎 (`web/overlays/cph-activities-v2.js`)**：
+  - 新增并挂载共享引擎 `extractCaptchaTasks` 与 `resolveCheckinCaptchas` 至 `globalThis.__CPH_RUNTIME__`，统一处理单号、批量、单专区日常套件及全站一键签到触发的官方阿里云滑块核验（ZCode 保留无痕优先 + 3007 重试，小浣熊等采用官方 `verify` 回调 + 1000201 自动重滑，多号顺序间隔防弹窗 DOM 碰撞，支持 Esc 中止）。
+  - **彻底移除所有拆分出来的独立滑块验证面板与按钮**：删除小浣熊独立「小浣熊每日积分滑块直领」卡片与「弹出官方滑块逐号领取」按钮，删除 ZCode 独立「ZCode 礼包直领与验证池」卡片、「验证池 N 枚」、「+1 预存验证」、「连续验证补领全部」以及「运维探测」中的独立 `get_captcha_config` 按钮；将 ZCode 可选礼包参数与探测紧凑合入「今日签到」主面板，点击任意签到按钮即一站式完成签到并在需要时直接内联弹出官方滑块。
+  - 修复待滑块账号在矩阵与卡片中被误归为红色「今日失败 / ✗ 签到」的问题，改为中性琥珀色「待滑块」状态，点击即内联核验并归绿。
+- **全站所有签到入口全面贯通内联滑块核验 (`web/overlays/cph-pro-views.js`, `web/overlays/cph-pod-studios.js`, `web/release/index-BFEKiyvp.js`)**：
+  - 首页总览「一键签到领礼包 / 一键补签未签专区」、积分中心「一键签到领礼包」、反代专区列表「一键签到领礼包」、单渠道「定时签到与续航调度」卡片新增单专区「签到」按钮、专区「账号与代理」单行「签到」与勾选「批量签到」（同步修复 ZCode 账号表主签到误走 `report_activation` 改为直走 `daily_claim`）、专区「签到与活动」全量/补签/一键签到领礼包/日常套件/打卡矩阵，以及「AI 活动助手」执行卡片全部直连 `resolveCheckinCaptchas`。
+- **后端统一透出 `captchaPending` 与今日签到统计去重 (`src/routes/admin-global-resources.js`, `src/routes/admin-channel-activities.js`, `src/routes/admin-channels.js`, `src/routes/admin-ai-assistant.js`, `src/db/repos/stats-repo.js`)**：
+  - `POST /api/global/run-checkins`、`POST /api/channels/:channelId/activities/run-daily-all`、`run-suite` 与 `POST /api/assistant/execute-action` 统一返回去重后的 `captchaPending[]` 与 `totalCaptchaRequired`（不再将待滑块计入失败，同时自动纳入 ZCode SQLite 持久化待领队列）。
+  - 升级 `StatsRepo.getTodayActivitySummaryByChannel` 纳入 ZCode `daily_claim`、按账号当日最新状态去重并分离 `checkinCaptcha` 与 `checkinFail`，完成滑块签到后总览立即转为绿色「✓ 已签」。
+
+---
+
 ## [v1.40.1] — 2027-01-02
 
 ### 修复 PhanthyWork 桌面端推理伪装（消除 402 CLI 拦截）、Trae U002 风控识别与跨上下文分层阈值

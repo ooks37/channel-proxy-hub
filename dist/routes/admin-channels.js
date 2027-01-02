@@ -548,6 +548,7 @@ export function registerAdminChannelRoutes(app, deps) {
                     hasCheckinActivity: Boolean(pod.meta.activities?.some((a) => classifyActivity(cid, a).scheduleKind === 'daily_checkin')),
                     todayCheckinOk: todayActs[cid]?.checkinOk ?? 0,
                     todayCheckinFail: todayActs[cid]?.checkinFail ?? 0,
+                    todayCheckinCaptcha: todayActs[cid]?.checkinCaptcha ?? 0,
                     issueCounts,
                     activeCooldownCount: accounts.reduce((sum, a) => {
                         const mc = activeModelCooldowns[a.id]?.length ?? 0;

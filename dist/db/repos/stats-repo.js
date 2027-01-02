@@ -1932,25 +1932,48 @@ export class StatsRepo {
         const { dayKey: todayKey } = beijingDateParts(now);
         const todayStartMs = new Date(`${todayKey}T00:00:00+08:00`).getTime();
         const rows = this.db
-            .prepare(`SELECT channel_id,
-                COUNT(*) as total_cnt,
-                SUM(CASE WHEN success = 1 THEN 1 ELSE 0 END) as ok_cnt,
-                SUM(CASE WHEN success = 1 AND (activity_id LIKE '%checkin%' OR activity_id = 'report_activation') THEN 1 ELSE 0 END) as checkin_ok,
-                SUM(CASE WHEN success = 0 AND (activity_id LIKE '%checkin%' OR activity_id = 'report_activation') THEN 1 ELSE 0 END) as checkin_fail,
-                MAX(created_at) as last_run_at
+            .prepare(`SELECT channel_id, account_id, activity_id, success, raw_detail_json, created_at
          FROM channel_activity_logs
          WHERE created_at >= ?
-         GROUP BY channel_id`)
+         ORDER BY created_at ASC, id ASC`)
             .all(todayStartMs);
         const out = {};
+        const latestCheckinByChAcc = new Map();
         for (const r of rows) {
-            out[String(r.channel_id)] = {
-                totalCount: Number(r.total_cnt ?? 0),
-                successCount: Number(r.ok_cnt ?? 0),
-                checkinOk: Number(r.checkin_ok ?? 0),
-                checkinFail: Number(r.checkin_fail ?? 0),
-                lastRunAt: r.last_run_at != null ? Number(r.last_run_at) : null,
-            };
+            const cid = String(r.channel_id);
+            if (!out[cid]) {
+                out[cid] = { totalCount: 0, successCount: 0, checkinOk: 0, checkinFail: 0, checkinCaptcha: 0, lastRunAt: null };
+            }
+            const cur = out[cid];
+            cur.totalCount++;
+            const ok = Number(r.success) === 1;
+            if (ok) cur.successCount++;
+            const ts = r.created_at != null ? Number(r.created_at) : null;
+            if (ts != null && (cur.lastRunAt == null || ts > cur.lastRunAt)) cur.lastRunAt = ts;
+            const actId = String(r.activity_id || '');
+            const isCheckin = actId !== 'get_activity_status' && (actId.includes('checkin') || actId === 'daily_claim' || actId === 'report_activation');
+            if (isCheckin) {
+                const key = `${cid}::${String(r.account_id || '')}`;
+                const prev = latestCheckinByChAcc.get(key);
+                // Prefer primary daily_claim over legacy report_activation on ZCode; otherwise latest row wins
+                if (!prev || prev.actId !== 'daily_claim' || actId === 'daily_claim') {
+                    latestCheckinByChAcc.set(key, { cid, actId, ok, rawJson: r.raw_detail_json });
+                }
+            }
+        }
+        for (const entry of latestCheckinByChAcc.values()) {
+            const cur = out[entry.cid];
+            if (!cur) continue;
+            if (entry.ok) {
+                cur.checkinOk++;
+            } else {
+                const raw = safeJsonParse(entry.rawJson, null);
+                if (raw?.captchaRequired || Number(raw?.code) === 3007) {
+                    cur.checkinCaptcha++;
+                } else if (!raw?.windowNotOpen && !raw?.skipped && !raw?.inProgress) {
+                    cur.checkinFail++;
+                }
+            }
         }
         return out;
     }

@@ -1,13 +1,26 @@
-import { quotaLines, quotaWindow } from './cph-quota-windows.js?v=1.40.1';
-import { AddRoute } from './cph-add-route.js?v=1.40.1';
-import { healthPanel } from './cph-update-health.js?v=1.40.1';
-import { createVisibility } from './cph-visibility.js?v=1.40.1';
+import { quotaLines, quotaWindow } from './cph-quota-windows.js?v=1.41.0';
+import { AddRoute } from './cph-add-route.js?v=1.41.0';
+import { healthPanel } from './cph-update-health.js?v=1.41.0';
+import { createVisibility } from './cph-visibility.js?v=1.41.0';
 /* Auto-compiled via @vue/compiler-sfc 3.5.46 */
-import { create_CreditTokenRatioTab } from './cph-ratio-calc.js?v=1.40.1';
-export { create_GlobalRouterView } from './cph-router-pro.js?v=1.40.1';
+import { create_CreditTokenRatioTab } from './cph-ratio-calc.js?v=1.41.0';
+export { create_GlobalRouterView } from './cph-router-pro.js?v=1.41.0';
 // ── Shared UX helpers (single source for version / units / danger confirms / skeleton / pager) ──
-function checkinOutcome(res) {
-  return `本次成功 ${res.totalSucceeded || 0} · 今日已完成 ${res.skippedAlreadyDone || 0} · 无活动或不适用 ${res.totalSkipped || 0} · 暂缓 ${res.totalDeferred || 0} · 失败 ${res.totalFailed || 0}`;
+function checkinOutcome(res, capOut = null) {
+  const capOk = Number(capOut?.succeeded || 0);
+  const capFail = Number(capOut?.failed || 0);
+  const totalCap = Number(res?.totalCaptchaRequired || (Array.isArray(res?.captchaPending) ? res.captchaPending.length : 0) || 0);
+  const capRemaining = capOut ? Math.max(0, totalCap - capOk - capFail) : totalCap;
+  const succeeded = Number(res?.totalSucceeded || 0) + capOk;
+  const failed = Number(res?.totalFailed || 0) + capFail;
+  const parts = [
+    `本次成功 ${succeeded}`,
+    `今日已完成 ${res?.skippedAlreadyDone || 0}`,
+    `无活动或不适用 ${res?.totalSkipped || 0}`,
+  ];
+  if (capRemaining > 0) parts.push(`待滑块验证 ${capRemaining}`);
+  parts.push(`暂缓 ${res?.totalDeferred || 0}`, `失败 ${failed}`);
+  return parts.join(' · ');
 }
 
 const CPH_APP_VERSION = new URL(import.meta.url).searchParams.get('v') || globalThis.__CPH_BUNDLE_VER__ || '—';
@@ -199,6 +212,7 @@ const rankingTab = ref('models');
 const channelTableScope = ref('follow');
 const autoRefreshSec = ref(0);
 const runningCheckins = ref(false);
+const checkingChannelId = ref('');
 const togglingAutoCid = ref('');
 
 let trendChart = null;
@@ -992,13 +1006,44 @@ async function runAllCheckins() {
       body: JSON.stringify({ onlyPending: true }),
       timeoutMs: 90000,
     });
-    emit('notify', checkinOutcome(res));
+    let capOut = null;
+    if (Array.isArray(res?.captchaPending) && res.captchaPending.length > 0 && typeof rt().resolveCheckinCaptchas === 'function') {
+      capOut = await rt().resolveCheckinCaptchas(res.captchaPending, {
+        notify: (m, l) => emit('notify', m, l),
+      });
+    }
+    emit('notify', checkinOutcome(res, capOut), (Number(res?.totalFailed || 0) + Number(capOut?.failed || 0)) > 0 ? 'warn' : 'success');
     await loadOverview(true);
     emit('refresh-sidebar');
   } catch (err) {
     emit('notify', err?.message || '全站补签失败', 'error');
   } finally {
     runningCheckins.value = false;
+  }
+}
+
+async function runChannelCheckinNow(ch) {
+  if (!ch || checkingChannelId.value || runningCheckins.value) return;
+  checkingChannelId.value = ch.channelId;
+  try {
+    const res = await rt().apiFetch('/api/global/run-checkins', {
+      method: 'POST',
+      body: JSON.stringify({ channelIds: [ch.channelId], onlyPending: true }),
+      timeoutMs: 90000,
+    });
+    let capOut = null;
+    if (Array.isArray(res?.captchaPending) && res.captchaPending.length > 0 && typeof rt().resolveCheckinCaptchas === 'function') {
+      capOut = await rt().resolveCheckinCaptchas(res.captchaPending, {
+        notify: (m, l) => emit('notify', m, l),
+      });
+    }
+    emit('notify', `[${ch.name}] ${checkinOutcome(res, capOut)}`, (Number(res?.totalFailed || 0) + Number(capOut?.failed || 0)) > 0 ? 'warn' : 'success');
+    await loadOverview(true);
+    emit('refresh-sidebar');
+  } catch (err) {
+    emit('notify', `[${ch.name}] 签到失败：${err?.message || err}`, 'error');
+  } finally {
+    checkingChannelId.value = '';
   }
 }
 
@@ -1322,7 +1367,7 @@ onUnmounted(() => {
   disposeCharts();
 });
 
-const __returned__ = { podVis, visibleChannels, podVisItems, hideBlocked429Preview, deduplicateLogs, logLimit, liveLogs, liveLogsTotal, liveLogsLoading, liveStreaming, liveLastUpdatedAt, detailTab, hasActiveLogFilters, logTotalCount, logTotalPages, logCurrentPage, liveStats, fmtShortTime, fmtShortDate, fmtCompactTok, fmtMs, fmtStrategy, loadLiveLogs, onSearchInput, clearAllFilters, setQuickFilter, changeLogLimit, goFirstLogPage, copyDetailText, CreditTokenRatioTab, selectedPeriod, analyticsChannelId, intradayMode, historyGranularity, rankingTab, channelTableScope, periodsInfo, pMeta, pToday, pYesterday, pWeek, pLast7d, pPrev7d, pMonth, pPrevMonth, pPrevMonthSame, scopedOv, fmtTok, deltaBadge, monthDailyAvgTokens, monthProjectedTokens, PERIOD_LABELS, activePeriodLabel, setGlobalPeriod, effectiveChannelScope, getChannelMetrics, sortedPeriodChannels, maxRankModelTok, maxRankKeyTok, maxRankChTok, srv, runningProactive, copiedHomeEp, fmtBytes, fmtDuration, fmtRelTime, usageTone, goHash, copyHomeV1, triggerProactiveRefresh, sortedChannels, recentPreview, podActiveCount, capiTotalCount, VALID_TABS, LOG_LIMIT, CphIcon, emit, parseHashTab, activeTab, data, loading, errorMsg, syncingQuotas, savingSettings, settingsDirty, syncStickyToChannels, clearRetryOverridesOnSave, detailRow, openDetailRow, inFlightList, logOffset, nowTick, filters, inlineSettings, trendEl, dailyEl, cacheChartEl, creditChartEl, creditChartMode, creditChannelFilter, creditSort, filteredAccountList, automationChannels, autoRefreshSec, runningCheckins, togglingAutoCid, runAllCheckins, toggleChannelAutoCheckin, copyCurlReplay, get trendChart() { return trendChart }, set trendChart(v) { trendChart = v }, get dailyChart() { return dailyChart }, set dailyChart(v) { dailyChart = v }, get cacheChart() { return cacheChart }, set cacheChart(v) { cacheChart = v }, get secTimer() { return secTimer }, set secTimer(v) { secTimer = v }, rt, fmtNum, brand, expiryInfo, rowTps, fmtDebug, pct, fmtCredits, fmtTime, parseTrace, ov, channelsCount, stickyList, cooldownList, modelList, accountList, apiKeyList, logRows, failoverInfo, globalRetryNum, SUB_TABS, switchTab, disposeCharts, resizeCharts, CHART_TOOLTIP_STYLE, renderCharts, loadOverview, resetLogQuery, pageLogs, refreshInFlight, abortInFlight, syncAllQuotas, saveInlineSettings, cacheStats, evictSticky, clearAllSticky, clearResponseCache, clearCooldown, exportLogs, clearLogs, onHashChange, ref, computed, watch, onMounted, onUnmounted, nextTick }
+const __returned__ = { podVis, visibleChannels, podVisItems, hideBlocked429Preview, deduplicateLogs, logLimit, liveLogs, liveLogsTotal, liveLogsLoading, liveStreaming, liveLastUpdatedAt, detailTab, hasActiveLogFilters, logTotalCount, logTotalPages, logCurrentPage, liveStats, fmtShortTime, fmtShortDate, fmtCompactTok, fmtMs, fmtStrategy, loadLiveLogs, onSearchInput, clearAllFilters, setQuickFilter, changeLogLimit, goFirstLogPage, copyDetailText, CreditTokenRatioTab, selectedPeriod, analyticsChannelId, intradayMode, historyGranularity, rankingTab, channelTableScope, periodsInfo, pMeta, pToday, pYesterday, pWeek, pLast7d, pPrev7d, pMonth, pPrevMonth, pPrevMonthSame, scopedOv, fmtTok, deltaBadge, monthDailyAvgTokens, monthProjectedTokens, PERIOD_LABELS, activePeriodLabel, setGlobalPeriod, effectiveChannelScope, getChannelMetrics, sortedPeriodChannels, maxRankModelTok, maxRankKeyTok, maxRankChTok, srv, runningProactive, copiedHomeEp, fmtBytes, fmtDuration, fmtRelTime, usageTone, goHash, copyHomeV1, triggerProactiveRefresh, sortedChannels, recentPreview, podActiveCount, capiTotalCount, VALID_TABS, LOG_LIMIT, CphIcon, emit, parseHashTab, activeTab, data, loading, errorMsg, syncingQuotas, savingSettings, settingsDirty, syncStickyToChannels, clearRetryOverridesOnSave, detailRow, openDetailRow, inFlightList, logOffset, nowTick, filters, inlineSettings, trendEl, dailyEl, cacheChartEl, creditChartEl, creditChartMode, creditChannelFilter, creditSort, filteredAccountList, automationChannels, autoRefreshSec, runningCheckins, checkingChannelId, togglingAutoCid, runAllCheckins, runChannelCheckinNow, toggleChannelAutoCheckin, copyCurlReplay, get trendChart() { return trendChart }, set trendChart(v) { trendChart = v }, get dailyChart() { return dailyChart }, set dailyChart(v) { dailyChart = v }, get cacheChart() { return cacheChart }, set cacheChart(v) { cacheChart = v }, get secTimer() { return secTimer }, set secTimer(v) { secTimer = v }, rt, fmtNum, brand, expiryInfo, rowTps, fmtDebug, pct, fmtCredits, fmtTime, parseTrace, ov, channelsCount, stickyList, cooldownList, modelList, accountList, apiKeyList, logRows, failoverInfo, globalRetryNum, SUB_TABS, switchTab, disposeCharts, resizeCharts, CHART_TOOLTIP_STYLE, renderCharts, loadOverview, resetLogQuery, pageLogs, refreshInFlight, abortInFlight, syncAllQuotas, saveInlineSettings, cacheStats, evictSticky, clearAllSticky, clearResponseCache, clearCooldown, exportLogs, clearLogs, onHashChange, ref, computed, watch, onMounted, onUnmounted, nextTick }
 Object.defineProperty(__returned__, '__isScriptSetup', { enumerable: false, value: true })
 return __returned__
 }
@@ -2667,18 +2712,27 @@ function __render__(_ctx, _cache, $props, $setup, $data, $options) {
                                     _createElementVNode("span", { style: {"font-size":"13px"} }, _toDisplayString(ch.name), 1)
                                   ]),
                                   _createElementVNode("span", {
-                                    class: _normalizeClass(["pill", ch.todayCheckinFail > 0 ? "red" : ch.todayCheckinOk > 0 ? "green" : ch.autoCheckinEnabled ? "blue" : "amber"])
-                                  }, _toDisplayString(ch.todayCheckinFail > 0 ? "失败 " + ch.todayCheckinFail : ch.todayCheckinOk > 0 ? "✓ 已签 " + ch.todayCheckinOk + " 号" : ch.autoCheckinEnabled ? "待到点" : "未开定时"), 3)
+                                    class: _normalizeClass(["pill", ch.todayCheckinFail > 0 ? "red" : ch.todayCheckinCaptcha > 0 ? "amber" : ch.todayCheckinOk > 0 ? "green" : ch.autoCheckinEnabled ? "blue" : "amber"])
+                                  }, _toDisplayString(ch.todayCheckinFail > 0 ? "失败 " + ch.todayCheckinFail : ch.todayCheckinCaptcha > 0 ? "待滑块 " + ch.todayCheckinCaptcha : ch.todayCheckinOk > 0 ? "✓ 已签 " + ch.todayCheckinOk + " 号" : ch.autoCheckinEnabled ? "待到点" : "未开定时"), 3)
                                 ]),
                                 _createElementVNode("div", { class: "row", style: {"justify-content":"space-between","font-size":"11.5px","color":"var(--muted)"} }, [
                                   _createElementVNode("span", { class: "mono" }, "Cron: " + _toDisplayString(ch.checkinCron) + " · " + _toDisplayString(ch.enabledAccountCount) + " 号", 1),
-                                  _createElementVNode("button", {
-                                    type: "button",
-                                    class: _normalizeClass(["btn sm", ch.autoCheckinEnabled ? "success" : "primary"]),
-                                    style: {"height":"24px","padding":"0 9px","font-size":"11px"},
-                                    disabled: $setup.togglingAutoCid === ch.channelId,
-                                    onClick: () => $setup.toggleChannelAutoCheckin(ch)
-                                  }, _toDisplayString(ch.autoCheckinEnabled ? "已开 · 停用" : "开启定时"), 3)
+                                  _createElementVNode("div", { class: "row", style: {"gap":"5px"} }, [
+                                    _createElementVNode("button", {
+                                      type: "button",
+                                      class: "btn sm",
+                                      style: {"height":"24px","padding":"0 8px","font-size":"11px"},
+                                      disabled: $setup.checkingChannelId === ch.channelId || $setup.runningCheckins,
+                                      onClick: () => $setup.runChannelCheckinNow(ch)
+                                    }, _toDisplayString($setup.checkingChannelId === ch.channelId ? "签到中..." : "签到"), 3),
+                                    _createElementVNode("button", {
+                                      type: "button",
+                                      class: _normalizeClass(["btn sm", ch.autoCheckinEnabled ? "success" : "primary"]),
+                                      style: {"height":"24px","padding":"0 9px","font-size":"11px"},
+                                      disabled: $setup.togglingAutoCid === ch.channelId,
+                                      onClick: () => $setup.toggleChannelAutoCheckin(ch)
+                                    }, _toDisplayString(ch.autoCheckinEnabled ? "已开 · 停用" : "开启定时"), 3)
+                                  ])
                                 ])
                               ], 2));
                             }), 128))
@@ -6639,7 +6693,21 @@ export function create_ActivitiesTabPro() {
             body: JSON.stringify(body),
             timeoutMs: 120000,
           });
-          if (res.batch) {
+          const capTasks = typeof R.extractCaptchaTasks === 'function'
+            ? R.extractCaptchaTasks(res, {
+                channelId: props.channelMeta.id,
+                channelName: props.channelMeta.name,
+                activityId: act.id,
+                activityName: act.name,
+                accountId: opts.accountId || '',
+              })
+            : [];
+          if (capTasks.length > 0 && typeof R.resolveCheckinCaptchas === 'function') {
+            const capOut = await R.resolveCheckinCaptchas(capTasks, { notify: (m, l) => emit('notify', m, l) });
+            const preOk = res.batch ? (res.results || []).filter((x) => x.success && !x.skipped).length : 0;
+            const totalCnt = res.batch ? Math.max((res.results || []).length, capTasks.length) : 1;
+            emit('notify', `[${act.name}] 签到与滑块核验完成：成功 ${preOk + capOut.succeeded} / ${totalCnt}`, (preOk + capOut.succeeded) > 0 ? 'success' : 'warn');
+          } else if (res.batch) {
             const list = Array.isArray(res.results) ? res.results : [];
             const ok = list.filter((x) => x.success).length;
             const fail = list.length - ok;
@@ -7195,6 +7263,12 @@ export function create_AiAssistantView() {
             timeoutMs: 120000,
             body: JSON.stringify(action),
           });
+          let capOut = null;
+          if (action.type === 'run_activity' && Array.isArray(res?.captchaPending) && res.captchaPending.length > 0 && typeof R.resolveCheckinCaptchas === 'function') {
+            capOut = await R.resolveCheckinCaptchas(res.captchaPending, { notify: (m, l) => emit('notify', m, l) });
+            res.succeeded = Number(res.succeeded || 0) + Number(capOut.succeeded || 0);
+            res.failed = Number(res.failed || 0) + Number(capOut.failed || 0);
+          }
           action._result = res;
           if (action.type === 'configure_schedule') {
             emit('notify', `已固化定时任务：${action.channelName} / ${action.activityName} (${action.cron})`);
@@ -8567,7 +8641,13 @@ export function create_CreditsHubView() {
             body: JSON.stringify({ onlyPending: true }),
             timeoutMs: 90000,
           });
-          emit('notify', checkinOutcome(res));
+          let capOut = null;
+          if (Array.isArray(res?.captchaPending) && res.captchaPending.length > 0 && typeof R.resolveCheckinCaptchas === 'function') {
+            capOut = await R.resolveCheckinCaptchas(res.captchaPending, {
+              notify: (m, l) => emit('notify', m, l),
+            });
+          }
+          emit('notify', checkinOutcome(res, capOut), (Number(res?.totalFailed || 0) + Number(capOut?.failed || 0)) > 0 ? 'warn' : 'success');
           await loadData(true);
           emit('refresh-sidebar');
         } catch (err) {
@@ -8628,7 +8708,7 @@ export function create_CreditsHubView() {
                 h('div', { class: 'header-actions' }, [
                   h('button', { type: 'button', class: 'btn sm', disabled: runningCheckins.value, onClick: runAllCheckins }, [
                     h(R.Icon, { name: 'check', size: 14 }),
-                    runningCheckins.value ? ' 补签中...' : ' 一键补签',
+                    runningCheckins.value ? ' 签到领礼包中...' : ' 一键签到领礼包',
                   ]),
                   h('button', { type: 'button', class: 'btn sm', disabled: syncingQuotas.value, onClick: syncAllQuotas }, [
                     h(R.Icon, { name: 'gift', size: 14 }),

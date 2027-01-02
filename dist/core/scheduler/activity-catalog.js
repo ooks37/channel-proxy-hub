@@ -186,7 +186,7 @@ const ACTIVITY_CLASSIFICATION = {
             scheduleKind: 'daily_checkin',
             frequency: 'daily',
             frequencyLabel: '每日签到',
-            windowHint: '每日桌面隐形日活签到与流水核验，建议 09:15 自动执行',
+            windowHint: '每日积分签到（+500/+300 积分）；点击签到自动内联拉起官方阿里云滑块核验并核对账单余额，定时任务每日自动探活余额并标记待签',
             recommendedCron: '15 9 * * *',
             isPrimaryCheckin: true,
         },

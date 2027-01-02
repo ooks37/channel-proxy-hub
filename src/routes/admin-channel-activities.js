@@ -2,6 +2,7 @@ import { classifyActivity, isSkippedActivity } from '../core/scheduler/activity-
 import { beforeActivitySend, isNonFatalActivityMessage, isActivityAuthFailure } from '../core/scheduler/channel-scheduler.js';
 import { redactProxyUrl } from '../core/egress/proxy-agent-factory.js';
 import { sanitizeDiagnosticMessage } from '../core/scheduler/account-diagnosis.js';
+import { zcodeCaptchaPool } from '../channels/zcode-shared/captcha-pool.js';
 
 export function registerAdminChannelActivityRoutes(app, deps, helpers) {
     const { assertChannelId, mergeQuotaDetail, refreshAccountLocked } = helpers;
@@ -162,16 +163,84 @@ export function registerAdminChannelActivityRoutes(app, deps, helpers) {
         const res = deps.scheduler.applyRecommendedSchedules(channelId);
         return { ok: true, ...res };
     });
+    const collectCaptchaPendingFromSteps = (channelId, pod, steps, filterAccIds = null) => {
+        const out = [];
+        const seen = new Set();
+        const enabledAccs = deps.accountRepo.listByChannel(channelId).filter((a) => a.enabled);
+        const accById = new Map(enabledAccs.map((a) => [a.id, a]));
+        const filterSet = filterAccIds && filterAccIds.length > 0 ? new Set(filterAccIds) : null;
+        for (const step of steps || []) {
+            for (const r of step.results || []) {
+                if (r.success || r.skipped) continue;
+                const d = r.data || {};
+                if (!d.captchaRequired && Number(d.code) !== 3007) continue;
+                const actId = d.activityId || step.activityId;
+                const key = `${channelId}:${actId}:${r.accountId}:${d.planId || ''}`;
+                if (seen.has(key)) continue;
+                seen.add(key);
+                out.push({
+                    channelId,
+                    channelName: pod.meta.name,
+                    activityId: actId,
+                    activityName: step.activityName || actId,
+                    accountId: r.accountId,
+                    accountName: r.accountName || accById.get(r.accountId)?.name || r.accountId,
+                    code: Number(d.code || 0) || undefined,
+                    planId: d.planId ? String(d.planId) : undefined,
+                    planName: d.planName ? String(d.planName) : undefined,
+                    campaignId: d.campaignId ? String(d.campaignId) : undefined,
+                    points: Number(d.points || 0) || undefined,
+                    captchaConfig: d.captchaConfig || null,
+                    message: r.message || '',
+                });
+            }
+        }
+        if (channelId === 'zcode-cn' || channelId === 'zcode-intl') {
+            const region = channelId === 'zcode-intl' ? 'intl' : 'cn';
+            const persisted = zcodeCaptchaPool.getPendingClaims(region).filter((p) => p.channelId === channelId);
+            const cachedCfg = zcodeCaptchaPool.getConfig(region) || null;
+            for (const p of persisted) {
+                const actId = p.activityId || 'daily_claim';
+                const actSpec = (pod.meta.activities || []).find((a) => a.id === actId);
+                for (const accId of p.accountIds || []) {
+                    if (filterSet && !filterSet.has(accId)) continue;
+                    const acc = accById.get(accId);
+                    if (!acc) continue;
+                    const key = `${channelId}:${actId}:${accId}:${p.planId || ''}`;
+                    if (seen.has(key)) continue;
+                    seen.add(key);
+                    out.push({
+                        channelId,
+                        channelName: pod.meta.name,
+                        activityId: actId,
+                        activityName: actSpec?.name || actId,
+                        accountId: accId,
+                        accountName: acc.name || accId,
+                        code: 3007,
+                        planId: p.planId ? String(p.planId) : undefined,
+                        planName: p.planName ? String(p.planName) : undefined,
+                        campaignId: p.campaignId ? String(p.campaignId) : undefined,
+                        captchaConfig: cachedCfg,
+                        message: `待验证礼包 [${p.planName || p.planId}]`,
+                    });
+                }
+            }
+        }
+        return out;
+    };
     app.post('/api/channels/:channelId/activities/run-suite', async (req, reply) => {
         const channelId = assertChannelId(req, reply);
         if (!channelId) return;
+        const pod = deps.registry[channelId];
         const steps = await deps.scheduler.runDailySuite(channelId, { isScheduled: false });
         activityPreviewCache.delete(channelId);
-        return { channelId, steps };
+        const captchaPending = collectCaptchaPendingFromSteps(channelId, pod, steps);
+        return { channelId, steps, captchaPending };
     });
     app.post('/api/channels/:channelId/activities/run-daily-all', async (req, reply) => {
         const channelId = assertChannelId(req, reply);
         if (!channelId) return;
+        const pod = deps.registry[channelId];
         const body = req.body || {};
         const onlyPending = body.onlyPending !== false && !body.force;
         const accountIds = Array.isArray(body.accountIds) ? body.accountIds.map((x) => String(x || '').trim()).filter(Boolean) : undefined;
@@ -181,7 +250,8 @@ export function registerAdminChannelActivityRoutes(app, deps, helpers) {
             ...(accountIds && accountIds.length > 0 ? { onlyAccountIds: accountIds } : {}),
         });
         activityPreviewCache.delete(channelId);
-        return { channelId, onlyPending, steps };
+        const captchaPending = collectCaptchaPendingFromSteps(channelId, pod, steps, accountIds);
+        return { channelId, onlyPending, steps, captchaPending };
     });
     app.post('/api/channels/:channelId/activities/:activityId/run', async (req, reply) => {
         const channelId = assertChannelId(req, reply);

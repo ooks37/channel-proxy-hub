@@ -1538,8 +1538,8 @@ export class ChannelScheduler {
                             event: 'zcode_captcha_required',
                             level: 'warn',
                             targetId: `${channelId}:${res.data.planId || activityId}`,
-                            title: `[${channelId}] 发现可领礼包，等待滑块验证`,
-                            message: `账号 ${acc.name} 发现可领套餐 [${planIdLabel}]，触发上游人机验证 (3007)。请及时前往管理后台完成滑块验证并领取（或向滑块池注入验证码并开启自动领取）。`,
+                            title: `[${channelId}] 签到待滑块核验`,
+                            message: `账号 ${acc.name} 在 [${planIdLabel}] 触发上游安全验证，请前往控制台直接点击「签到」内联完成官方滑块核验并领取。`,
                             details: { channelId, accountId: acc.id, accountName: acc.name, planId: res.data.planId || null, activityId },
                         }, { dedupeMs: 2 * 3600_000 });
                     }

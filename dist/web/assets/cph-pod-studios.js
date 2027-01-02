@@ -1,4 +1,4 @@
-import { AddRoute } from './cph-add-route.js?v=1.40.1';
+import { AddRoute } from './cph-add-route.js?v=1.41.0';
 /* ZYAPI Bespoke Pod Studio Views (ModelScope Studio) */
 /* Breaks out of the legacy ChannelPodView template with domain-native architectures */
 
@@ -403,9 +403,18 @@ export function create_ModelScopePodView() {
             body: JSON.stringify(accountId ? { accountId } : {}),
             timeoutMs: 90000,
           });
+          const capTasks = typeof R.extractCaptchaTasks === 'function'
+            ? R.extractCaptchaTasks(res, { channelId: cid.value, activityId: actId, accountId: accountId || '' })
+            : [];
           const list = res.results || (res.result ? [res.result] : []);
-          const okN = list.filter((r) => r.success).length;
-          emit('notify', list.length === 1 ? (list[0].message || (okN ? '执行成功' : '执行失败')) : `批量完成：成功 ${okN}/${list.length}`, okN > 0 ? 'success' : 'error');
+          let okN = list.filter((r) => r.success && !r.skipped).length;
+          if (capTasks.length > 0 && typeof R.resolveCheckinCaptchas === 'function') {
+            const capOut = await R.resolveCheckinCaptchas(capTasks, { notify: (m, l) => emit('notify', m, l) });
+            okN += capOut.succeeded;
+            emit('notify', `签到与滑块核验完成：成功 ${okN}/${Math.max(list.length, capTasks.length)}`, okN > 0 ? 'success' : 'warn');
+          } else {
+            emit('notify', list.length === 1 ? (list[0].message || (okN ? '执行成功' : '执行失败')) : `批量完成：成功 ${okN}/${list.length}`, okN > 0 ? 'success' : 'error');
+          }
           await loadAll(true);
         } catch (err) {
           emit('notify', err.message || '操作失败');
