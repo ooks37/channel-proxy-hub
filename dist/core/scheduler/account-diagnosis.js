@@ -3,10 +3,10 @@
 // across backend APIs, Quarantine Manager, Channel Account tables, and Global Overview views.
 
 export const RISK_OR_BAN_PATTERN =
-    /risk[_\s-]?block|\b710022004\b|\b11140\b|verify_decision|account[_\s-]?(?:suspend|ban|disabled|deactivated|blocked|frozen|locked|restricted|terminated)|access_program_not_enabled|key\s+suspended|user\s+banned|forbidden_account|account\s+has\s+been\s+(?:disabled|suspended|banned|blocked|locked|terminated)|(?:触发|命中|遭遇|因|被|涉嫌)风控|风控(?:拦截|封禁|封控|限制|锁定|拒绝|校验失败|异常)|封控|封禁|封号|账号异常|账户受限|账号受限|异常行为|检测到异常操作|安全验证|反作弊|触发安全校验|已暂停该渠道的对话请求|禁止对话/i;
+    /risk[_\s-]?block|\b710022004\b|\b11140\b|access_rejected(?:\s*\[u\d+\])?|\bcode\b\s*[=:]\s*["']?4011["']?|verify_decision|account[_\s-]?(?:suspend|ban|disabled|deactivated|blocked|frozen|locked|restricted|terminated)|access_program_not_enabled|key\s+suspended|user\s+banned|forbidden_account|account\s+has\s+been\s+(?:disabled|suspended|banned|blocked|locked|terminated)|(?:触发|命中|遭遇|因|被|涉嫌)风控|风控(?:拦截|封禁|封控|限制|锁定|拒绝|校验失败|异常)|封控|封禁|封号|账号异常|账户受限|账号受限|异常行为|检测到异常操作|安全验证|反作弊|触发安全校验|已暂停该渠道的对话请求|禁止对话/i;
 
 export const DEFINITIVE_RISK_CODE_PATTERN =
-    /risk[_\s-]?block|\b710022004\b|\b11140\b|verify_decision|account[_\s-]?(?:suspend|ban|disabled|deactivated|frozen|terminated)|key\s+suspended|user\s+banned|forbidden_account|access_program_not_enabled|account\s+has\s+been\s+(?:disabled|suspended|banned|blocked|locked|terminated)|已暂停该渠道的对话请求/i;
+    /risk[_\s-]?block|\b710022004\b|\b11140\b|access_rejected(?:\s*\[u\d+\])?|\bcode\b\s*[=:]\s*["']?4011["']?|verify_decision|account[_\s-]?(?:suspend|ban|disabled|deactivated|frozen|terminated)|key\s+suspended|user\s+banned|forbidden_account|access_program_not_enabled|account\s+has\s+been\s+(?:disabled|suspended|banned|blocked|locked|terminated)|已暂停该渠道的对话请求/i;
 
 export const TOKEN_REVOKED_PATTERN =
     /STS5\.1806|refresh token has been used|refresh_token_reused|invalid_grant|expiredrefreshtoken|token[_\s-]?revoked|refresh token.*(?:expired|invalid|revoked)|session_revoked|\bcode\b\s*[=:]\s*["']?12153["']?|刷新令牌已吊销|刷新令牌已失效|会话已吊销/i;

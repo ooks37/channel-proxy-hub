@@ -397,6 +397,9 @@ export function createTraeChannel(transport) {
         },
         classifyUpstreamError(status, body) {
             const code = Number(body?.code ?? 0);
+            const msg = JSON.stringify(body ?? '').toLowerCase();
+            if (code === 4011 || msg.includes('access_rejected'))
+                return 'risk_blocked';
             if (status === 529)
                 return 'concurrency_limited';
             if (status === 429 || status === 402 || code === 1005 || code === 4008 || code === 9074)
@@ -405,7 +408,6 @@ export function createTraeChannel(transport) {
                 return 'token_expired';
             if (status === 451)
                 return 'content_blocked';
-            const msg = JSON.stringify(body ?? '').toLowerCase();
             if (!isContextLengthError(status, msg) && (msg.includes('quota') || msg.includes('额度') || msg.includes('点数不足') || msg.includes('积分不足')))
                 return 'quota_limited';
             if (status === 403)

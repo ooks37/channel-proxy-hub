@@ -7,6 +7,22 @@ All notable releases of **Channel Proxy Hub** follow [Semantic Versioning](https
 
 ---
 
+## [v1.40.1] — 2027-01-02
+
+### 修复 PhanthyWork 桌面端推理伪装（消除 402 CLI 拦截）、Trae U002 风控识别与跨上下文分层阈值
+
+- **修复 PhanthyWork 免费套餐推理全线报 402 `免费用户不支持使用 CLI` (`src/channels/phanthy-work/index.js`)**：
+  - 此前持有 `desktopInferenceToken` 时仍附带 `phanthy-code-launcher` User-Agent、`x-phanthy-cli-device` 与 `x-phanthy-client: opencode` CLI 身份头，被上游识别为 CLI 调用拒绝；现改为持有桌面推理令牌时切换为纯桌面端伪装（`PhanthyWork/...` UA、`X-Phanthy-Client-Source: desktop`、`x-phanthy-client: desktop` 并移除 `x-phanthy-cli-device`）。
+  - 新增 `ensureReadyForChat` 在推理前自动检查并续签过期/缺失的 `desktop-inference-v2` 令牌，并在 `classifyUpstreamError` 中对 `402 missing_or_expired_plan` 允许 1 次桌面令牌自愈刷新。
+- **完善 Trae `4011 access_rejected [U002]` 风控识别 (`src/channels/trae/index.js`, `src/core/scheduler/account-diagnosis.js`)**：
+  - 将 `code: 4011` / `access_rejected [U002]` 从误判 `token_expired` 修正为 `risk_blocked`，避免反复无效续期并纳入风控诊断与自动隔离。
+- **防污染跨渠道同步、修复 128K/200K 上下文优先级倒挂与退役渠道幽灵告警 (`src/routes/admin-global-router.js`, `src/core/router/global-smart-router.js`, `src/db/repos/stats-repo.js`)**：
+  - `POST /api/global-router/sync-cross-channel` 自动跳过近 24h 内无成功且最新错误命中风控/封禁的渠道，防止将异常渠道自动引入主力路由。
+  - 提升 `_applyContextTiering` 触发低上下文提权的门槛至超大上下文分层（`maxCap >= 400K` 且比值 `>= 1.8x`），避免常规 128K vs 200K 渠道出现优先级倒挂。
+  - 过滤 `StatsRepo` `topErrors` 中的已退役渠道历史日志（保留当前 17 活跃渠道与 `global`）。
+
+---
+
 ## [v1.40.0] — 2027-01-02
 
 ### 全方位路由调度与自动跨渠道故障转移重构

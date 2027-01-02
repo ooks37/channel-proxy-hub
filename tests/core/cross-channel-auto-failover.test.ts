@@ -241,4 +241,32 @@ describe('Cross-channel auto-failover, normalization & route sync', () => {
     expect(l2.stickyHit).toBe(false);
     router.releaseLease(l2, { success: true, latencyMs: 1800, ttftMs: 1200 });
   });
+
+  it('uses desktop identity headers on phanthy-work when desktopInferenceToken is present and classifies trae U002 as risk_blocked', async () => {
+    const { createPhanthyWorkChannel } = await import('../../src/channels/phanthy-work/index.js');
+    const { ensurePhanthyDesktopIdentity, getPhanthyDesktopUserAgent } = await import('../../src/channels/phanthy-work/crypto.js');
+    const { createTraeChannel } = await import('../../src/channels/trae/index.js');
+    const { classifyQuarantineReason } = await import('../../src/core/scheduler/account-quarantine.js');
+
+    const { identity, credentials } = ensurePhanthyDesktopIdentity({});
+    const hdr = Buffer.from(JSON.stringify({ alg: 'ES256', typ: 'JWT' })).toString('base64url');
+    const pay = Buffer.from(JSON.stringify({ proof_version: 2, inference_public_key: identity.inferencePublicKey, exp: Math.floor(Date.now() / 1000) + 3600 })).toString('base64url');
+    const desktopTok = `${hdr}.${pay}.sig`;
+    const pwPod = createPhanthyWorkChannel({} as any);
+    const prep = pwPod.prepareChatRequest(
+      { id: 'pw-1', credentials: { ...credentials, accessToken: 'at-1', desktopInferenceToken: desktopTok } },
+      { upstreamModel: 'deepseek-v4.1-flash-1017', stream: true, body: { messages: [{ role: 'user', content: 'hi' }] } },
+    );
+    expect(prep.headers['User-Agent']).toBe(getPhanthyDesktopUserAgent());
+    expect(prep.headers['User-Agent']).not.toContain('launcher');
+    expect(prep.headers['X-Phanthy-Client-Source']).toBe('desktop');
+    expect(prep.headers['x-phanthy-client']).toBe('desktop');
+    expect(prep.headers['x-phanthy-cli-device']).toBeUndefined();
+    expect(prep.headers['x-phanthy-desktop-session']).toBe(desktopTok);
+    expect(pwPod.classifyUpstreamError(402, { error: { code: 'missing_or_expired_plan', message: '免费用户不支持使用 CLI' } })).toBe('token_expired');
+
+    const traePod = createTraeChannel({} as any);
+    expect(traePod.classifyUpstreamError(403, { code: 4011, message: 'access_rejected [U002]' })).toBe('risk_blocked');
+    expect(classifyQuarantineReason({ statusCode: 403, errKind: 'risk_blocked', message: '{"code":4011,"message":"access_rejected [U002]"}' })).toBe('risk_blocked');
+  });
 });

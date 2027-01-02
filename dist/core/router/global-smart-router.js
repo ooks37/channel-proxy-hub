@@ -713,7 +713,7 @@ export class GlobalSmartRouter {
                 const knownCaps = fitting.map((f) => f.maxContextTokens).filter((v) => v > 0);
                 const minCap = knownCaps.length > 0 ? Math.min(...knownCaps) : 0;
                 const maxCap = knownCaps.length > 0 ? Math.max(...knownCaps) : 0;
-                const hasTiers = knownCaps.length >= 2 && minCap > 0 && maxCap >= minCap * 1.4;
+                const hasTiers = knownCaps.length >= 2 && minCap > 0 && maxCap >= 400_000 && maxCap >= minCap * 1.8;
 
                 if (hasTiers) {
                     // Bucket into ascending context tiers (ratio > 1.25 starts a new tier)

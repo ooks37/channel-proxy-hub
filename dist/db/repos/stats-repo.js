@@ -1579,17 +1579,19 @@ export class StatsRepo {
         for (const r of accStatsRows)
             accStatsMap.set(String(r.account_id), r);
 
+        const activeChannelIdsWithGlobal = [...CHANNEL_IDS, 'global'];
+        const activeChPlaceholders = activeChannelIdsWithGlobal.map(() => '?').join(',');
         const topErrors = this.db
             .prepare(`SELECT channel_id, model, status_code,
                 SUBSTR(COALESCE(error_msg, ''), 1, 160) as error_sample,
                 COUNT(*) as cnt,
                 MAX(created_at) as last_at
          FROM channel_request_logs
-         WHERE ${scopeSql} AND (status_code < 200 OR status_code >= 300)
+         WHERE ${scopeSql} AND (status_code < 200 OR status_code >= 300) AND channel_id IN (${activeChPlaceholders})
          GROUP BY channel_id, model, status_code, SUBSTR(COALESCE(error_msg, ''), 1, 160)
          ORDER BY cnt DESC, last_at DESC
          LIMIT 12`)
-            .all(...scopeParams)
+            .all(...scopeParams, ...activeChannelIdsWithGlobal)
             .map((r) => ({
             channelId: String(r.channel_id),
             model: String(r.model),

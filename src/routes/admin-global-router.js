@@ -786,11 +786,44 @@ export function registerAdminGlobalRouterRoutes(app, deps) {
         const routes = targetRouteId
             ? [deps.routerRepo.getById(targetRouteId)].filter(Boolean)
             : deps.routerRepo.listAll().filter((r) => r.enabled);
-        const UNHEALTHY_ACCOUNT_RE = /刷新令牌已失效|已吊销|Cookie 已失效|ECONNREFUSED|Fail-Closed|Please bind your Alibaba Cloud|绑定阿里云/i;
+        const UNHEALTHY_ACCOUNT_RE = /刷新令牌已失效|已吊销|Cookie 已失效|ECONNREFUSED|Fail-Closed|Please bind your Alibaba Cloud|绑定阿里云|access_rejected|710022004|missing_or_expired_plan/i;
         const SKIP_AUTO_CHANNEL_MODELS = new Set([
             'workbuddy-intl::gpt-6.3-astra',
             'modelscope-cn::*',
         ]);
+        // Detect channels whose recent 24h logs show 0 successes and active risk/ban errors so sync skips them automatically
+        const blockedChannels24h = new Set();
+        try {
+            const dbRef = deps.statsRepo?.db;
+            if (dbRef) {
+                const cutoff = Date.now() - 24 * 3600_000;
+                const rows = dbRef.prepare(`
+                    SELECT channel_id,
+                        SUM(CASE WHEN status_code >= 200 AND status_code < 300 THEN 1 ELSE 0 END) as ok_cnt,
+                        MAX(CASE WHEN status_code >= 400 THEN created_at ELSE 0 END) as last_err_at,
+                        MAX(CASE WHEN status_code >= 200 AND status_code < 300 THEN created_at ELSE 0 END) as last_ok_at
+                    FROM channel_request_logs
+                    WHERE created_at >= ?
+                    GROUP BY channel_id
+                `).all(cutoff);
+                for (const row of rows) {
+                    const cid = String(row.channel_id || '');
+                    if (!cid || Number(row.last_err_at || 0) <= Number(row.last_ok_at || 0))
+                        continue;
+                    const latestErr = dbRef.prepare(`
+                        SELECT error_msg FROM channel_request_logs
+                        WHERE channel_id = ? AND status_code >= 400 AND created_at >= ?
+                        ORDER BY created_at DESC LIMIT 1
+                    `).get(cid, cutoff);
+                    if (latestErr && UNHEALTHY_ACCOUNT_RE.test(String(latestErr.error_msg || ''))) {
+                        blockedChannels24h.add(cid);
+                    }
+                }
+            }
+        }
+        catch {
+            // ignore optional telemetry check
+        }
         const items = [];
         let changedCount = 0;
         let appliedCount = 0;
@@ -845,6 +878,8 @@ export function registerAdminGlobalRouterRoutes(app, deps) {
             if (routeKey && deps.modelRepo) {
                 for (const cid of CHANNEL_IDS) {
                     if (cid === 'custom-api' || existingChannels.has(cid))
+                        continue;
+                    if (blockedChannels24h.has(cid))
                         continue;
                     if (SKIP_AUTO_CHANNEL_MODELS.has(`${cid}::*`) || SKIP_AUTO_CHANNEL_MODELS.has(`${cid}::${routeKey}`))
                         continue;

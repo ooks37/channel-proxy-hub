@@ -1313,20 +1313,23 @@ export function createPhanthyWorkChannel(transport) {
                 || crypto.createHash('sha256').update(`pw-sess:${account.id}:${req.stickyKey || 'default'}`).digest('hex').slice(0, 32);
             const requestId = crypto.randomUUID();
             const projectId = crypto.createHash('sha256').update(`${ensured.identity.deviceId}\0/workspace`).digest('hex');
-            const clientKind = upstreamProto === 'anthropic-messages'
-                ? 'claude'
-                : upstreamProto === 'openai-responses'
-                    ? 'codex'
-                    : 'opencode';
+            const hasDesktopMode = Boolean(creds.desktopInferenceToken && creds.inferencePrivateKeyPem);
+            const clientKind = hasDesktopMode
+                ? 'desktop'
+                : (upstreamProto === 'anthropic-messages'
+                    ? 'claude'
+                    : upstreamProto === 'openai-responses'
+                        ? 'codex'
+                        : 'opencode');
 
             const headers = {
                 Authorization: `Bearer ${accessToken}`,
                 'Content-Type': 'application/json',
                 Accept: req.stream ? 'text/event-stream' : 'application/json',
-                'User-Agent': getPhanthyLauncherUserAgent(),
-                'X-Phanthy-Client-Source': creds.desktopInferenceToken ? 'desktop' : 'phanthy-code-launcher',
+                'User-Agent': hasDesktopMode ? getPhanthyDesktopUserAgent() : getPhanthyLauncherUserAgent(),
+                'X-Phanthy-Client-Source': hasDesktopMode ? 'desktop' : 'phanthy-code-launcher',
                 'X-Phanthy-Product': PHANTHY_EDITION,
-                'x-phanthy-cli-device': buildPhanthyCliDeviceHeader(account.id),
+                ...(hasDesktopMode ? {} : { 'x-phanthy-cli-device': buildPhanthyCliDeviceHeader(account.id) }),
                 'x-phanthy-project': projectId,
                 'x-phanthy-session': sessionId,
                 'x-phanthy-request': requestId,
@@ -1503,6 +1506,9 @@ export function createPhanthyWorkChannel(transport) {
             if (status === 403 && (code === 'request_not_authorized' || txt.includes('desktop_session') || txt.includes('request_not_authorized'))) {
                 return 'token_expired';
             }
+            if (status === 402 && (code === 'missing_or_expired_plan' || txt.includes('免费用户不支持使用 cli'))) {
+                return 'token_expired';
+            }
             if (status === 400 && /content.?filter|content.?policy|safety|guardrail|sensitive|违规|敏感|审核/.test(txt)) {
                 return 'content_blocked';
             }
@@ -1521,6 +1527,23 @@ export function createPhanthyWorkChannel(transport) {
 
         getUpstreamCooldownMs(status, body, headers) {
             return parseUpstreamQuotaCooldownMs(status, body, headers);
+        },
+
+        async ensureReadyForChat(account) {
+            const creds = account?.credentials || {};
+            const ensured = ensurePhanthyDesktopIdentity(creds);
+            const expMs = Number(creds.expiresAt || 0);
+            const atExpiring = !String(creds.accessToken || '').trim() || (expMs > 0 && expMs <= Date.now() + 5 * 60_000);
+            const desktopEval = evaluateDesktopInferenceToken(
+                creds.desktopInferenceToken,
+                ensured.identity.inferencePublicKey,
+                Number(creds.clockSkewMs || 0),
+            );
+            if (!atExpiring && desktopEval.valid) {
+                return creds;
+            }
+            const refreshed = await pod.refreshCredentials(account);
+            return refreshed?.credentials || creds;
         },
 
         async refreshCredentials(account, opts = {}) {
