@@ -7,6 +7,24 @@ All notable releases of **Channel Proxy Hub** follow [Semantic Versioning](https
 
 ---
 
+## [v1.40.0] — 2027-01-02
+
+### 全方位路由调度与自动跨渠道故障转移重构
+
+- **全局自动切渠道与紧急跨渠道兜底 (`src/routes/proxy-gateway.js`, `src/core/router/global-smart-router.js`, `src/db/repos/api-key-repo.js`)**：
+  - 修复多渠道路由遇到 `session_revoked`、`auth_unconfirmed`、`risk_blocked` 或渠道风控暂停 (`chatPauseMs() > 0`) 时直接返回 401/403 中断请求的问题：现在自动隔离故障账号/风控渠道、`breakSticky` 并无缝切流至同渠道健康号或备选渠道，仅在全站无可用候选时才返回错误。
+  - 新增全局开关 `autoCrossChannelFallback`（默认开启，`PATCH /api/settings` 可调）：当手动配置的全局路由所有顺位均冷却、满载、无余额或耗尽时，自动按规范化模型名发现站内其他有健康有额账号的同模型渠道作为紧急兜底（严格遵守 API Key 渠道权限，绝不越权将模型派往不匹配的 `custom-api` 端点），并在响应头透出 `X-CPH-Auto-Fallback: 1`。
+  - 优化跨渠道快速级联与切流排队：`maybeCascadeFailingChannel` 阈值降至 `1~2` 次（避免在故障渠道死磕 3 次烧光默认重试预算）；重试切渠道时提供最长 2.5s 排队宽限替代 0ms 秒拒；`GlobalSmartRouter` 在选路/排队/仿真全链路自动跳过处于风控暂停的渠道，并在 `smart-health` 严重劣化（延迟 ≥15s 且存在 2.5x 更快健康渠道）或 `channel-then-expiry` 降级通道报错时自动脱粘回切健康渠道。
+  - 将 `smart-health` 与 `cost-first` 纳入 `GlobalSettingsRepo` 合法全局默认策略，并将自动路由默认排队超时从 3000ms 提升至 15000ms。
+- **统一跨渠道模型规范化匹配与 24h 遥测对齐 (`src/db/repos/model-repo.js`, `src/routes/admin-global-router.js`, `web/overlays/cph-router-pro.js`)**：
+  - 扩展 `normalizeModelKey` 与前端 `normalizeCanonicalModelKey` 补齐 `person-`（豆包）、`moonshotai/`、`zhipuai/`、`minimaxai/` 等厂商前缀及 MMDD/YYMMDD/YYYYMMDD 日期后缀与 `-official` 剥离，避免混淆 `glm-5.3` / `glm-5.3-flash` / `glm-5.4` 等不同型号。
+  - 修复 `GET /api/global-router/routes` 24h 遥测因 `-p` 后缀差异导致的统计脱节问题（补充 `channel::norm::key` 索引）。
+- **一键跨渠道补全 API 与原生控制台交互 (`src/routes/admin-global-router.js`, `web/overlays/cph-router-pro.js`, `web/overlays/cph-pro-views.js`)**：
+  - 新增 `POST /api/global-router/sync-cross-channel`：自动修正失配的模型 ID、清理已下架失效目标，并将全站有健康有额账号的同模型渠道自动补全进各启用路由顺位。
+  - 在全局智能路由页顶栏新增「自动切渠道：开/关」快捷开关与「补全跨渠道」按钮，并在「系统设置 → 重试与冷却」中同步暴露跨渠道自动兜底开关。
+
+---
+
 ## [v1.39.11] — 2027-01-01
 
 ### 修复 Muse.ai 线程级 Noise 订阅导致对话/生图/生视频全部超时挂起

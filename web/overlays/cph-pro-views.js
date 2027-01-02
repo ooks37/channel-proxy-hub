@@ -1,10 +1,10 @@
-import { quotaLines, quotaWindow } from './cph-quota-windows.js?v=1.39.11';
-import { AddRoute } from './cph-add-route.js?v=1.39.11';
-import { healthPanel } from './cph-update-health.js?v=1.39.11';
-import { createVisibility } from './cph-visibility.js?v=1.39.11';
+import { quotaLines, quotaWindow } from './cph-quota-windows.js?v=1.40.0';
+import { AddRoute } from './cph-add-route.js?v=1.40.0';
+import { healthPanel } from './cph-update-health.js?v=1.40.0';
+import { createVisibility } from './cph-visibility.js?v=1.40.0';
 /* Auto-compiled via @vue/compiler-sfc 3.5.46 */
-import { create_CreditTokenRatioTab } from './cph-ratio-calc.js?v=1.39.11';
-export { create_GlobalRouterView } from './cph-router-pro.js?v=1.39.11';
+import { create_CreditTokenRatioTab } from './cph-ratio-calc.js?v=1.40.0';
+export { create_GlobalRouterView } from './cph-router-pro.js?v=1.40.0';
 // ── Shared UX helpers (single source for version / units / danger confirms / skeleton / pager) ──
 function checkinOutcome(res) {
   return `本次成功 ${res.totalSucceeded || 0} · 今日已完成 ${res.skippedAlreadyDone || 0} · 无活动或不适用 ${res.totalSkipped || 0} · 暂缓 ${res.totalDeferred || 0} · 失败 ${res.totalFailed || 0}`;
@@ -7451,6 +7451,7 @@ export function create_SettingsRetryPanel() {
         retryDelayMs: 0,
         retryOn429: true,
         retryOn5xx: true,
+        autoCrossChannelFallback: true,
         requestTimeoutMs: 300000,
         streamHeaderTimeoutMs: 300000,
         streamIdleStallMs: 300000,
@@ -7489,6 +7490,7 @@ export function create_SettingsRetryPanel() {
               retryDelayMs: gs.retryDelayMs ?? 0,
               retryOn429: gs.retryOn429 !== false,
               retryOn5xx: gs.retryOn5xx !== false,
+              autoCrossChannelFallback: gs.autoCrossChannelFallback !== false,
               requestTimeoutMs: gs.requestTimeoutMs ?? 300000,
               streamHeaderTimeoutMs: gs.streamHeaderTimeoutMs ?? 300000,
               streamIdleStallMs: gs.streamIdleStallMs ?? 300000,
@@ -7520,6 +7522,7 @@ export function create_SettingsRetryPanel() {
             retryDelayMs: ni(form.value.retryDelayMs, 0),
             retryOn429: !!form.value.retryOn429,
             retryOn5xx: !!form.value.retryOn5xx,
+            autoCrossChannelFallback: !!form.value.autoCrossChannelFallback,
             requestTimeoutMs: ni(form.value.requestTimeoutMs, 300000),
             streamHeaderTimeoutMs: ni(form.value.streamHeaderTimeoutMs, 300000),
             streamIdleStallMs: ni(form.value.streamIdleStallMs, 300000),
@@ -7664,6 +7667,10 @@ export function create_SettingsRetryPanel() {
                   h('label', { class: 'row', style: { cursor: 'pointer', gap: '7px', 'font-size': '12.5px' } }, [
                     h('input', { type: 'checkbox', checked: !!form.value.retryOn5xx, onChange: (ev) => { form.value.retryOn5xx = ev.target.checked; } }),
                     h('span', null, '遇 5xx / 网络异常 / 超时假死时自动换号重试'),
+                  ]),
+                  h('label', { class: 'row', style: { cursor: 'pointer', gap: '7px', 'font-size': '12.5px' } }, [
+                    h('input', { type: 'checkbox', checked: !!form.value.autoCrossChannelFallback, onChange: (ev) => { form.value.autoCrossChannelFallback = ev.target.checked; } }),
+                    h('span', null, '路由目标耗尽或风控阻断时，自动跨渠道切换其他拥有同名模型的健康通道兜底'),
                   ]),
                   h('label', { class: 'row', style: { cursor: 'pointer', gap: '7px', 'font-size': '12px', color: 'var(--muted)', 'padding-top': '4px', 'border-top': '1px dashed var(--border)' } }, [
                     h('input', { type: 'checkbox', checked: !!clearOverrides.value, onChange: (ev) => { clearOverrides.value = ev.target.checked; } }),

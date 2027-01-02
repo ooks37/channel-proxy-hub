@@ -1,5 +1,5 @@
 /* ZYAPI Flagship Global Router Command Center (v3 — Master-Detail Workbench, Drag-Reorder Pipeline, Telemetry & Dry-Run Simulator) */
-import { createVisibility } from './cph-visibility.js?v=1.39.11';
+import { createVisibility } from './cph-visibility.js?v=1.40.0';
 
 const ROUTE_STRATEGIES = [
   { value: 'channel-then-expiry', short: '顺位 · 舱内策略', label: '按渠道顺位优先（舱内尊重各分舱选号/权重策略）', pill: 'blue', desc: '按 P1→P2→P3 顺位逐级兜底；进入目标分舱后自动执行该分舱配置的选号策略（如按账号权重 Weighted-RR / FEFO / 低延迟）。' , plain: '先用 P1，P1 不行才用 P2，依次往后兜底。' },
@@ -32,7 +32,7 @@ const CTX_SIM_PRESETS = [
   { label: '800K 极限(1M档)', tokens: 800000 },
 ];
 
-export const CANONICAL_PREFIXES = ['pro/', 'sn-', 'trae-', 'zaicoding_', 'zai_', 'anthropic/', 'openai/', 'google/', 'deepseek-ai/', 'qwen/', 'meta-llama/', 'z-ai/', 'raccoon/', 'workbuddy-cn/', 'workbuddy-intl/', 'zcode-cn/', 'zcode-intl/', 'modelscope-cn/', 'qoder-cn/', 'qoder-intl/', 'doubao/', 'doubao-work/', 'aws-quick/', 'phanthy-work/', 'codex/', 'chatgpt/', 'muse/', 'muse-ai/'];
+export const CANONICAL_PREFIXES = ['pro/', 'sn-', 'trae-', 'person-', 'zaicoding_', 'zai_', 'anthropic/', 'openai/', 'google/', 'deepseek-ai/', 'moonshotai/', 'zhipuai/', 'minimaxai/', 'sensetime/', 'bytedance/', 'qwen/', 'meta-llama/', 'z-ai/', 'raccoon/', 'workbuddy-cn/', 'workbuddy-intl/', 'zcode-cn/', 'zcode-intl/', 'modelscope-cn/', 'qoder-cn/', 'qoder-intl/', 'doubao/', 'doubao-work/', 'aws-quick/', 'phanthy-work/', 'codex/', 'chatgpt/', 'muse/', 'muse-ai/'];
 
 export function modelOptionLabel(m) {
   const uid = String(m?.upstreamId || m?.modelId || '').trim();
@@ -41,14 +41,17 @@ export function modelOptionLabel(m) {
 }
 
 export function normalizeCanonicalModelKey(raw) {
-  return String(raw || '')
-    .trim()
-    .toLowerCase()
-    .replace(/^(pro\/|sn\-|trae\-|zaicoding\_|zai\_|anthropic\/|openai\/|google\/|deepseek\-ai\/|qwen\/|meta\-llama\/|z\-ai\/|raccoon\/|workbuddy\-cn\/|workbuddy\-intl\/|zcode\-cn\/|zcode\-intl\/|modelscope\-cn\/|qoder\-cn\/|qoder\-intl\/|doubao\/|doubao\-work\/|aws\-quick\/|phanthy\-work\/|codex\/|chatgpt\/|muse\/|muse\-ai\/)/, '')
-    .replace(/-(p|sg|1017|solo|free)$/, '')
-    .replace(/-(1017|sg)$/, '')
-    .replace(/(\d)-(\d)/g, '$1.$2')
-    .replace(/_/g, '-');
+  let s = String(raw || '').trim().toLowerCase();
+  if (!s) return '';
+  s = s.replace(/^(pro\/|sn\-|trae\-|person\-|zaicoding\_|zai\_|anthropic\/|openai\/|google\/|deepseek\-ai\/|moonshotai\/|zhipuai\/|minimaxai\/|sensetime\/|bytedance\/|qwen\/|meta\-llama\/|z\-ai\/|raccoon\/|workbuddy\-cn\/|workbuddy\-intl\/|zcode\-cn\/|zcode\-intl\/|modelscope\-cn\/|qoder\-cn\/|qoder\-intl\/|doubao\/|doubao\-work\/|aws\-quick\/|phanthy\-work\/|codex\/|chatgpt\/|muse\/|muse\-ai\/)/, '');
+  for (let prev = ''; prev !== s;) {
+    prev = s;
+    s = s
+      .replace(/-(p|sg|solo|free|official)$/, '')
+      .replace(/-(?:202[4-9]|2[4-9])(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])$/, '')
+      .replace(/-(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])$/, '');
+  }
+  return s.replace(/(\d)-(\d)/g, '$1.$2').replace(/_/g, '-');
 }
 
 // Loose matching is for display only; never use the folded text as a route ID.
@@ -334,6 +337,9 @@ export function create_GlobalRouterView() {
       const stickySearch = ref('');
       const playgroundModel = ref('');
       const optimizingAll = ref(false);
+      const syncingCrossChannel = ref(false);
+      const autoCrossChannelFallback = ref(true);
+      const togglingAutoFallback = ref(false);
       const reorderingKey = ref('');
 
       let pollTimer = null;
@@ -446,7 +452,10 @@ export function create_GlobalRouterView() {
       );
 
       function getTargetTele(cid, upstreamModel) {
-        return targetTelemetry.value[`${cid}::${String(upstreamModel || '').toLowerCase()}`] || null;
+        const direct = targetTelemetry.value[`${cid}::${String(upstreamModel || '').toLowerCase()}`];
+        if (direct) return direct;
+        const nk = normalizeCanonicalModelKey(upstreamModel);
+        return nk ? (targetTelemetry.value[`${cid}::norm::${nk}`] || null) : null;
       }
 
       function getRouteStat(r) {
@@ -756,6 +765,7 @@ export function create_GlobalRouterView() {
           routeStats24h.value = res.routeStats24h || {};
           stickySessions.value = res.stickySessions || [];
           learnedCtx.value = res.learnedContextLimits || [];
+          autoCrossChannelFallback.value = res.autoCrossChannelFallback !== false;
           if (!playgroundModel.value) {
             playgroundModel.value = routes.value[0]?.unifiedModel || playgroundModelOptions.value[0]?.id || '';
           }
@@ -1157,6 +1167,48 @@ export function create_GlobalRouterView() {
         }
       }
 
+      async function toggleAutoCrossChannelFallback() {
+        if (togglingAutoFallback.value) return;
+        const nextVal = !autoCrossChannelFallback.value;
+        togglingAutoFallback.value = true;
+        try {
+          const res = await R.apiFetch('/api/settings', {
+            method: 'PATCH',
+            body: JSON.stringify({ autoCrossChannelFallback: nextVal }),
+          });
+          autoCrossChannelFallback.value = res?.settings?.autoCrossChannelFallback !== false;
+          emit('notify', autoCrossChannelFallback.value
+            ? '已开启全局跨渠道自动兜底：路由渠道耗尽时将自动切换同模型健康渠道'
+            : '已关闭全局跨渠道自动兜底：仅按当前路由已配置顺位调度');
+        } catch (err) {
+          emit('notify', `切换自动切渠道开关失败：${err?.message}`, 'error');
+        } finally {
+          togglingAutoFallback.value = false;
+        }
+      }
+
+      async function syncCrossChannelRoutes() {
+        if (syncingCrossChannel.value) return;
+        if (!window.confirm('将自动扫描全部启用路由：修正失效模型 ID、移除已下架目标，并将站内有可用健康账号的同模型渠道补全进各路由备选顺位，确认执行？')) return;
+        syncingCrossChannel.value = true;
+        try {
+          const res = await R.apiFetch('/api/global-router/sync-cross-channel', {
+            method: 'POST',
+            body: JSON.stringify({ apply: true }),
+          });
+          const addedTotal = (res?.items || []).reduce((s, x) => s + (x.addedChannels?.length || 0), 0);
+          const fixedTotal = (res?.items || []).reduce((s, x) => s + (x.fixedModels?.length || 0), 0);
+          emit('notify', res?.appliedCount > 0
+            ? `已补全 ${res.appliedCount} 条路由：新增 ${addedTotal} 个跨渠道顺位，修正 ${fixedTotal} 个模型 ID`
+            : `已检查 ${res?.totalChecked ?? 0} 条启用路由，跨渠道顺位均已完整`);
+          await loadData(true);
+        } catch (err) {
+          emit('notify', `补全跨渠道失败：${err?.message}`, 'error');
+        } finally {
+          syncingCrossChannel.value = false;
+        }
+      }
+
       async function optimizeAllRoutes() {
         if (optimizingAll.value) return;
         if (!window.confirm('将根据近 24 小时成功率、TTFT、429 频次与实时健康度自动重排所有启用的多顺位全局路由，确认执行？')) return;
@@ -1296,6 +1348,14 @@ export function create_GlobalRouterView() {
                     h(R.Icon, { name: 'refresh', size: 13 }),
                     syncingAllModels.value ? ' 同步中...' : ' 同步模型',
                   ]),
+                  h('button', {
+                    type: 'button',
+                    class: wt(['btn sm', { primary: false }]),
+                    disabled: togglingAutoFallback.value,
+                    title: '当某路由所有已配置顺位均冷却/耗尽/失败时，自动切换全站其他有同名模型的健康渠道兜底',
+                    onClick: toggleAutoCrossChannelFallback,
+                  }, autoCrossChannelFallback.value ? '自动切渠道：开' : '自动切渠道：关'),
+                  h('button', { type: 'button', class: 'btn sm', disabled: syncingCrossChannel.value || routes.value.length === 0, onClick: syncCrossChannelRoutes }, syncingCrossChannel.value ? '补全中...' : '补全跨渠道'),
                   h('button', { type: 'button', class: 'btn sm', disabled: optimizingAll.value || routes.value.length === 0, onClick: optimizeAllRoutes }, optimizingAll.value ? '优化中...' : '一键优化全部'),
                   h('button', { type: 'button', class: 'btn primary sm', onClick: () => openCreate('') }, [
                     h(R.Icon, { name: 'plus', size: 13 }),

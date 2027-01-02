@@ -1491,6 +1491,7 @@ export function registerAdminGlobalResourceRoutes(app, deps) {
             alertCreditThreshold: optNum(body.alertCreditThreshold),
             alertFailureBurstThreshold: optNum(body.alertFailureBurstThreshold),
             maxAccountsPerProxyPerChannel: optNum(body.maxAccountsPerProxyPerChannel),
+            autoCrossChannelFallback: optBool(body.autoCrossChannelFallback),
         });
         if (retentionExplicit !== undefined && settings.logRetentionDays !== prevSettings.logRetentionDays && settings.logRetentionDays > 0) {
             deps.statsRepo.clearLogs({ olderThanDays: settings.logRetentionDays });

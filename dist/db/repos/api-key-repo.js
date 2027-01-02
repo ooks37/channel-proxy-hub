@@ -397,6 +397,8 @@ export const DEFAULT_GLOBAL_SETTINGS = {
     alertFailureBurstThreshold: 5,
     // Per-IP per-channel account limit (0 = unlimited)
     maxAccountsPerProxyPerChannel: 0,
+    // Automatic cross-channel emergency fallback when configured route targets are exhausted
+    autoCrossChannelFallback: true,
 };
 
 const VALID_STRATEGIES = new Set([
@@ -405,6 +407,8 @@ const VALID_STRATEGIES = new Set([
     'global-expiry-first',
     'balance-first',
     'weighted-rr',
+    'smart-health',
+    'cost-first',
 ]);
 const VALID_DEBUG_MODES = new Set(['off', 'errors-only', 'all']);
 const VALID_WEBHOOK_TYPES = new Set(['auto', 'feishu', 'dingtalk', 'telegram', 'slack', 'discord', 'generic']);
@@ -477,6 +481,9 @@ function normalizeSettings(parsed, base = DEFAULT_GLOBAL_SETTINGS) {
             : Number(base.alertCreditThreshold ?? 0),
         alertFailureBurstThreshold: clampInt(parsed.alertFailureBurstThreshold, 1, 100, base.alertFailureBurstThreshold ?? 5),
         maxAccountsPerProxyPerChannel: clampInt(parsed.maxAccountsPerProxyPerChannel, 0, 1000, base.maxAccountsPerProxyPerChannel ?? 0),
+        autoCrossChannelFallback: parsed.autoCrossChannelFallback !== undefined
+            ? Boolean(parsed.autoCrossChannelFallback)
+            : base.autoCrossChannelFallback !== false,
     };
 }
 

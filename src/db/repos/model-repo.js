@@ -25,10 +25,13 @@ export function normalizeModelKey(raw) {
     let s = String(raw || '').trim().toLowerCase();
     if (!s)
         return '';
-    s = s.replace(/^(pro\/|sn-|trae-|zaicoding_|zai_|anthropic\/|openai\/|google\/|deepseek-ai\/|qwen\/|meta-llama\/|z-ai\/|raccoon\/|workbuddy-cn\/|workbuddy-intl\/|zcode-cn\/|zcode-intl\/|modelscope-cn\/|qoder-cn\/|qoder-intl\/|doubao\/|doubao-work\/|aws-quick\/|phanthy-work\/|codex\/|chatgpt\/|muse\/|muse-ai\/)/, '');
+    s = s.replace(/^(pro\/|sn-|trae-|person-|zaicoding_|zai_|anthropic\/|openai\/|google\/|deepseek-ai\/|moonshotai\/|zhipuai\/|minimaxai\/|sensetime\/|bytedance\/|qwen\/|meta-llama\/|z-ai\/|raccoon\/|workbuddy-cn\/|workbuddy-intl\/|zcode-cn\/|zcode-intl\/|modelscope-cn\/|qoder-cn\/|qoder-intl\/|doubao\/|doubao-work\/|aws-quick\/|phanthy-work\/|codex\/|chatgpt\/|muse\/|muse-ai\/)/, '');
     for (let prev = ''; prev !== s;) {
         prev = s;
-        s = s.replace(/-(p|sg|1017|solo|free)$/, '');
+        s = s
+            .replace(/-(p|sg|solo|free|official)$/, '')
+            .replace(/-(?:202[4-9]|2[4-9])(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])$/, '')
+            .replace(/-(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])$/, '');
     }
     return s.replace(/(\d)-(\d)/g, '$1.$2').replace(/_/g, '-');
 }

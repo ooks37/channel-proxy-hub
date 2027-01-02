@@ -257,7 +257,7 @@ export async function buildApp(options = {}) {
                 aliases: ['deepseek-flash', 'deepseek-v4-flash'],
                 strategy: 'channel-then-expiry',
                 stickyTtlSec: 1800,
-                queueTimeoutMs: 3000,
+                queueTimeoutMs: 15000,
                 enabled: true,
                 targets: [
                     { channelId: 'raccoon', upstreamModel: 'sn-deepseek-v4-1-flash-1017', priority: 1, enabled: true },
@@ -285,6 +285,7 @@ export async function buildApp(options = {}) {
         listChannelAccounts: (cid) => accountRepo.listByChannel(cid),
         getChannelConfig: (cid) => configRepo.getOrCreate(cid),
         resolveCanonicalModel,
+        isChannelPaused: (cid) => Number(registry[cid]?.chatPauseMs?.() || 0) > 0,
         isModelEnabled: (cid, model) => {
             const m = lookupModel(cid, model);
             return m ? m.enabled !== false : true;

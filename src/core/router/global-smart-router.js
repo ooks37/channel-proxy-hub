@@ -567,6 +567,7 @@ export class GlobalSmartRouter {
     // Discovery and failover include queued candidates, but must never auto-disable an account.
     isAvailableForModel(acc, upstreamModel, now, excludeAccountIds, dispatch = false) {
         if (!acc || !this.isTargetModelEnabled(acc.channelId, upstreamModel)) return false;
+        if (this.deps.isChannelPaused?.(acc.channelId)) return false;
         const busy = dispatch ? this.getInFlightCount(acc.id) : 0;
         if (!isAccountEligible(acc, busy, now, excludeAccountIds)) return false;
         if (dispatch && (busy >= this.getEffectiveMaxConcurrency(acc, now) || this.getPacingUnlockAt(acc.id, now) > now))
@@ -583,6 +584,8 @@ export class GlobalSmartRouter {
     /** Returns true ONLY when the sticky account is healthy/enabled/unblocked and merely saturated at maxConcurrency */
     isStickyBusyOnly(acc, upstreamModel, now, excludeAccountIds) {
         if (!acc || !acc.enabled)
+            return false;
+        if (this.deps.isChannelPaused?.(acc.channelId))
             return false;
         if (!this.isTargetModelEnabled(acc.channelId, upstreamModel))
             return false;
@@ -773,7 +776,7 @@ export class GlobalSmartRouter {
                 aliases: [],
                 strategy: context.fallbackDefaults?.strategy ?? 'channel-then-expiry',
                 stickyTtlSec: context.fallbackDefaults?.stickyTtlSec ?? 1800,
-                queueTimeoutMs: context.fallbackDefaults?.queueTimeoutMs ?? 3000,
+                queueTimeoutMs: context.fallbackDefaults?.queueTimeoutMs ?? 15000,
                 enabled: true,
                 targets: context.fallbackTargets,
                 createdAt: 0,
@@ -783,6 +786,7 @@ export class GlobalSmartRouter {
         if (!route) {
             throw new NoAvailableAccountError(`全局路由未找到模型 "${requestedModel}"，请在「全局路由」配置规则或在对应反代专区启用该模型`, 404);
         }
+        const originalRoute = route;
         if (context.allowedChannels && context.allowedChannels.size > 0) {
             const scopedTargets = route.targets.filter((t) => context.allowedChannels.has(t.channelId));
             if (scopedTargets.length === 0) {
@@ -810,11 +814,68 @@ export class GlobalSmartRouter {
                 promotedLowContext: tiered.promotedLowContext,
             };
         }
-        const lease = await this.acquireForRoute(route, context, stickyScope);
-        if (contextRouting && lease) {
-            lease.contextRouting = contextRouting;
+        try {
+            const lease = await this.acquireForRoute(route, context, stickyScope);
+            if (contextRouting && lease) {
+                lease.contextRouting = contextRouting;
+            }
+            return lease;
         }
-        return lease;
+        catch (err) {
+            if (err instanceof NoAvailableAccountError &&
+                err.statusCode !== 499 &&
+                Array.isArray(context.emergencyFallbackTargets) &&
+                context.emergencyFallbackTargets.length > 0) {
+                let fbTargets = context.emergencyFallbackTargets.filter((t) => t.enabled &&
+                    (!context.allowedChannels || context.allowedChannels.size === 0 || context.allowedChannels.has(t.channelId)) &&
+                    this.isTargetModelEnabled(t.channelId, t.upstreamModel));
+                if (fbTargets.length > 0) {
+                    const fbTiered = this._applyContextTiering(fbTargets, estTokens, reqMaxOut, `${originalRoute.unifiedModel}:autofb`);
+                    const fbRoute = {
+                        id: `autofb-${originalRoute.id || requestedModel}`,
+                        unifiedModel: originalRoute.unifiedModel,
+                        displayName: originalRoute.displayName || requestedModel,
+                        aliases: originalRoute.aliases || [],
+                        strategy: originalRoute.strategy === 'smart-health' || originalRoute.strategy === 'cost-first'
+                            ? originalRoute.strategy
+                            : 'smart-health',
+                        stickyTtlSec: Math.min(300, Number(originalRoute.stickyTtlSec ?? 300)),
+                        queueTimeoutMs: Math.min(2500, Number(originalRoute.queueTimeoutMs ?? 2500)),
+                        enabled: true,
+                        targets: fbTiered.mode !== 'normal' ? fbTiered.activeTargets : fbTargets,
+                        createdAt: 0,
+                        updatedAt: 0,
+                    };
+                    try {
+                        const fbLease = await this.acquireForRoute(fbRoute, {
+                            ...context,
+                            queueTimeoutMsOverride: Math.min(2500, context.queueTimeoutMsOverride ?? 2500),
+                        }, fbTiered.stickyScope);
+                        if (fbLease) {
+                            fbLease.autoCrossChannelFallback = true;
+                            if (fbTiered.mode !== 'normal') {
+                                fbLease.contextRouting = {
+                                    estimatedInputTokens: estTokens,
+                                    skippedCount: fbTiered.mode === 'largest-fallback' ? 0 : fbTiered.overflowed.length,
+                                    skippedTargets: fbTiered.mode === 'largest-fallback' ? [] : fbTiered.overflowed.map((o) => ({
+                                        channelId: o.target.channelId,
+                                        upstreamModel: o.target.upstreamModel,
+                                        maxContextTokens: o.maxContextTokens,
+                                    })),
+                                    mode: fbTiered.mode,
+                                    promotedLowContext: fbTiered.promotedLowContext,
+                                };
+                            }
+                            return fbLease;
+                        }
+                    }
+                    catch {
+                        // Fall through and throw the primary route's diagnostic error
+                    }
+                }
+            }
+            throw err;
+        }
     }
     acquirePinnedLease(channelId, upstreamModel, accountId) {
         const acc = this.deps.listChannelAccounts(channelId).find((a) => a.id === accountId);
@@ -847,6 +908,8 @@ export class GlobalSmartRouter {
         const enabledTargets = route.targets.filter((t) => t.enabled);
         for (const t of enabledTargets) {
             if (!this.isTargetModelEnabled(t.channelId, t.upstreamModel))
+                continue;
+            if (this.deps.isChannelPaused?.(t.channelId))
                 continue;
             for (const acc of this.accountsForTarget(t)) {
                 if (!acc.enabled || excludeAccountIds?.has(acc.id))
@@ -887,6 +950,8 @@ export class GlobalSmartRouter {
         const enabledTargets = route.targets.filter((t) => t.enabled);
         for (const t of enabledTargets) {
             if (!this.isTargetModelEnabled(t.channelId, t.upstreamModel))
+                continue;
+            if (this.deps.isChannelPaused?.(t.channelId))
                 continue;
             for (const acc of this.accountsForTarget(t)) {
                 if (!acc.enabled || excludeAccountIds?.has(acc.id))
@@ -1017,11 +1082,16 @@ export class GlobalSmartRouter {
         let limiterBlocked = 0;
         let keyBlocked = 0;
         let cooldownBlocked = 0;
+        let pausedChannels = 0;
         let earliestUnlockAt = null;
 
         for (const t of enabledTargets) {
             if (!this.isTargetModelEnabled(t.channelId, t.upstreamModel)) {
                 disabledModelTargets++;
+                continue;
+            }
+            if (this.deps.isChannelPaused?.(t.channelId)) {
+                pausedChannels++;
                 continue;
             }
             for (const acc of this.accountsForTarget(t)) {
@@ -1075,7 +1145,8 @@ export class GlobalSmartRouter {
         const parts = [];
         let retryAfterSec;
         if (enabledAccounts === 0) {
-            if (unsupported) parts.push(`${unsupported} 个端点不支持目标模型，请检查同步目录或模型映射`);
+            if (pausedChannels > 0) parts.push(`${pausedChannels} 个目标渠道触发风控暂停中`);
+            else if (unsupported) parts.push(`${unsupported} 个端点不支持目标模型，请检查同步目录或模型映射`);
             else if (disabledModelTargets > 0 && disabledAccounts === 0) {
                 parts.push(`${disabledModelTargets} 个目标模型已在对应专区停用`);
             }
@@ -1084,6 +1155,9 @@ export class GlobalSmartRouter {
             }
         }
         else {
+            if (pausedChannels > 0) {
+                parts.push(`${pausedChannels} 个渠道风控暂停中`);
+            }
             if (cooldownBlocked > 0) {
                 if (earliestUnlockAt && earliestUnlockAt > now) {
                     retryAfterSec = Math.max(1, Math.ceil((earliestUnlockAt - now) / 1000));
@@ -1178,13 +1252,26 @@ export class GlobalSmartRouter {
                         const stickySunk = Boolean(this.deps.cooldownRepo?.isIn429Sink(acc.id, canon, now) ||
                             (canon !== target.upstreamModel && this.deps.cooldownRepo?.isIn429Sink(acc.id, target.upstreamModel, now)));
                         const stickyHealth = this.getAccountHealth(acc.id, now);
+                        const stickyLatMs = this.getAccountLatencyMs(acc, now);
                         const stickyDegraded = stickySunk || stickyHealth.consecutiveErrors >= 2 || (stickyHealth.errCount >= 3 && stickyHealth.recentSuccessRate < 0.55);
-                        const hasCleanAlternative = stickyDegraded && getCandidates().some((c) => {
+                        const stickySlowDegraded = route.strategy === 'smart-health' &&
+                            stickyLatMs != null && stickyLatMs >= 15_000 &&
+                            getCandidates().some((c) => {
+                                if (c.account.id === acc.id || c.sunk) return false;
+                                const ch = this.getAccountHealth(c.account.id, now);
+                                if (ch.consecutiveErrors > 0) return false;
+                                const cLat = this.getAccountLatencyMs(c.account, now);
+                                return cLat != null && cLat > 0 && cLat * 2.5 <= stickyLatMs;
+                            });
+                        const stickyDowngradedFailback = route.strategy === 'channel-then-expiry' &&
+                            (stickySunk || stickyHealth.consecutiveErrors >= 1) &&
+                            getCandidates().some((c) => c.target.priority < target.priority && !c.sunk && this.getAccountHealth(c.account.id, now).consecutiveErrors === 0);
+                        const hasCleanAlternative = stickySlowDegraded || stickyDowngradedFailback || (stickyDegraded && getCandidates().some((c) => {
                             if (c.account.id === acc.id) return false;
                             if (c.sunk) return false;
                             const ch = this.getAccountHealth(c.account.id, now);
                             return ch.consecutiveErrors === 0;
-                        });
+                        }));
                         if (!hasCleanAlternative) {
                             sticky.expiresAt = now + route.stickyTtlSec * 1000;
                             return this.reserveSlot(route, stickyScope, target, acc, true, sessionKey, false);
@@ -1425,6 +1512,10 @@ export class GlobalSmartRouter {
             }
             if (!this.isTargetModelEnabled(t.channelId, t.upstreamModel)) {
                 skippedTargets.push({ channelId: t.channelId, upstreamModel: t.upstreamModel, priority: t.priority, reason: '模型已在所属分舱禁用' });
+                continue;
+            }
+            if (this.deps.isChannelPaused?.(t.channelId)) {
+                skippedTargets.push({ channelId: t.channelId, upstreamModel: t.upstreamModel, priority: t.priority, reason: '渠道触发风控暂停中' });
                 continue;
             }
             activeTargets.push(t);

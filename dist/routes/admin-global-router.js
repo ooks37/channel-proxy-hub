@@ -84,8 +84,7 @@ export function registerAdminGlobalRouterRoutes(app, deps) {
                 for (const r of tRows) {
                     const reqs = Number(r.reqs ?? 0);
                     const ok = Number(r.ok_reqs ?? 0);
-                    const key = `${String(r.channel_id)}::${String(r.upstream_model || '').toLowerCase()}`;
-                    targetTelemetry[key] = {
+                    const teleObj = {
                         channelId: String(r.channel_id),
                         upstreamModel: String(r.upstream_model || ''),
                         requests24h: reqs,
@@ -97,6 +96,15 @@ export function registerAdminGlobalRouterRoutes(app, deps) {
                         avgTtftMs: r.avg_ttft != null ? Number(r.avg_ttft) : null,
                         avgOutputTps: r.avg_tps != null ? Number(r.avg_tps) : null,
                     };
+                    const key = `${String(r.channel_id)}::${String(r.upstream_model || '').toLowerCase()}`;
+                    targetTelemetry[key] = teleObj;
+                    const nKey = normalizeModelKey(r.upstream_model);
+                    if (nKey) {
+                        const normKey = `${String(r.channel_id)}::norm::${nKey}`;
+                        if (!targetTelemetry[normKey] || reqs > targetTelemetry[normKey].requests24h) {
+                            targetTelemetry[normKey] = teleObj;
+                        }
+                    }
                 }
                 const rRows = dbRef.prepare(`
                     SELECT LOWER(model) as mkey,
@@ -236,6 +244,7 @@ export function registerAdminGlobalRouterRoutes(app, deps) {
             routeStats24h,
             stickySessions: enrichStickySessions(deps.router.listStickySessions()),
             learnedContextLimits: deps.router.listLearnedContextLimits?.() || [],
+            autoCrossChannelFallback: deps.globalSettingsRepo?.get?.()?.autoCrossChannelFallback !== false,
         };
     });
     const upsertRouteHandler = async (body, reply, forcedEditingId) => {
@@ -767,6 +776,141 @@ export function registerAdminGlobalRouterRoutes(app, deps) {
                 if (j.applied) appliedCount++;
                 items.push({ routeId: r.id, unifiedModel: r.unifiedModel, changed: Boolean(j.changed), applied: Boolean(j.applied) });
             }
+        }
+        return { ok: true, totalChecked: routes.length, changedCount, appliedCount, items };
+    });
+    app.post('/api/global-router/sync-cross-channel', async (req) => {
+        const body = req.body && typeof req.body === 'object' ? req.body : {};
+        const apply = Boolean(body.apply);
+        const targetRouteId = body.routeId ? String(body.routeId).trim() : '';
+        const routes = targetRouteId
+            ? [deps.routerRepo.getById(targetRouteId)].filter(Boolean)
+            : deps.routerRepo.listAll().filter((r) => r.enabled);
+        const UNHEALTHY_ACCOUNT_RE = /刷新令牌已失效|已吊销|Cookie 已失效|ECONNREFUSED|Fail-Closed|Please bind your Alibaba Cloud|绑定阿里云/i;
+        const SKIP_AUTO_CHANNEL_MODELS = new Set([
+            'workbuddy-intl::gpt-6.3-astra',
+            'modelscope-cn::*',
+        ]);
+        const items = [];
+        let changedCount = 0;
+        let appliedCount = 0;
+        for (const r of routes) {
+            const origTargets = Array.isArray(r.targets) ? r.targets.map((t) => ({ ...t })) : [];
+            const nextTargets = [];
+            const fixedModels = [];
+            const removedModels = [];
+            const addedChannels = [];
+            const seenChannelModels = new Set();
+            for (const t of origTargets) {
+                if (t.channelId === 'custom-api') {
+                    const k = `${t.channelId}::${t.accountId || ''}::${String(t.upstreamModel || '').toLowerCase()}`;
+                    if (!seenChannelModels.has(k)) {
+                        seenChannelModels.add(k);
+                        nextTargets.push(t);
+                    }
+                    continue;
+                }
+                const chModels = deps.modelRepo ? deps.modelRepo.listByChannel(t.channelId) : [];
+                if (chModels.length > 0) {
+                    const exact = deps.modelRepo.findAnyByModelOrAlias(t.channelId, t.upstreamModel);
+                    if (exact && exact.enabled !== false) {
+                        const resolved = exact.upstreamId || exact.modelId;
+                        if (resolved !== t.upstreamModel) {
+                            fixedModels.push({ channelId: t.channelId, from: t.upstreamModel, to: resolved });
+                            t.upstreamModel = resolved;
+                        }
+                    }
+                    else {
+                        const norm = deps.modelRepo.findNormalizedMatch?.(t.channelId, t.upstreamModel);
+                        if (norm && norm.enabled !== false) {
+                            const resolved = norm.upstreamId || norm.modelId;
+                            fixedModels.push({ channelId: t.channelId, from: t.upstreamModel, to: resolved });
+                            t.upstreamModel = resolved;
+                        }
+                        else {
+                            removedModels.push({ channelId: t.channelId, upstreamModel: t.upstreamModel, reason: '模型在渠道目录中已下架或停用' });
+                            continue;
+                        }
+                    }
+                }
+                const k = `${t.channelId}::${String(t.upstreamModel || '').toLowerCase()}`;
+                if (!seenChannelModels.has(k)) {
+                    seenChannelModels.add(k);
+                    nextTargets.push(t);
+                }
+            }
+            const existingChannels = new Set(nextTargets.map((t) => t.channelId));
+            const routeKey = normalizeModelKey(r.unifiedModel);
+            const candidates = [];
+            if (routeKey && deps.modelRepo) {
+                for (const cid of CHANNEL_IDS) {
+                    if (cid === 'custom-api' || existingChannels.has(cid))
+                        continue;
+                    if (SKIP_AUTO_CHANNEL_MODELS.has(`${cid}::*`) || SKIP_AUTO_CHANNEL_MODELS.has(`${cid}::${routeKey}`))
+                        continue;
+                    const accs = deps.accountRepo.listByChannel(cid).filter((a) => a.enabled &&
+                        !UNHEALTHY_ACCOUNT_RE.test(String(a.lastError || '')) &&
+                        (a.remainCredits === null || a.remainCredits > 0 || a.quotaDetail?.unlimited));
+                    if (accs.length === 0)
+                        continue;
+                    const exact = deps.modelRepo.findAnyByModelOrAlias(cid, r.unifiedModel);
+                    const matched = (exact && exact.enabled)
+                        ? exact
+                        : (exact && !exact.enabled ? null : deps.modelRepo.findNormalizedMatch?.(cid, r.unifiedModel));
+                    if (!matched || !matched.enabled)
+                        continue;
+                    if (matched.capabilities?.chat === false)
+                        continue;
+                    const totalCredits = accs.reduce((s, a) => s + (typeof a.remainCredits === 'number' && Number.isFinite(a.remainCredits) ? a.remainCredits : 1000), 0);
+                    candidates.push({
+                        channelId: cid,
+                        upstreamModel: matched.upstreamId || matched.modelId,
+                        usableAccounts: accs.length,
+                        totalCredits,
+                    });
+                }
+            }
+            candidates.sort((a, b) => b.usableAccounts - a.usableAccounts || b.totalCredits - a.totalCredits);
+            for (const c of candidates) {
+                nextTargets.push({
+                    channelId: c.channelId,
+                    upstreamModel: c.upstreamModel,
+                    priority: nextTargets.length + 1,
+                    weight: 1,
+                    enabled: true,
+                });
+                addedChannels.push({ channelId: c.channelId, upstreamModel: c.upstreamModel, usableAccounts: c.usableAccounts });
+            }
+            // Never strip a route down to 0 enabled targets
+            const finalTargets = nextTargets.some((t) => t.enabled)
+                ? nextTargets.map((t, idx) => ({ ...t, priority: idx + 1 }))
+                : origTargets;
+            const changed = JSON.stringify(finalTargets.map((t) => `${t.channelId}:${t.accountId || ''}:${t.upstreamModel}:${t.priority}:${t.enabled}`)) !==
+                JSON.stringify(origTargets.map((t) => `${t.channelId}:${t.accountId || ''}:${t.upstreamModel}:${t.priority}:${t.enabled}`));
+            if (changed) changedCount++;
+            let applied = false;
+            if (apply && changed) {
+                const updated = deps.routerRepo.upsert({
+                    ...r,
+                    queueTimeoutMs: Math.max(15000, Number(r.queueTimeoutMs || 0)),
+                    targets: finalTargets,
+                });
+                deps.responseCache?.clear?.();
+                deps.router.clearStickyForRoute?.(updated);
+                applied = true;
+                appliedCount++;
+            }
+            items.push({
+                routeId: r.id,
+                unifiedModel: r.unifiedModel,
+                changed,
+                applied,
+                beforeCount: origTargets.length,
+                afterCount: finalTargets.length,
+                fixedModels,
+                removedModels,
+                addedChannels,
+            });
         }
         return { ok: true, totalChecked: routes.length, changedCount, appliedCount, items };
     });

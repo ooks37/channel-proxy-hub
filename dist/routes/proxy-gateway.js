@@ -914,17 +914,55 @@ export function registerProxyGatewayRoutes(app, deps) {
             .listByChannel('custom-api')
             .some((a) => a.enabled && (!requireDeclaration || hasCustomApiModelRules(a)) && Boolean(matchCustomApiAccountModel(a, modelName)));
     };
-    const buildFallbackTargetsForModel = (requestedModel) => {
-        const targets = [];
-        let prio = 1;
+    const buildFallbackTargetsForModel = (requestedModel, options = {}) => {
+        const excludeChannelIds = options.excludeChannelIds instanceof Set ? options.excludeChannelIds : null;
+        const requireHealthyAccount = Boolean(options.requireHealthyAccount);
+        const now = Date.now();
+        const rawMatches = [];
         for (const cid of CHANNEL_IDS) {
-            const m = deps.modelRepo.findAnyByModelOrAlias(cid, requestedModel);
-            if (m && m.enabled) {
-                targets.push({ channelId: cid, upstreamModel: m.upstreamId, priority: prio++, enabled: true });
-            }
+            if (cid === 'custom-api')
+                continue;
+            if (excludeChannelIds && excludeChannelIds.has(cid))
+                continue;
+            if (Number(deps.registry[cid]?.chatPauseMs?.() || 0) > 0)
+                continue;
+            const exact = deps.modelRepo.findAnyByModelOrAlias(cid, requestedModel);
+            const m = (exact && exact.enabled)
+                ? exact
+                : (exact && !exact.enabled ? null : deps.modelRepo.findNormalizedMatch?.(cid, requestedModel));
+            if (!m || !m.enabled)
+                continue;
+            const accs = deps.accountRepo.listByChannel(cid);
+            const usableCount = accs.filter((a) => a.enabled &&
+                (a.remainCredits === null || a.remainCredits > 0 || a.quotaDetail?.unlimited) &&
+                (!a.cooldownUntil || a.cooldownUntil <= now)).length;
+            if (requireHealthyAccount && usableCount === 0)
+                continue;
+            rawMatches.push({
+                channelId: cid,
+                upstreamModel: m.upstreamId,
+                enabled: true,
+                exactMatch: Boolean(exact && exact.enabled),
+                usableCount,
+            });
         }
-        if (!targets.some((t) => t.channelId === 'custom-api') && hasEnabledCustomApiMatch(requestedModel, true)) {
-            targets.push({ channelId: 'custom-api', upstreamModel: requestedModel, priority: prio++, enabled: true });
+        rawMatches.sort((a, b) => {
+            if ((b.usableCount > 0) !== (a.usableCount > 0))
+                return b.usableCount > 0 ? 1 : -1;
+            if (b.exactMatch !== a.exactMatch)
+                return b.exactMatch ? 1 : -1;
+            return b.usableCount - a.usableCount;
+        });
+        const targets = rawMatches.map((item, idx) => ({
+            channelId: item.channelId,
+            upstreamModel: item.upstreamModel,
+            priority: idx + 1,
+            enabled: true,
+        }));
+        if ((!excludeChannelIds || !excludeChannelIds.has('custom-api')) &&
+            !targets.some((t) => t.channelId === 'custom-api') &&
+            hasEnabledCustomApiMatch(requestedModel, true)) {
+            targets.push({ channelId: 'custom-api', upstreamModel: requestedModel, priority: targets.length + 1, enabled: true });
         }
         return targets;
     };
@@ -1209,10 +1247,20 @@ export function registerProxyGatewayRoutes(app, deps) {
         const refreshedAccountIds = new Set();
         const attemptsTrace = [];
         const autoFallbackTargets = !forcedChannelId && !matchedRoute ? buildFallbackTargetsForModel(lookupModel) : null;
+        const autoCrossChannelEnabled = globalSettings.autoCrossChannelFallback !== false;
+        const emergencyFallbackTargets = !forcedChannelId && !pinnedAccountId && matchedRoute && autoCrossChannelEnabled
+            ? buildFallbackTargetsForModel(matchedRoute.unifiedModel || lookupModel, {
+                excludeChannelIds: new Set((matchedRoute.targets || []).map((t) => t.channelId)),
+                requireHealthyAccount: true,
+            }).filter((t) => !allowedChannels || allowedChannels.has(t.channelId))
+            : [];
         const routeTargets = !forcedChannelId ? (matchedRoute?.targets ?? autoFallbackTargets) : null;
         const enabledRouteTargets = routeTargets
             ? routeTargets.filter((t) => t.enabled && (!allowedChannels || allowedChannels.has(t.channelId)))
             : [];
+        const allFailoverTargets = emergencyFallbackTargets.length > 0
+            ? [...enabledRouteTargets, ...emergencyFallbackTargets]
+            : enabledRouteTargets;
         // A configured retry budget is a hard ceiling, independent of unrelated pool sizes.
         const maxAttempts = pinnedAccountId ? 1 : 1 + Math.floor(configuredRetries);
         const isModelOrEndpointError = (statusCode, errSnippet = '') => !isContextLengthError(statusCode, errSnippet) && (statusCode === 404 ||
@@ -1265,10 +1313,10 @@ export function registerProxyGatewayRoutes(app, deps) {
             }
         };
         const hasUntriedFallbackChannel = (currentChannelId) => {
-            if (forcedChannelId || enabledRouteTargets.length <= 1)
+            if (forcedChannelId || allFailoverTargets.length <= 1)
                 return false;
             const now = Date.now();
-            return enabledRouteTargets.some((t) => {
+            return allFailoverTargets.some((t) => {
                 if (t.channelId === currentChannelId)
                     return false;
                 if (deps.router?.isTargetModelEnabled && !deps.router.isTargetModelEnabled(t.channelId, t.upstreamModel))
@@ -1280,12 +1328,12 @@ export function registerProxyGatewayRoutes(app, deps) {
             });
         };
         const maybeCascadeFailingChannel = (failedLease, statusCode, errKind) => {
-            if (!failedLease || forcedChannelId || enabledRouteTargets.length <= 1)
+            if (!failedLease || forcedChannelId || allFailoverTargets.length <= 1)
                 return;
             const cid = failedLease.channelId;
             const count = (channelFailureCounts.get(cid) ?? 0) + 1;
             channelFailureCounts.set(cid, count);
-            const threshold = (statusCode === 402 || errKind === 'quota_limited' || statusCode === 403) ? 2 : 3;
+            const threshold = errKind === 'risk_blocked' ? 1 : 2;
             if (count >= threshold && hasUntriedFallbackChannel(cid)) {
                 for (const chAcc of deps.accountRepo.listByChannel(cid)) {
                     excludedAccountIds.add(chAcc.id);
@@ -1333,9 +1381,9 @@ export function registerProxyGatewayRoutes(app, deps) {
                 }
                 return false;
             }
-            if (!routeTargets || routeTargets.length === 0)
+            if (!allFailoverTargets || allFailoverTargets.length === 0)
                 return false;
-            return routeTargets.some((t) => {
+            return allFailoverTargets.some((t) => {
                 if (!t.enabled)
                     return false;
                 if (allowedChannels && !allowedChannels.has(t.channelId))
@@ -1476,7 +1524,7 @@ export function registerProxyGatewayRoutes(app, deps) {
         let lastErrorStatus = 502;
         let lastErrorBody = formatProtocolError(protocol, '无可用上游账号');
         let pendingFailureRecord = null;
-        for (let attempt = 0; attempt < maxAttempts; attempt++) {
+        attemptLoop: for (let attempt = 0; attempt < maxAttempts; attempt++) {
             // Backoff only after the previous lease, key slot and listeners were released in finally.
             if (pendingRetryDelay) {
                 await waitInterruptible(pendingRetryDelay);
@@ -1516,6 +1564,9 @@ export function registerProxyGatewayRoutes(app, deps) {
                 }
                 else {
                     const fallbackTargets = autoFallbackTargets;
+                    const retryQueueGraceMs = attempt > 0 && allFailoverTargets.length > 1
+                        ? Math.min(2500, Math.max(0, Number(globalSettings.defaultQueueTimeoutMs ?? 2500)))
+                        : 0;
                     lease = await deps.router.acquireRouteLease(lookupModel, {
                         sessionKey,
                         apiKeyId: apiKey?.id ?? null,
@@ -1524,6 +1575,7 @@ export function registerProxyGatewayRoutes(app, deps) {
                         excludeAccountIds: excludedAccountIds,
                         allowedChannels,
                         fallbackTargets,
+                        emergencyFallbackTargets: emergencyFallbackTargets.length > 0 ? emergencyFallbackTargets : undefined,
                         estimatedInputTokens: ctxEst.estInputTokens,
                         requestedMaxOutputTokens: ctxEst.requestedMaxOutputTokens,
                         fallbackDefaults: {
@@ -1531,7 +1583,7 @@ export function registerProxyGatewayRoutes(app, deps) {
                             stickyTtlSec: globalSettings.stickyEnabled === false ? 0 : globalSettings.defaultStickyTtlSec,
                             queueTimeoutMs: globalSettings.defaultQueueTimeoutMs,
                         },
-                        queueTimeoutMsOverride: concurrencyBackoffRounds > 0 ? 3500 : (attempt > 0 ? 0 : undefined),
+                        queueTimeoutMsOverride: concurrencyBackoffRounds > 0 ? 3500 : (attempt > 0 ? retryQueueGraceMs : undefined),
                         signal: queueAbort.signal,
                     });
                 }
@@ -1850,7 +1902,10 @@ export function registerProxyGatewayRoutes(app, deps) {
                     .header('X-CPH-Upstream-Model', encodeURIComponent(lease.outboundModel || lease.upstreamModel))
                     .header('X-CPH-Sticky', lease.stickyHit ? 'hit' : 'miss')
                     .header('X-CPH-Attempts', String(attemptsCount))
-                    .header('Access-Control-Expose-Headers', 'X-CPH-Request-Id,X-CPH-Channel,X-CPH-Account,X-CPH-Proxy,X-CPH-Upstream-Model,X-CPH-Sticky,X-CPH-Attempts,X-CPH-Reasoning,X-CPH-Cache,X-CPH-Context-Est,X-CPH-Context-Routed,X-Codex-Turn-State');
+                    .header('Access-Control-Expose-Headers', 'X-CPH-Request-Id,X-CPH-Channel,X-CPH-Account,X-CPH-Proxy,X-CPH-Upstream-Model,X-CPH-Sticky,X-CPH-Attempts,X-CPH-Reasoning,X-CPH-Cache,X-CPH-Context-Est,X-CPH-Context-Routed,X-CPH-Auto-Fallback,X-Codex-Turn-State');
+                if (lease.autoCrossChannelFallback) {
+                    base = base.header('X-CPH-Auto-Fallback', '1');
+                }
                 if (lease.channelId === 'codex' && typeof extraUpstreamHeaders?.['x-codex-turn-state'] === 'string' && extraUpstreamHeaders['x-codex-turn-state'].trim()) {
                     base = base.header('X-Codex-Turn-State', extraUpstreamHeaders['x-codex-turn-state'].trim());
                 }
@@ -1880,8 +1935,12 @@ export function registerProxyGatewayRoutes(app, deps) {
             const classifyChatError = (status, body) => pod.classifyChatError
                 ? pod.classifyChatError(status, body) : pod.classifyUpstreamError(status, body);
             const stopSessionRetry = (kind) => {
-                releaseOutcome = { cancelled: true };
+                releaseOutcome = { cancelled: true, breakSticky: true };
                 const revoked = kind === 'session_revoked';
+                const errStatus = revoked ? 401 : 403;
+                const errMsg = revoked
+                    ? 'WorkBuddy 国内版会话已失效，请通过官方登录重新授权。'
+                    : 'WorkBuddy 国内版上游拒绝请求，未确认登录过期，已保留凭据。';
                 if (revoked && !isTest) {
                     deps.quarantineManager?.recordLiveGatewayFailure?.(lease.channelId, lease.account, {
                         statusCode: 401,
@@ -1890,12 +1949,63 @@ export function registerProxyGatewayRoutes(app, deps) {
                         leaseAcquiredAt: lease.acquiredAt || 0,
                     });
                 }
-                reply.code(revoked ? 401 : 403).send(formatProtocolError(protocol, revoked
-                    ? 'WorkBuddy 国内版会话已失效，请通过官方登录重新授权。'
-                    : 'WorkBuddy 国内版上游拒绝请求，未确认登录过期，已保留凭据。', 'permission_error', kind));
+                const nowMs = Date.now();
+                excludedAccountIds.add(lease.account.id);
+                maybeCascadeFailingChannel(lease, errStatus, kind);
+                const hasSiblingOrFallback = !pinnedAccountId && attempt + 1 < maxAttempts && (
+                    deps.accountRepo.listByChannel(lease.channelId).some((a) => a.id !== lease.account.id && isAccountSelectableForFailover(lease.channelId, lease.upstreamModel, a, nowMs)) ||
+                    hasUntriedFallbackChannel(lease.channelId)
+                );
+                if (hasSiblingOrFallback) {
+                    attemptsTrace.push({
+                        attempt: attempt + 1,
+                        routeModel: lease.routeTargetModel || lease.upstreamModel,
+                        outboundModel: lease.outboundModel || lease.upstreamModel,
+                        channelId: lease.channelId,
+                        accountId: lease.account.id,
+                        accountName: lease.account.name,
+                        proxyLabel,
+                        statusCode: errStatus,
+                        latencyMs: Date.now() - startMs,
+                        error: errMsg,
+                        stickyHit: lease.stickyHit,
+                    });
+                    lastErrorStatus = errStatus;
+                    lastErrorBody = formatProtocolError(protocol, errMsg, 'permission_error', kind);
+                    pendingFailureRecord = {
+                        channelId: lease.channelId,
+                        accountId: lease.account.id,
+                        proxyId: effectiveProxyId,
+                        proxyLabel,
+                        model: requestedModel,
+                        upstreamModel: lease.upstreamModel,
+                        routeSource,
+                        statusCode: errStatus,
+                        inputTokens: 0,
+                        outputTokens: 0,
+                        cachedTokens: 0,
+                        latencyMs: Date.now() - startMs,
+                        apiKeyId: apiKey?.id ?? null,
+                        apiKeyName: auth?.keyLabel ?? null,
+                        isTest,
+                        stickyHit: lease.stickyHit,
+                        attemptsCount: attemptsTrace.length,
+                        creditMultiplier: resolveCreditMultiplier(lease),
+                        trace: [...attemptsTrace],
+                        disguiseReport: currentPrepared?.disguiseReport ?? null,
+                        errorMsg: errMsg,
+                        outputTps: null,
+                        debugReqJson: null,
+                        debugResJson: null,
+                    };
+                    return true;
+                }
+                reply.code(errStatus).send(formatProtocolError(protocol, errMsg, 'permission_error', kind));
+                return false;
             };
             const sendChatPause = (ms, fromUpstreamRisk = false) => {
-                releaseOutcome = { cancelled: true };
+                releaseOutcome = { cancelled: true, breakSticky: true };
+                const errMsg = 'WorkBuddy 国内版检测到异常行为，已暂停该渠道的对话请求。请在官方客户端核实账号状态。';
                 if (fromUpstreamRisk && !isTest) {
                     deps.quarantineManager?.recordLiveGatewayFailure?.(lease.channelId, lease.account, {
                         statusCode: 403,
@@ -1903,13 +2013,62 @@ export function registerProxyGatewayRoutes(app, deps) {
                         message: 'WorkBuddy 国内版触发风控/异常行为拦截 (risk_blocked)',
                     });
                 }
-                reply.header('Retry-After', String(Math.ceil(ms / 1000))).code(403).send(formatProtocolError(protocol,
-                    'WorkBuddy 国内版检测到异常行为，已暂停该渠道的对话请求。请在官方客户端核实账号状态。',
-                    'permission_error', 'risk_blocked'));
+                for (const chAcc of deps.accountRepo.listByChannel(lease.channelId)) {
+                    excludedAccountIds.add(chAcc.id);
+                }
+                if (!pinnedAccountId && attempt + 1 < maxAttempts && hasUntriedFallbackChannel(lease.channelId)) {
+                    attemptsTrace.push({
+                        attempt: attempt + 1,
+                        routeModel: lease.routeTargetModel || lease.upstreamModel,
+                        outboundModel: lease.outboundModel || lease.upstreamModel,
+                        channelId: lease.channelId,
+                        accountId: lease.account.id,
+                        accountName: lease.account.name,
+                        proxyLabel,
+                        statusCode: 403,
+                        latencyMs: Date.now() - startMs,
+                        error: errMsg,
+                        stickyHit: lease.stickyHit,
+                    });
+                    lastErrorStatus = 403;
+                    lastErrorBody = formatProtocolError(protocol, errMsg, 'permission_error', 'risk_blocked');
+                    pendingFailureRecord = {
+                        channelId: lease.channelId,
+                        accountId: lease.account.id,
+                        proxyId: effectiveProxyId,
+                        proxyLabel,
+                        model: requestedModel,
+                        upstreamModel: lease.upstreamModel,
+                        routeSource,
+                        statusCode: 403,
+                        inputTokens: 0,
+                        outputTokens: 0,
+                        cachedTokens: 0,
+                        latencyMs: Date.now() - startMs,
+                        apiKeyId: apiKey?.id ?? null,
+                        apiKeyName: auth?.keyLabel ?? null,
+                        isTest,
+                        stickyHit: lease.stickyHit,
+                        attemptsCount: attemptsTrace.length,
+                        creditMultiplier: resolveCreditMultiplier(lease),
+                        trace: [...attemptsTrace],
+                        disguiseReport: currentPrepared?.disguiseReport ?? null,
+                        errorMsg: errMsg,
+                        outputTps: null,
+                        debugReqJson: null,
+                        debugResJson: null,
+                    };
+                    return true;
+                }
+                reply.header('Retry-After', String(Math.ceil(ms / 1000))).code(403).send(formatProtocolError(protocol, errMsg, 'permission_error', 'risk_blocked'));
+                return false;
             };
             try {
                 const pauseMs = pod.chatPauseMs?.();
-                if (pauseMs > 0) return sendChatPause(pauseMs);
+                if (pauseMs > 0) {
+                    if (sendChatPause(pauseMs)) continue attemptLoop;
+                    return;
+                }
                 if (typeof pod.ensureReadyForChat === 'function') {
                   try {
                     const runReady = () => refreshCurrentAccount(deps, lease.channelId, lease.account, async fresh => ({
@@ -2564,8 +2723,8 @@ export function registerProxyGatewayRoutes(app, deps) {
                         };
                         let parsedErr = parseRawErr(rawRes.rawErrorText);
                         let errKind = classifyChatError(rawRes.status, parsedErr);
-                        if (errKind === 'session_revoked' || errKind === 'auth_unconfirmed') return stopSessionRetry(errKind);
-                        if (errKind === 'risk_blocked') return sendChatPause(pod.chatPauseMs(), true);
+                        if (errKind === 'session_revoked' || errKind === 'auth_unconfirmed') { if (stopSessionRetry(errKind)) continue attemptLoop; return; }
+                        if (errKind === 'risk_blocked') { if (sendChatPause(pod.chatPauseMs(), true)) continue attemptLoop; return; }
                         if (errKind === 'token_expired' && (await tryRefreshToken())) {
                             prepared = await buildPrepared(false);
                             currentPrepared = prepared;
@@ -2584,8 +2743,8 @@ export function registerProxyGatewayRoutes(app, deps) {
                         if (rawRes.status < 200 || rawRes.status >= 300) {
                             parsedErr = parseRawErr(rawRes.rawErrorText);
                             errKind = classifyChatError(rawRes.status, parsedErr);
-                            if (errKind === 'session_revoked' || errKind === 'auth_unconfirmed') return stopSessionRetry(errKind);
-                            if (errKind === 'risk_blocked') return sendChatPause(pod.chatPauseMs(), true);
+                            if (errKind === 'session_revoked' || errKind === 'auth_unconfirmed') { if (stopSessionRetry(errKind)) continue attemptLoop; return; }
+                            if (errKind === 'risk_blocked') { if (sendChatPause(pod.chatPauseMs(), true)) continue attemptLoop; return; }
                             const errSnippet = String(rawRes.rawErrorText || '').slice(0, 300);
                             const attemptLatencyMs = Date.now() - startMs;
                             attemptsTrace.push({
@@ -2873,8 +3032,8 @@ export function registerProxyGatewayRoutes(app, deps) {
                         };
                         let parsedErr = parseStreamErr(upstreamRes.rawErrorText);
                         let errKind = classifyChatError(upstreamRes.status, parsedErr);
-                        if (errKind === 'session_revoked' || errKind === 'auth_unconfirmed') return stopSessionRetry(errKind);
-                        if (errKind === 'risk_blocked') return sendChatPause(pod.chatPauseMs(), true);
+                        if (errKind === 'session_revoked' || errKind === 'auth_unconfirmed') { if (stopSessionRetry(errKind)) continue attemptLoop; return; }
+                        if (errKind === 'risk_blocked') { if (sendChatPause(pod.chatPauseMs(), true)) continue attemptLoop; return; }
                         if (errKind === 'content_blocked') {
                             degradedAttempted = true;
                             prepared = streamPrepared(await buildPrepared(true));
@@ -2891,8 +3050,8 @@ export function registerProxyGatewayRoutes(app, deps) {
                         if (upstreamRes.status < 200 || upstreamRes.status >= 300) {
                             parsedErr = parseStreamErr(upstreamRes.rawErrorText);
                             errKind = classifyChatError(upstreamRes.status, parsedErr);
-                            if (errKind === 'session_revoked' || errKind === 'auth_unconfirmed') return stopSessionRetry(errKind);
-                            if (errKind === 'risk_blocked') return sendChatPause(pod.chatPauseMs(), true);
+                            if (errKind === 'session_revoked' || errKind === 'auth_unconfirmed') { if (stopSessionRetry(errKind)) continue attemptLoop; return; }
+                            if (errKind === 'risk_blocked') { if (sendChatPause(pod.chatPauseMs(), true)) continue attemptLoop; return; }
                             const errSnippet = String(upstreamRes.rawErrorText || '').slice(0, 300);
                             attemptsTrace.push({
                                 attempt: attempt + 1,
@@ -3025,8 +3184,8 @@ export function registerProxyGatewayRoutes(app, deps) {
                         catch (gateErr) {
                             if (streamInnerAttempt === 0 && gateErr instanceof UpstreamStreamError) {
                                 const gateKind = classifyChatError(gateErr.statusCode, gateErr.rawPayload ?? gateErr.message);
-                                if (gateKind === 'session_revoked' || gateKind === 'auth_unconfirmed') return stopSessionRetry(gateKind);
-                                if (gateKind === 'risk_blocked') return sendChatPause(pod.chatPauseMs(), true);
+                                if (gateKind === 'session_revoked' || gateKind === 'auth_unconfirmed') { if (stopSessionRetry(gateKind)) continue attemptLoop; return; }
+                                if (gateKind === 'risk_blocked') { if (sendChatPause(pod.chatPauseMs(), true)) continue attemptLoop; return; }
                                 if (gateKind === 'content_blocked' && !degradedAttempted) {
                                     degradedAttempted = true;
                                     prepared = streamPrepared(await buildPrepared(true));
@@ -3459,8 +3618,8 @@ export function registerProxyGatewayRoutes(app, deps) {
                 if (isPathCError(res)) {
                     const effectiveStatus = resolvePathCStatus(res);
                     let errKind = classifyChatError(effectiveStatus, res.data ?? res.rawText);
-                    if (errKind === 'session_revoked' || errKind === 'auth_unconfirmed') return stopSessionRetry(errKind);
-                    if (errKind === 'risk_blocked') return sendChatPause(pod.chatPauseMs(), true);
+                    if (errKind === 'session_revoked' || errKind === 'auth_unconfirmed') { if (stopSessionRetry(errKind)) continue attemptLoop; return; }
+                    if (errKind === 'risk_blocked') { if (sendChatPause(pod.chatPauseMs(), true)) continue attemptLoop; return; }
                     if (errKind === 'content_blocked') {
                         degradedAttempted = true;
                         prepared = await buildPrepared(true);
@@ -3499,8 +3658,8 @@ export function registerProxyGatewayRoutes(app, deps) {
                     if (isPathCError(res)) {
                         const finalErrStatus = resolvePathCStatus(res) || 502;
                         errKind = classifyChatError(finalErrStatus, res.data ?? res.rawText);
-                        if (errKind === 'session_revoked' || errKind === 'auth_unconfirmed') return stopSessionRetry(errKind);
-                        if (errKind === 'risk_blocked') return sendChatPause(pod.chatPauseMs(), true);
+                        if (errKind === 'session_revoked' || errKind === 'auth_unconfirmed') { if (stopSessionRetry(errKind)) continue attemptLoop; return; }
+                        if (errKind === 'risk_blocked') { if (sendChatPause(pod.chatPauseMs(), true)) continue attemptLoop; return; }
                         const errSnippet = res.rawText.slice(0, 300);
                         attemptsTrace.push({
                             attempt: attempt + 1,
@@ -3896,8 +4055,8 @@ export function registerProxyGatewayRoutes(app, deps) {
                 return;
             }
             catch (err) {
-                if (err?.code === 'WB_SESSION_REVOKED') return stopSessionRetry('session_revoked');
-                if (err?.code === 'WB_REFRESH_UNCONFIRMED') return stopSessionRetry('auth_unconfirmed');
+                if (err?.code === 'WB_SESSION_REVOKED') { if (stopSessionRetry('session_revoked')) continue attemptLoop; return; }
+                if (err?.code === 'WB_REFRESH_UNCONFIRMED') { if (stopSessionRetry('auth_unconfirmed')) continue attemptLoop; return; }
                 const isIdleStall = idleStalled || err instanceof StreamIdleTimeoutError || err?.name === 'StreamIdleTimeoutError';
                 if (!isIdleStall && (clientDisconnected || req.raw.aborted)) {
                     releaseOutcome = { cancelled: true };
@@ -3938,8 +4097,8 @@ export function registerProxyGatewayRoutes(app, deps) {
                                 : (rawStatusCode === 401 || rawStatusCode === 403)
                                     ? 'token_expired'
                                     : 'upstream_error';
-                if (catchErrKind === 'session_revoked' || catchErrKind === 'auth_unconfirmed') return stopSessionRetry(catchErrKind);
-                if (catchErrKind === 'risk_blocked') return sendChatPause(pod.chatPauseMs(), true);
+                if (catchErrKind === 'session_revoked' || catchErrKind === 'auth_unconfirmed') { if (stopSessionRetry(catchErrKind)) continue attemptLoop; return; }
+                if (catchErrKind === 'risk_blocked') { if (sendChatPause(pod.chatPauseMs(), true)) continue attemptLoop; return; }
                 const statusCode = (!isIdleStall && catchErrKind === 'content_blocked' && rawStatusCode >= 500) ? 400 : rawStatusCode;
                 const catchKeyProxyFailed = Boolean(currentPrepared?.selectedKeyHasOwnProxy && (err?.name === 'EgressProxyUnreachableError' || err?.name === 'EgressProxyMissingError'));
                 const willMarkCustomKeyPool = lease.channelId === 'custom-api' &&
@@ -4111,7 +4270,8 @@ export function registerProxyGatewayRoutes(app, deps) {
                 'X-Accel-Buffering': 'no',
                 'X-Content-Type-Options': 'nosniff',
                 'Referrer-Policy': 'strict-origin-when-cross-origin',
-                'Access-Control-Expose-Headers': 'X-CPH-Request-Id,X-CPH-Channel,X-CPH-Account,X-CPH-Proxy,X-CPH-Upstream-Model,X-CPH-Sticky,X-CPH-Attempts,X-CPH-Reasoning,X-CPH-Context-Est,X-CPH-Context-Routed,X-Codex-Turn-State',
+                'Access-Control-Expose-Headers': 'X-CPH-Request-Id,X-CPH-Channel,X-CPH-Account,X-CPH-Proxy,X-CPH-Upstream-Model,X-CPH-Sticky,X-CPH-Attempts,X-CPH-Reasoning,X-CPH-Context-Est,X-CPH-Context-Routed,X-CPH-Auto-Fallback,X-Codex-Turn-State',
+                ...(lease.autoCrossChannelFallback ? { 'X-CPH-Auto-Fallback': '1' } : {}),
                 ...(lease.channelId === 'codex' && typeof upstreamHeaders?.['x-codex-turn-state'] === 'string' && upstreamHeaders['x-codex-turn-state'].trim()
                     ? { 'X-Codex-Turn-State': upstreamHeaders['x-codex-turn-state'].trim() }
                     : {}),
